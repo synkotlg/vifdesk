@@ -1,0 +1,20 @@
+[package]
+name = "vifdesk-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vifdesk-core.workspace = true
+vifdesk-platform.workspace = true
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json = "1"
+tokio.workspace = true
+if-addrs = "0.13"
+socket2 = "0.6"
+hex = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+env_logger.workspace = true

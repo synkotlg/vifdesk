@@ -1,0 +1,501 @@
+//! Côté poste contrôlé.
+
+use crate::flow::{Credit, Flow, Path, Rate};
+use crate::{clip, discovery, rendezvous};
+use anyhow::{Context, Result};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use vifdesk_core::auth::{self, Secret, Throttle, WrongPassword};
+use vifdesk_core::codec::{EncodeParams, Encoder, FrameRef};
+use vifdesk_core::proto::{self, ClientMsg, DeskId, DisplayInfo, HostMsg, Verdict, MAX_CLIPBOARD, MAX_CONTROL_MSG};
+use vifdesk_core::quic::{self, Bound, Identity};
+use vifdesk_core::quinn::{Connection, Incoming, RecvStream, SendStream};
+use vifdesk_platform::{self as platform, Capture, Display, Input};
+
+const MAX_SESSIONS: usize = 4;
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
+/// Connexions en cours d'authentification acceptées en même temps.
+const MAX_PENDING: usize = 16;
+
+pub struct HostOptions {
+    pub name: String,
+    pub id: DeskId,
+    pub identity: Identity,
+    pub port: u16,
+    /// Mots de passe acceptés.
+    pub secrets: Vec<Secret>,
+    pub relay: String,
+    pub relay_key: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum HostEvent {
+    /// Joignable par identifiant via le serveur de mise en relation, ou plus.
+    Relay { online: bool, detail: String },
+    SessionStarted { session: u32, name: String, addr: SocketAddr },
+    SessionEnded { session: u32 },
+}
+
+type Events = Arc<dyn Fn(HostEvent) + Send + Sync>;
+
+struct Shared {
+    name: String,
+    secrets: RwLock<Vec<Secret>>,
+    throttle: Mutex<Throttle>,
+    sessions: Mutex<BTreeMap<u32, Connection>>,
+    next: AtomicU32,
+    pending: AtomicUsize,
+    events: Events,
+}
+
+/// Hôte en fonctionnement. S'arrête quand la valeur est abandonnée.
+pub struct Host {
+    shared: Arc<Shared>,
+    port: u16,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    net: Arc<Bound>,
+}
+
+impl Host {
+    /// Doit être appelé dans un contexte tokio.
+    pub fn start(o: HostOptions, events: impl Fn(HostEvent) + Send + Sync + 'static) -> Result<Self> {
+        let net = match quic::bind(o.port, Some(&o.identity)) {
+            Ok(n) => n,
+            // Port occupé : la recherche locale et le relais donneront le bon port aux clients.
+            Err(e) if o.port != 0 => {
+                log::warn!("{e:#}, utilisation d'un port libre");
+                quic::bind(0, Some(&o.identity))?
+            }
+            Err(e) => return Err(e),
+        };
+        let net = Arc::new(net);
+        let port = net.endpoint.local_addr()?.port();
+        let shared = Arc::new(Shared {
+            name: o.name,
+            secrets: RwLock::new(o.secrets),
+            throttle: Mutex::default(),
+            sessions: Mutex::default(),
+            next: AtomicU32::new(1),
+            pending: AtomicUsize::new(0),
+            events: Arc::new(events),
+        });
+        let mut tasks = vec![tokio::spawn(accept_loop(net.clone(), shared.clone()))];
+        let id = o.id;
+        tasks.push(tokio::spawn(async move {
+            if let Err(e) = discovery::answer(id, port).await {
+                log::warn!("recherche locale indisponible : {e:#}");
+            }
+        }));
+        if !o.relay.is_empty() {
+            tasks.push(tokio::spawn(relay_loop(net.clone(), shared.clone(), o.relay, o.relay_key, id)));
+        }
+        Ok(Self { shared, port, tasks, net })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn set_secrets(&self, s: Vec<Secret>) {
+        *self.shared.secrets.write().unwrap() = s;
+    }
+
+    pub fn disconnect(&self, session: u32) {
+        if let Some(c) = self.shared.sessions.lock().unwrap().get(&session) {
+            c.close(0u32.into(), "session fermée par l'hôte".as_bytes());
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.tasks.iter().for_each(|t| t.abort());
+        self.net.endpoint.close(0u32.into(), "hôte arrêté".as_bytes());
+    }
+}
+
+async fn relay_loop(net: Arc<Bound>, shared: Arc<Shared>, relay: String, key: String, id: DeskId) {
+    let mut delay = 2;
+    loop {
+        let ready = std::sync::atomic::AtomicBool::new(false);
+        let on_ready = || {
+            ready.store(true, Ordering::Relaxed);
+            (shared.events)(HostEvent::Relay { online: true, detail: String::new() });
+        };
+        let r = rendezvous::serve(&net, &relay, &key, id, on_ready).await;
+        let detail = r.err().map(|e| format!("{e:#}")).unwrap_or_default();
+        log::warn!("mise en relation : {detail}");
+        (shared.events)(HostEvent::Relay { online: false, detail });
+        delay = if ready.load(Ordering::Relaxed) { 2 } else { (delay * 2).min(60) };
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+    }
+}
+
+async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>) {
+    while let Some(inc) = net.endpoint.accept().await {
+        if shared.pending.load(Ordering::Relaxed) >= MAX_PENDING {
+            inc.refuse();
+            continue;
+        }
+        shared.pending.fetch_add(1, Ordering::Relaxed);
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let addr = inc.remote_address();
+            let login = tokio::time::timeout(LOGIN_TIMEOUT, admit(inc, &shared)).await;
+            shared.pending.fetch_sub(1, Ordering::Relaxed);
+            match login {
+                Ok(Ok(Some((conn, name, tx, rx)))) => session(conn, name, tx, rx, &shared).await,
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => log::info!("connexion de {addr} refusée : {e:#}"),
+                Err(_) => log::info!("connexion de {addr} abandonnée : délai dépassé"),
+            }
+        });
+    }
+}
+
+async fn admit(inc: Incoming, shared: &Shared) -> Result<Option<(Connection, String, SendStream, RecvStream)>> {
+    // Le client doit d'abord prouver qu'il reçoit bien à cette adresse : on ne peut donc pas bloquer
+    // quelqu'un d'autre en usurpant la sienne.
+    if !inc.remote_address_validated() {
+        let _ = inc.retry();
+        return Ok(None);
+    }
+    let conn = inc.await?;
+    let ip = conn.remote_address().ip();
+    let (mut tx, mut rx) = conn.accept_bi().await?;
+    let refuse = {
+        let mut t = shared.throttle.lock().unwrap();
+        let now = Instant::now();
+        let secs = t.wait_secs(ip, now);
+        if secs > 0 {
+            Some(Verdict::Locked { secs })
+        } else if shared.sessions.lock().unwrap().len() >= MAX_SESSIONS {
+            Some(Verdict::Busy)
+        } else {
+            t.attempt(ip, now);
+            None
+        }
+    };
+    if let Some(v) = refuse {
+        // Le client attend d'abord un défi : on lui en donne un, factice, avant le refus.
+        let _: proto::Hello = proto::recv(&mut rx, 4096).await?;
+        auth::reject(&mut tx, &mut rx, &shared.name, v.clone()).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        anyhow::bail!("{v:?}");
+    }
+    let secrets = shared.secrets.read().unwrap().clone();
+    match auth::accept(&conn, &mut tx, &mut rx, &shared.name, &secrets).await {
+        Ok(name) => {
+            shared.throttle.lock().unwrap().success(ip);
+            Ok(Some((conn, name, tx, rx)))
+        }
+        Err(e) => {
+            if !e.is::<WrongPassword>() {
+                log::debug!("authentification interrompue : {e:#}");
+            }
+            // Laisse au client le temps de lire le refus.
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            Err(e)
+        }
+    }
+}
+
+/// État de la souris partagé entre l'injection et le suivi du curseur.
+#[derive(Default)]
+struct Pointer {
+    /// Écran affiché par le client.
+    display: Mutex<Option<Display>>,
+    /// Dernière position imposée par le client, et son heure.
+    injected: Mutex<Option<((i32, i32), Instant)>>,
+}
+
+async fn session(conn: Connection, name: String, mut tx: SendStream, mut rx: RecvStream, shared: &Arc<Shared>) {
+    let session = shared.next.fetch_add(1, Ordering::Relaxed);
+    shared.sessions.lock().unwrap().insert(session, conn.clone());
+    let addr = conn.remote_address();
+    log::info!("session {session} : {name} ({addr})");
+    (shared.events)(HostEvent::SessionStarted { session, name, addr });
+
+    let flow = Arc::new(Flow::default());
+    let pointer = Arc::new(Pointer::default());
+    let (ctl, mut ctl_rx) = mpsc::unbounded_channel::<HostMsg>();
+    let (video, video_rx) = mpsc::channel::<Vec<u8>>(1);
+
+    let clip = {
+        let ctl = ctl.clone();
+        clip::spawn(move |t| drop(ctl.send(HostMsg::Clipboard(t))))
+    };
+    let screen = {
+        let (flow, pointer, ctl, conn) = (flow.clone(), pointer.clone(), ctl.clone(), conn.clone());
+        std::thread::Builder::new()
+            .name("vifdesk-video".into())
+            .spawn(move || {
+                let mut s = Screen { flow, pointer, ctl, conn, video };
+                if let Err(e) = s.run() {
+                    log::error!("capture arrêtée : {e:#}");
+                    s.conn.close(1u32.into(), format!("capture d'écran impossible : {e:#}").as_bytes());
+                }
+            })
+            .expect("création de thread")
+    };
+    let (input, input_rx) = std::sync::mpsc::channel::<ClientMsg>();
+    {
+        let (pointer, ctl) = (pointer.clone(), ctl.clone());
+        std::thread::Builder::new()
+            .name("vifdesk-input".into())
+            .spawn(move || input_loop(input_rx, &pointer, &ctl))
+            .expect("création de thread");
+    }
+
+    // Le contrôle passe toujours avant l'image.
+    let _ = tx.set_priority(10);
+    let writer = async {
+        while let Some(m) = ctl_rx.recv().await {
+            proto::send(&mut tx, &m).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let images = async {
+        let mut s = conn.open_uni().await?;
+        let mut rx = video_rx;
+        while let Some(p) = rx.recv().await {
+            s.write_all(&(p.len() as u32).to_le_bytes()).await?;
+            s.write_all(&p).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let reader = async {
+        loop {
+            match proto::recv::<ClientMsg>(&mut rx, MAX_CONTROL_MSG).await? {
+                ClientMsg::FrameAck { seq } => flow.ack(seq),
+                ClientMsg::Settings(s) => flow.set_settings(s),
+                ClientMsg::SelectDisplay(n) => flow.set_display(n as usize),
+                ClientMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => drop(clip.send(t)),
+                ClientMsg::Clipboard(_) => {}
+                m => input.send(m).context("injection arrêtée")?,
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, anyhow::Error>(())
+    };
+    let end = tokio::select! {
+        r = writer => r,
+        r = images => r,
+        r = reader => r,
+    };
+    if let Err(e) = end {
+        log::info!("session {session} terminée : {}", conn.close_reason().map_or(format!("{e:#}"), |c| c.to_string()));
+    }
+    conn.close(0u32.into(), b"");
+    flow.stop();
+    drop(input);
+    shared.sessions.lock().unwrap().remove(&session);
+    let _ = tokio::task::spawn_blocking(move || screen.join()).await;
+    (shared.events)(HostEvent::SessionEnded { session });
+}
+
+/// Applique les entrées dans l'ordre. En sortant, `Input` relâche tout ce qui était enfoncé.
+fn input_loop(rx: std::sync::mpsc::Receiver<ClientMsg>, pointer: &Pointer, ctl: &mpsc::UnboundedSender<HostMsg>) {
+    let mut input = match Input::new() {
+        Ok(i) => i,
+        Err(e) => {
+            let _ = ctl.send(HostMsg::Notice(format!("contrôle impossible sur ce poste : {e:#}")));
+            return;
+        }
+    };
+    let mut warned: Option<Instant> = None;
+    while let Ok(mut m) = rx.recv() {
+        // Les déplacements en retard sont sautés : seule compte la dernière position avant l'action suivante.
+        let mut after = None;
+        while let ClientMsg::MouseMove { .. } = m {
+            match rx.try_recv() {
+                Ok(n @ ClientMsg::MouseMove { .. }) => m = n,
+                Ok(n) => {
+                    after = Some(n);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        for m in std::iter::once(m).chain(after) {
+            let r = match m {
+                ClientMsg::MouseMove { x, y } => {
+                    let Some(d) = pointer.display.lock().unwrap().clone() else { continue };
+                    let at = |v: u16, size: u32| (v as u64 * (size.max(1) - 1) as u64 + 32767).div_euclid(65535) as i32;
+                    let p = (d.x + at(x, d.width), d.y + at(y, d.height));
+                    *pointer.injected.lock().unwrap() = Some((p, Instant::now()));
+                    input.mouse_move(p.0, p.1)
+                }
+                ClientMsg::MouseButton { button, down } => input.mouse_button(button, down),
+                ClientMsg::Wheel { dx, dy } => input.wheel(dx, dy),
+                ClientMsg::Key { scancode, down } => input.key(scancode, down),
+                ClientMsg::ReleaseAll => {
+                    input.release_all();
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = r {
+                log::debug!("injection : {e:#}");
+                if warned.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    warned = Some(Instant::now());
+                    let _ = ctl.send(HostMsg::Notice(format!("{e:#}")));
+                }
+            }
+        }
+    }
+}
+
+struct Screen {
+    flow: Arc<Flow>,
+    pointer: Arc<Pointer>,
+    ctl: mpsc::UnboundedSender<HostMsg>,
+    conn: Connection,
+    video: mpsc::Sender<Vec<u8>>,
+}
+
+fn now_ms(start: Instant) -> u64 {
+    // Décalage : le temps 0 signifie « jamais » dans l'encodeur.
+    start.elapsed().as_millis() as u64 + 10_000
+}
+
+impl Screen {
+    fn run(&mut self) -> Result<()> {
+        let _awake = platform::KeepAwake::new();
+        let start = Instant::now();
+        let mut enc = Encoder::new()?;
+        let mut rate = Rate::new();
+        let mut cursor = platform::cursor().ok();
+        let mut failing: Option<Instant> = None;
+        let mut noticed = false;
+        let mut announced: Option<(Vec<Display>, usize)> = None;
+        'capture: loop {
+            // (Re)création : début de session, changement d'écran, de résolution ou de bureau.
+            let opened = platform::displays().and_then(|list| {
+                let n = self.flow.view().0;
+                let n = if n < list.len() { n } else { 0 };
+                Ok((platform::capture(&list[n])?, list, n))
+            });
+            let (mut cap, list, index) = match opened {
+                Ok(o) => o,
+                Err(e) => {
+                    let since = *failing.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(2) && !std::mem::replace(&mut noticed, true) {
+                        let _ = self.ctl.send(HostMsg::Notice(format!("écran distant inaccessible : {e:#}")));
+                    }
+                    if self.flow.wait(Duration::ZERO) == Credit::Stop {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            };
+            failing = None;
+            noticed = false;
+            log::info!("capture de {} ({}x{}) par {}", list[index].name, list[index].width, list[index].height, cap.method());
+            let pixels = list[index].width as usize * list[index].height as usize;
+            *self.pointer.display.lock().unwrap() = Some(list[index].clone());
+            let state = (list, index);
+            if announced.as_ref() != Some(&state) {
+                let list = state.0.iter().map(|d| DisplayInfo {
+                    name: d.name.clone(),
+                    width: d.width,
+                    height: d.height,
+                    primary: d.primary,
+                });
+                let _ = self.ctl.send(HostMsg::Displays { list: list.collect(), current: index as u8 });
+                announced = Some(state);
+            }
+            let asked = self.flow.view().0;
+            let mut last_frame = Instant::now() - Duration::from_secs(1);
+            loop {
+                let t = Instant::now();
+                match self.flow.wait(Duration::from_millis(100)) {
+                    Credit::Stop => return Ok(()),
+                    Credit::Ready => rate.blocked(t.elapsed()),
+                    Credit::Blocked => {
+                        rate.blocked(t.elapsed());
+                        self.track_cursor(&mut cursor);
+                        continue;
+                    }
+                }
+                let (display, settings) = self.flow.view();
+                if display != asked {
+                    continue 'capture;
+                }
+                let stats = self.conn.stats().path;
+                let path = Path { rtt: stats.rtt, min_rtt: self.conn.min_rtt(), cwnd: stats.cwnd };
+                rate.update(&self.flow, &path, settings.max_fps);
+                let params = rate.params(settings.quality, pixels);
+
+                let gap = Duration::from_secs_f64(1.0 / settings.max_fps.clamp(1, 240) as f64);
+                std::thread::sleep((last_frame + gap).saturating_duration_since(Instant::now()));
+
+                let refine = enc.refine_due_in(now_ms(start)).map_or(250, |ms| ms.clamp(1, 250));
+                match self.step(&mut *cap, &mut enc, &params, Duration::from_millis(refine), start)? {
+                    Step::Sent => last_frame = Instant::now(),
+                    Step::Idle => {}
+                    Step::Reopen => continue 'capture,
+                    Step::Closed => return Ok(()),
+                }
+                self.track_cursor(&mut cursor);
+            }
+        }
+    }
+
+    fn step(&self, cap: &mut dyn Capture, enc: &mut Encoder, p: &EncodeParams, wait: Duration, start: Instant) -> Result<Step> {
+        let mut packet = Ok(None);
+        let mut encode = |f: &FrameRef| packet = enc.encode(Some(f), p, now_ms(start));
+        match cap.next(wait, &mut encode) {
+            Ok(true) => {}
+            Ok(false) => packet = enc.encode(None, p, now_ms(start)),
+            Err(e) => {
+                log::info!("capture à rouvrir : {e:#}");
+                return Ok(Step::Reopen);
+            }
+        }
+        let Some(packet) = packet? else { return Ok(Step::Idle) };
+        self.flow.sent(enc.seq(), packet.len());
+        STATS.frames.fetch_add(1, Ordering::Relaxed);
+        STATS.bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
+        Ok(if self.video.blocking_send(packet).is_ok() { Step::Sent } else { Step::Closed })
+    }
+
+    fn track_cursor(&self, cursor: &mut Option<Box<dyn platform::Cursor>>) {
+        let Some(c) = cursor else { return };
+        let Ok(u) = c.poll() else { return };
+        if let Some(shape) = u.shape {
+            let _ = self.ctl.send(HostMsg::Cursor(shape));
+        }
+        let Some(pos) = u.pos else { return };
+        let ours = self.pointer.injected.lock().unwrap().is_some_and(|(p, t)| {
+            (p.0 - pos.0).abs() <= 2 && (p.1 - pos.1).abs() <= 2 || t.elapsed() < Duration::from_millis(300)
+        });
+        if ours {
+            return;
+        }
+        if let Some(d) = &*self.pointer.display.lock().unwrap() {
+            let to = |v: i32, size: u32| (v.clamp(0, size as i32 - 1) as u64 * 65535 / (size.max(2) - 1) as u64) as u16;
+            let _ = self.ctl.send(HostMsg::CursorPos { x: to(pos.0 - d.x, d.width), y: to(pos.1 - d.y, d.height) });
+        }
+    }
+}
+
+enum Step {
+    Sent,
+    Idle,
+    Reopen,
+    Closed,
+}
+
+/// Compteurs globaux, pour les mesures.
+pub struct Stats {
+    pub frames: AtomicU64,
+    pub bytes: AtomicU64,
+}
+
+pub static STATS: Stats = Stats { frames: AtomicU64::new(0), bytes: AtomicU64::new(0) };

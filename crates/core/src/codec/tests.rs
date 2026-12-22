@@ -1,0 +1,263 @@
+use super::*;
+use rand::{rngs::StdRng, Rng, SeedableRng};
+
+pub struct Img {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u8>,
+}
+
+impl Img {
+    pub fn new(w: usize, h: usize, c: [u8; 3]) -> Self {
+        Self { w, h, px: [c[0], c[1], c[2], 255].repeat(w * h) }
+    }
+    pub fn rect(&mut self, r: Rect, c: [u8; 3]) {
+        tile::fill(&mut self.px, self.w * 4, r.clip(self.w, self.h), [c[0], c[1], c[2], 255]);
+    }
+    /// Imite des lignes de texte lissé, reproductibles à partir de `line0`.
+    pub fn text(&mut self, r: Rect, line0: usize, offset: usize) {
+        for y in 0..r.h {
+            let v = y + offset;
+            let (line, sub) = (line0 + v / 18, v % 18);
+            for x in 0..r.w {
+                let ch = (line * 131 + x / 9 * 7919) % 97;
+                let on = sub > 3 && sub < 15 && x % 9 < 7 && (ch * (sub / 2 + 1) + x % 9 * ch) % 5 < 2;
+                let c = if on { 30 + (ch % 6) as u8 * 20 } else { 250 };
+                let p = ((r.y + y) * self.w + r.x + x) * 4;
+                self.px[p..p + 3].fill(c);
+            }
+        }
+    }
+    pub fn photo(&mut self, r: Rect, t: f32) {
+        let mut rng = StdRng::seed_from_u64(7);
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() {
+                let (fx, fy) = (x as f32 / 37.0 + t, y as f32 / 29.0 - t * 0.7);
+                let n: f32 = rng.random_range(-6.0..6.0);
+                let p = (y * self.w + x) * 4;
+                self.px[p] = (128.0 + 90.0 * (fx + fy).sin() + n) as u8;
+                self.px[p + 1] = (128.0 + 90.0 * (fx * 0.7 - fy).cos() + n) as u8;
+                self.px[p + 2] = (128.0 + 90.0 * (fy * 1.3).sin() + n) as u8;
+            }
+        }
+    }
+    fn frame<'a>(&'a self, dirty: &'a [Rect]) -> FrameRef<'a> {
+        FrameRef { data: &self.px, stride: self.w * 4, width: self.w, height: self.h, dirty }
+    }
+}
+
+struct Link {
+    enc: Encoder,
+    dec: Decoder,
+    now: u64,
+    p: EncodeParams,
+}
+
+impl Link {
+    fn new() -> Self {
+        Self { enc: Encoder::new().unwrap(), dec: Decoder::new().unwrap(), now: 1000, p: EncodeParams::default() }
+    }
+    fn send(&mut self, img: &Img) -> usize {
+        self.now += 16;
+        let all = [Rect::new(0, 0, img.w, img.h)];
+        self.deliver(Some(&img.frame(&all)))
+    }
+    fn deliver(&mut self, f: Option<&FrameRef>) -> usize {
+        match self.enc.encode(f, &self.p, self.now).unwrap() {
+            Some(pkt) => {
+                let d = self.dec.decode(&pkt).unwrap();
+                assert_eq!(d.seq, self.enc.seq());
+                pkt.len()
+            }
+            None => 0,
+        }
+    }
+    fn settle(&mut self) -> usize {
+        let mut total = 0;
+        self.now += 400;
+        while let Some(d) = self.enc.refine_due_in(self.now) {
+            self.now += d;
+            total += self.deliver(None);
+        }
+        total
+    }
+    fn assert_exact(&self, img: &Img) {
+        assert_eq!(self.dec.size(), (img.w, img.h));
+        let bad = self.dec.pixels().chunks(4).zip(img.px.chunks(4)).position(|(a, b)| a[..3] != b[..3]);
+        assert_eq!(bad.map(|i| (i % img.w, i / img.w)), None, "premier pixel différent");
+    }
+    fn psnr(&self, img: &Img) -> f64 {
+        let se: f64 = self.dec.pixels().iter().zip(&img.px).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum();
+        10.0 * (255.0f64.powi(2) / (se / img.px.len() as f64).max(1e-9)).log10()
+    }
+}
+
+#[test]
+fn interface_sans_perte_et_economique() {
+    let mut l = Link::new();
+    // Taille non multiple de 64 : les tuiles de bord sont tronquées.
+    let mut img = Img::new(1366, 768, [240, 240, 240]);
+    img.text(Rect::new(200, 100, 900, 600), 0, 0);
+    let first = l.send(&img);
+    l.assert_exact(&img);
+    assert!(first < 120_000, "première image : {first} octets");
+    assert_eq!(l.send(&img), 0, "un écran immobile ne doit rien envoyer");
+    // Un caractère tapé au clavier.
+    img.rect(Rect::new(703, 333, 7, 12), [10, 10, 10]);
+    let typed = l.send(&img);
+    l.assert_exact(&img);
+    assert!(typed < 80, "un caractère : {typed} octets");
+}
+
+#[test]
+fn defilement_transmis_comme_une_copie() {
+    for step in [-90isize, -7, 3, 54, 120] {
+        let mut l = Link::new();
+        let area = Rect::new(150, 80, 1000, 600);
+        let mut img = Img::new(1280, 720, [230, 230, 235]);
+        img.text(area, 100, 200);
+        l.send(&img);
+        img.text(area, 100, (200 + step) as usize);
+        // Barre de défilement qui bouge à côté.
+        img.rect(Rect::new(1140, 200, 10, 60), [90, 90, 90]);
+        let n = l.send(&img);
+        l.assert_exact(&img);
+        assert!(l.enc.stats().scroll_copies > 0, "défilement de {step} non détecté");
+        assert!(n < 25_000, "défilement de {step} : {n} octets");
+    }
+}
+
+#[test]
+fn photo_compressee_puis_nette() {
+    let mut l = Link::new();
+    let mut img = Img::new(1000, 700, [255, 255, 255]);
+    l.send(&img);
+    img.photo(Rect::new(70, 50, 800, 600), 0.0);
+    let n = l.send(&img);
+    assert!(n < 800 * 600 * 3 / 5, "photo : {n} octets");
+    assert!(l.psnr(&img) > 30.0, "qualité initiale {}", l.psnr(&img));
+    assert!(l.settle() > 0);
+    l.assert_exact(&img);
+}
+
+#[test]
+fn affinage_leger_sur_liaison_lente() {
+    let mut l = Link::new();
+    l.p.jpeg_quality = 30;
+    l.p.refine = Refine::High;
+    let mut img = Img::new(640, 480, [255, 255, 255]);
+    img.photo(Rect::new(0, 0, 640, 480), 0.0);
+    l.send(&img);
+    let before = l.psnr(&img);
+    l.settle();
+    assert!(l.psnr(&img) > before + 2.0);
+}
+
+#[test]
+fn video_en_h264_puis_nette() {
+    let mut l = Link::new();
+    l.p.video_kbps = 6000;
+    let mut img = Img::new(1280, 720, [255, 255, 255]);
+    let area = Rect::new(100, 60, 854, 481);
+    let mut bytes = 0;
+    for i in 0..40 {
+        img.photo(area, i as f32 * 0.05);
+        // De l'activité hors de la vidéo doit rester exacte.
+        img.rect(Rect::new(1200, i * 10, 20, 20), [i as u8 * 5, 0, 0]);
+        let n = l.send(&img);
+        if i >= 20 {
+            assert!(l.enc.stats().video, "image {i} hors du mode vidéo");
+            bytes += n;
+        }
+    }
+    let kbps = bytes * 8 * 60 / 20 / 1000;
+    assert!(kbps < 12_000, "débit vidéo {kbps} kb/s");
+    assert!(l.psnr(&img) > 28.0, "qualité vidéo {}", l.psnr(&img));
+    l.settle();
+    l.assert_exact(&img);
+}
+
+#[test]
+fn changement_de_resolution() {
+    let mut l = Link::new();
+    for (w, h) in [(800, 600), (1921, 1081), (33, 17), (1024, 768)] {
+        let mut img = Img::new(w, h, [12, 200, 90]);
+        img.rect(Rect::new(w / 3, h / 3, w / 4, h / 4), [1, 2, 3]);
+        l.send(&img);
+        l.assert_exact(&img);
+    }
+}
+
+/// Suite aléatoire d'opérations : après stabilisation, l'image doit être identique au pixel près.
+#[test]
+fn sequence_aleatoire_toujours_exacte() {
+    use rayon::prelude::*;
+    (0..6u64).into_par_iter().for_each(|seed| {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut l = Link::new();
+        let (w, h) = (rng.random_range(200..1100), rng.random_range(150..800));
+        let mut img = Img::new(w, h, [200, 210, 220]);
+        for _ in 0..60 {
+            let (x, y) = (rng.random_range(0..w - 1), rng.random_range(0..h - 1));
+            let r = Rect::new(x, y, rng.random_range(1..=w - x), rng.random_range(1..=h - y));
+            match rng.random_range(0..5) {
+                0 => img.rect(r, rng.random()),
+                1 => img.photo(r, rng.random_range(0.0..9.0)),
+                2 | 3 => img.text(r, rng.random_range(0..50), rng.random_range(0..200)),
+                _ => {
+                    let (sx, sy) = (rng.random_range(0..=w - r.w), rng.random_range(0..=h - r.h));
+                    copy_rect(&mut img.px, w, r, sx, sy);
+                }
+            }
+            l.send(&img);
+            if rng.random_bool(0.15) {
+                l.settle();
+                l.assert_exact(&img);
+            }
+        }
+        l.settle();
+        l.assert_exact(&img);
+    });
+}
+
+/// Un hôte malveillant ne doit pouvoir provoquer qu'une erreur, jamais une panique.
+#[test]
+fn paquets_corrompus_refuses_proprement() {
+    let mut img = Img::new(500, 400, [255, 255, 255]);
+    img.photo(Rect::new(0, 0, 200, 200), 0.0);
+    img.text(Rect::new(200, 0, 300, 400), 0, 0);
+    let all = [Rect::new(0, 0, 500, 400)];
+    let pkt = Encoder::new().unwrap().encode(Some(&img.frame(&all)), &EncodeParams::default(), 0).unwrap().unwrap();
+    let mut rng = StdRng::seed_from_u64(1);
+    for i in 0..3000 {
+        let mut bad = pkt.clone();
+        for _ in 0..rng.random_range(1..6) {
+            // Une fois sur deux on vise l'en-tête et le début des opérations.
+            let end = if i % 2 == 0 { 64 } else { bad.len() };
+            let at = rng.random_range(0..end);
+            bad[at] = rng.random();
+        }
+        if i % 7 == 0 {
+            bad.truncate(rng.random_range(0..bad.len()));
+        }
+        let _ = Decoder::new().unwrap().decode(&bad);
+    }
+    // Opérations arbitraires dans un flux zstd valide.
+    for _ in 0..3000 {
+        let mut raw = vec![op::RESIZE, 100, 0, 100, 0];
+        for _ in 0..rng.random_range(1..8) {
+            raw.push(rng.random_range(0..8));
+            for _ in 0..4 {
+                raw.extend_from_slice(&rng.random_range(0..120u16).to_le_bytes());
+            }
+            raw.extend((0..rng.random_range(0..60)).map(|_| rng.random::<u8>()));
+        }
+        let z = zstd::bulk::compress(&raw, 1).unwrap();
+        let mut pkt = vec![0u8; 12];
+        pkt.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        pkt.extend_from_slice(&(z.len() as u32).to_le_bytes());
+        pkt.extend_from_slice(&z);
+        pkt.extend((0..200).map(|_| rng.random::<u8>()));
+        let _ = Decoder::new().unwrap().decode(&pkt);
+    }
+}

@@ -1,0 +1,612 @@
+//! Fenêtre de contrôle d'un poste distant.
+
+use crate::quad::{Placement, Quad};
+use crate::shell::{View, Waker};
+use crate::{keys, theme};
+use anyhow::Result;
+use egui_glow::glow;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use vifdesk_engine::client::{self, Event, RelayConfig, Session, Target, Via};
+use vifdesk_engine::config::Config;
+use vifdesk_engine::core::auth::{Credential, LoginError};
+use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DisplayInfo, MouseButton, Quality, Settings};
+use vifdesk_engine::platform::{self, keygrab};
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::window::{Cursor, CustomCursor, Fullscreen, Window};
+
+enum Msg {
+    Connected(Box<Session>),
+    Refused { why: String, ask_password: bool },
+    Event(Event),
+}
+
+enum Phase {
+    Ask { why: String },
+    Connecting,
+    Live,
+    Closed(String),
+}
+
+/// Point de passage unique des touches, qu'elles viennent de la fenêtre ou de l'interception système.
+#[derive(Default)]
+struct Keys {
+    session: Mutex<Option<Arc<Session>>>,
+    held: Mutex<BTreeSet<u16>>,
+    toggle_fullscreen: AtomicBool,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Keys {
+    fn key(&self, scancode: u16, down: bool) {
+        let session = self.session.lock().unwrap();
+        let Some(s) = &*session else { return };
+        let mut held = self.held.lock().unwrap();
+        if down {
+            held.insert(scancode);
+        } else {
+            held.remove(&scancode);
+        }
+        let any = |a, b| held.contains(&a) || held.contains(&b);
+        // Ctrl+Alt+Entrée : seul raccourci gardé en local, pour pouvoir toujours quitter le plein écran.
+        if scancode == 0x1C && any(0x1D, 0xE01D) && any(0x38, 0xE038) {
+            if down && !self.toggle_fullscreen.swap(true, Ordering::Relaxed) {
+                s.send(ClientMsg::ReleaseAll);
+                if let Some(w) = &*self.waker.lock().unwrap() {
+                    w.wake();
+                }
+            }
+            return;
+        }
+        s.send(ClientMsg::Key { scancode, down });
+    }
+
+    fn release_all(&self) {
+        self.held.lock().unwrap().clear();
+        if let Some(s) = &*self.session.lock().unwrap() {
+            s.send(ClientMsg::ReleaseAll);
+        }
+    }
+}
+
+struct Rates {
+    since: Instant,
+    frames: u64,
+    bytes: u64,
+    text: String,
+}
+
+pub struct Viewer {
+    target: Target,
+    relay: RelayConfig,
+    rt: tokio::runtime::Runtime,
+    phase: Phase,
+    password: String,
+    remember: bool,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    waker: Option<Waker>,
+    session: Option<Arc<Session>>,
+    keys: Arc<Keys>,
+    hook: bool,
+    quad: Option<Quad>,
+    place: Placement,
+    pointer: (f64, f64),
+    buttons: Vec<MouseButton>,
+    focused: bool,
+    fullscreen: bool,
+    displays: Vec<DisplayInfo>,
+    display: usize,
+    settings: Settings,
+    shape: Option<Option<CursorShape>>,
+    cursor: Option<CustomCursor>,
+    remote_pointer: Option<(u16, u16)>,
+    notice: Option<(String, Instant)>,
+    bar_rect: egui::Rect,
+    bar_until: Instant,
+    bar_shown: bool,
+    show_stats: bool,
+    rates: Rates,
+    quit: bool,
+}
+
+/// Hauteur de la bande, en haut de la fenêtre, qui fait apparaître la barre.
+const REVEAL: f64 = 3.0;
+
+impl Viewer {
+    pub fn new(target: Target) -> Result<Self> {
+        let cfg = Config::load()?;
+        let (tx, rx) = channel();
+        let keys = Arc::new(Keys::default());
+        let k = keys.clone();
+        let hook = keygrab::install(move |sc, down| k.key(sc, down));
+        Ok(Self {
+            relay: RelayConfig { host: cfg.relay.clone(), key: cfg.relay_key.clone() },
+            target,
+            rt: vifdesk_engine::runtime()?,
+            phase: Phase::Connecting,
+            password: String::new(),
+            remember: false,
+            tx,
+            rx,
+            waker: None,
+            session: None,
+            keys,
+            hook,
+            quad: None,
+            place: Placement::default(),
+            pointer: (0.0, 0.0),
+            buttons: Vec::new(),
+            focused: true,
+            fullscreen: false,
+            displays: Vec::new(),
+            display: 0,
+            settings: Settings::default(),
+            shape: None,
+            cursor: None,
+            remote_pointer: None,
+            notice: None,
+            bar_rect: egui::Rect::NOTHING,
+            bar_until: Instant::now(),
+            bar_shown: false,
+            show_stats: false,
+            rates: Rates { since: Instant::now(), frames: 0, bytes: 0, text: String::new() },
+            quit: false,
+        })
+    }
+
+    fn live(&self) -> bool {
+        matches!(self.phase, Phase::Live)
+    }
+
+    fn connect(&mut self, cred: Credential) {
+        let Some(waker) = self.waker.clone() else { return };
+        self.phase = Phase::Connecting;
+        let (target, relay, tx) = (self.target.clone(), self.relay.clone(), self.tx.clone());
+        self.rt.spawn(async move {
+            let result = async {
+                let link = client::dial(&target, &relay).await?;
+                let (tx, waker) = (Mutex::new(tx.clone()), waker.clone());
+                link.login(&platform::hostname(), cred, move |e| {
+                    // Les images passent par l'écran partagé : un simple réveil suffit.
+                    if !matches!(e, Event::Frame) {
+                        let _ = tx.lock().unwrap().send(Msg::Event(e));
+                    }
+                    waker.wake();
+                })
+                .await
+            };
+            let msg = match result.await {
+                Ok(s) => Msg::Connected(Box::new(s)),
+                Err(e) => {
+                    let ask_password = matches!(e, LoginError::BadPassword);
+                    let why = match e {
+                        LoginError::BadPassword => "Mot de passe refusé.".into(),
+                        LoginError::Locked { secs } => format!("Trop d'essais. Réessayez dans {secs} s."),
+                        LoginError::Busy => "Ce poste a déjà atteint son nombre maximal de sessions.".into(),
+                        LoginError::Version { host } => {
+                            format!("Versions incompatibles (poste distant : {host}). Mettez Vifdesk à jour des deux côtés.")
+                        }
+                        LoginError::Other(e) => format!("{e:#}"),
+                    };
+                    Msg::Refused { why, ask_password }
+                }
+            };
+            let _ = tx.send(msg);
+            waker.wake();
+        });
+    }
+
+    fn drain(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match m {
+                Msg::Connected(s) => {
+                    let s: Arc<Session> = Arc::from(s);
+                    let (target, name) = (self.target.to_string(), s.host_name.clone());
+                    let secret = self.remember.then(|| s.secret.clone());
+                    if let Err(e) = Config::update(|c| c.remember(&target, &name, secret.as_ref())) {
+                        log::warn!("poste récent non enregistré : {e:#}");
+                    }
+                    s.send(ClientMsg::Settings(self.settings));
+                    *self.keys.session.lock().unwrap() = Some(s.clone());
+                    self.session = Some(s);
+                    self.password.clear();
+                    self.phase = Phase::Live;
+                    self.bar_until = Instant::now() + Duration::from_secs(4);
+                }
+                Msg::Refused { why, ask_password } => {
+                    self.phase = if ask_password { Phase::Ask { why } } else { Phase::Closed(why) };
+                }
+                Msg::Event(Event::Displays { list, current }) => {
+                    self.displays = list;
+                    self.display = current;
+                }
+                Msg::Event(Event::Cursor(c)) => self.shape = Some(c),
+                Msg::Event(Event::CursorPos { x, y }) => self.remote_pointer = Some((x, y)),
+                Msg::Event(Event::Notice(t)) => self.notice = Some((t, Instant::now())),
+                Msg::Event(Event::Closed(why)) => {
+                    *self.keys.session.lock().unwrap() = None;
+                    self.session = None;
+                    self.phase = Phase::Closed(if why.is_empty() { "Session terminée.".into() } else { why });
+                }
+                Msg::Event(Event::Frame) => {}
+            }
+        }
+    }
+
+    fn over_bar(&self, win: &Window) -> bool {
+        let k = win.scale_factor();
+        let p = egui::pos2((self.pointer.0 / k) as f32, (self.pointer.1 / k) as f32);
+        self.bar_shown && self.bar_rect.expand(6.0).contains(p)
+    }
+
+    fn update_grab(&self) {
+        keygrab::set_active(self.hook && self.live() && self.focused && self.fullscreen);
+    }
+
+    fn set_fullscreen(&mut self, on: bool, win: &Window) {
+        self.fullscreen = on;
+        win.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        self.keys.release_all();
+        self.update_grab();
+    }
+
+    fn send(&self, m: ClientMsg) {
+        if let Some(s) = &self.session {
+            s.send(m);
+        }
+    }
+
+    fn dialog(&mut self, ui: &mut egui::Ui) {
+        let mut connect = false;
+        let title = self.target.to_string();
+        egui::Area::new(egui::Id::unique("dialogue")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+            theme::card().show(ui, |ui| {
+                ui.set_width(340.0);
+                match &self.phase {
+                    Phase::Connecting => {
+                        ui.heading(format!("Connexion à {title}"));
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(theme::muted("Recherche du chemin le plus rapide"));
+                        });
+                    }
+                    Phase::Ask { why } => {
+                        ui.heading(title);
+                        if !why.is_empty() {
+                            ui.colored_label(theme::DANGER, why);
+                        }
+                        ui.label(theme::muted("Mot de passe affiché sur le poste distant, ou son mot de passe permanent"));
+                        let field = egui::TextEdit::singleline(&mut self.password).password(true);
+                        let field = ui.add(field.desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0)));
+                        if !field.has_focus() && !field.lost_focus() {
+                            field.request_focus();
+                        }
+                        ui.checkbox(&mut self.remember, "Mémoriser l'accès sur ce poste");
+                        let go = ui.add_enabled(!self.password.is_empty(), theme::primary("Se connecter")).clicked();
+                        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        connect = (go || enter) && !self.password.is_empty();
+                    }
+                    Phase::Closed(why) => {
+                        ui.heading(title);
+                        ui.label(why);
+                        ui.horizontal(|ui| {
+                            connect = ui.add(theme::primary("Se reconnecter")).clicked();
+                            self.quit |= ui.button("Fermer").clicked();
+                        });
+                    }
+                    Phase::Live => {}
+                }
+            });
+        });
+        if connect {
+            if self.password.is_empty() {
+                self.begin();
+            } else {
+                self.connect(Credential::Password(self.password.clone()));
+            }
+        }
+    }
+
+    /// Utilise l'accès mémorisé s'il existe, sinon demande le mot de passe.
+    fn begin(&mut self) {
+        let known = Config::load().ok().and_then(|c| c.recent(&self.target.to_string())?.secret());
+        match known {
+            Some(s) => {
+                self.remember = true;
+                self.connect(Credential::Known(s));
+            }
+            None => self.phase = Phase::Ask { why: String::new() },
+        }
+    }
+
+    fn bar(&mut self, ui: &mut egui::Ui, win: &Window) {
+        let now = Instant::now();
+        if self.pointer.1 <= REVEAL && self.focused || self.over_bar(win) {
+            self.bar_until = now + Duration::from_millis(900);
+        }
+        self.bar_shown = now < self.bar_until;
+        if !self.bar_shown {
+            return;
+        }
+        ui.ctx().request_repaint_after(self.bar_until - now);
+        let Some(s) = self.session.clone() else { return };
+        let shown = egui::Area::new(egui::Id::unique("barre")).anchor(egui::Align2::CENTER_TOP, [0.0, 8.0]).show(ui.ctx(), |ui| {
+            let frame = theme::card().inner_margin(egui::Margin::symmetric(14, 8)).stroke(egui::Stroke::new(1.0, theme::LINE));
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(&s.host_name);
+                    ui.label(theme::muted(if s.via == Via::Direct { "direct" } else { "via relais" }));
+                    ui.separator();
+                    if self.displays.len() > 1 {
+                        for i in 0..self.displays.len() {
+                            let d = &self.displays[i];
+                            let tip = format!("{} ({} x {})", d.name, d.width, d.height);
+                            if ui.selectable_label(i == self.display, format!("Écran {}", i + 1)).on_hover_text(tip).clicked() {
+                                s.send(ClientMsg::SelectDisplay(i as u8));
+                            }
+                        }
+                        ui.separator();
+                    }
+                    for (q, name, tip) in [
+                        (Quality::Auto, "Auto", "S'adapte à la liaison"),
+                        (Quality::Speed, "Fluide", "Moins de données : pour les liaisons lentes"),
+                        (Quality::Sharp, "Net", "Qualité maximale : pour le réseau local"),
+                    ] {
+                        if ui.selectable_label(self.settings.quality == q, name).on_hover_text(tip).clicked() {
+                            self.settings.quality = q;
+                            s.send(ClientMsg::Settings(self.settings));
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Gestionnaire des tâches").on_hover_text("Envoie Ctrl+Maj+Échap").clicked() {
+                        for (scancode, down) in [(0x1D, true), (0x2A, true), (1, true), (1, false), (0x2A, false), (0x1D, false)] {
+                            s.send(ClientMsg::Key { scancode, down });
+                        }
+                    }
+                    ui.toggle_value(&mut self.show_stats, "Mesures");
+                    let full = if self.fullscreen { "Fenêtre" } else { "Plein écran" };
+                    if ui.button(full).on_hover_text("Ctrl+Alt+Entrée").clicked() {
+                        self.keys.toggle_fullscreen.store(true, Ordering::Relaxed);
+                    }
+                    self.quit |= ui.button("Quitter").clicked();
+                });
+            });
+        });
+        self.bar_rect = shown.response.rect;
+    }
+
+    fn stats(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = &self.session else { return };
+        let dt = self.rates.since.elapsed();
+        if dt > Duration::from_millis(700) {
+            let now = s.screen().stats;
+            let (n, b) = (now.frames - self.rates.frames, now.bytes - self.rates.bytes);
+            let (w, h) = s.screen().size();
+            self.rates = Rates {
+                since: Instant::now(),
+                frames: now.frames,
+                bytes: now.bytes,
+                text: format!(
+                    "{w} x {h}   {:.0} images/s   {:.2} Mb/s   aller-retour {:.1} ms",
+                    n as f64 / dt.as_secs_f64(),
+                    b as f64 * 8e-6 / dt.as_secs_f64(),
+                    s.rtt().as_secs_f64() * 1000.0
+                ),
+            };
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(750));
+        egui::Area::new(egui::Id::unique("mesures")).anchor(egui::Align2::LEFT_BOTTOM, [10.0, -10.0]).show(ui.ctx(), |ui| {
+            theme::card().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| ui.monospace(&self.rates.text));
+        });
+    }
+
+    fn sync_cursor(&self, win: &Window) {
+        if !self.live() || self.over_bar(win) {
+            win.set_cursor_visible(true);
+            win.set_cursor(winit::window::CursorIcon::Default);
+            return;
+        }
+        match &self.cursor {
+            Some(c) => {
+                win.set_cursor(Cursor::Custom(c.clone()));
+                win.set_cursor_visible(true);
+            }
+            // Curseur masqué à distance (jeu, vidéo) : masqué ici aussi, sauf hors de l'image.
+            None => win.set_cursor_visible(self.shape.is_none()),
+        }
+    }
+}
+
+fn button(b: winit::event::MouseButton) -> Option<MouseButton> {
+    use winit::event::MouseButton as W;
+    Some(match b {
+        W::Left => MouseButton::Left,
+        W::Right => MouseButton::Right,
+        W::Middle => MouseButton::Middle,
+        W::Back => MouseButton::Back,
+        W::Forward => MouseButton::Forward,
+        W::Other(_) => return None,
+    })
+}
+
+impl View for Viewer {
+    fn start(&mut self, _: &egui::Context, waker: Waker) {
+        *self.keys.waker.lock().unwrap() = Some(waker.clone());
+        self.waker = Some(waker);
+        self.begin();
+    }
+
+    fn event(&mut self, ev: &WindowEvent, win: &Window) -> bool {
+        if let WindowEvent::Focused(f) = ev {
+            self.focused = *f;
+            if !f {
+                // Sinon une touche relâchée ailleurs resterait enfoncée à distance.
+                self.keys.release_all();
+                self.buttons.clear();
+            }
+            self.update_grab();
+            return false;
+        }
+        if !self.live() {
+            if let WindowEvent::CursorMoved { position, .. } = ev {
+                self.pointer = (position.x, position.y);
+            }
+            return false;
+        }
+        match ev {
+            WindowEvent::CursorMoved { position, .. } => {
+                let was = self.over_bar(win);
+                self.pointer = (position.x, position.y);
+                let is = self.over_bar(win);
+                if !is || !self.buttons.is_empty() {
+                    if let Some((x, y)) = self.place.normalize(position.x, position.y) {
+                        self.send(ClientMsg::MouseMove { x, y });
+                    }
+                    if self.remote_pointer.take().is_some() {
+                        win.request_redraw();
+                    }
+                }
+                if was != is {
+                    self.sync_cursor(win);
+                }
+                // L'interface n'a besoin de la souris que près de la barre ; ailleurs, la lui donner
+                // redessinerait la fenêtre à chaque mouvement.
+                !(was || is || position.y <= REVEAL || self.bar_shown)
+            }
+            WindowEvent::MouseInput { state, button: b, .. } => {
+                let Some(b) = button(*b) else { return true };
+                let down = *state == ElementState::Pressed;
+                if down && self.over_bar(win) {
+                    return false;
+                }
+                let held = self.buttons.contains(&b);
+                if !down && !held {
+                    return false;
+                }
+                self.buttons.retain(|o| *o != b);
+                if down {
+                    self.buttons.push(b);
+                }
+                self.send(ClientMsg::MouseButton { button: b, down });
+                true
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.over_bar(win) {
+                    return false;
+                }
+                let (x, y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (*x as f64 * 120.0, *y as f64 * 120.0),
+                    MouseScrollDelta::PixelDelta(p) => (p.x * 2.0, p.y * 2.0),
+                };
+                let c = |v: f64| v.round().clamp(-12000.0, 12000.0) as i16;
+                self.send(ClientMsg::Wheel { dx: c(-x), dy: c(y) });
+                true
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                if let (Some(sc), false) = (keys::scancode(event.physical_key), *is_synthetic) {
+                    self.keys.key(sc, event.state == ElementState::Pressed);
+                }
+                true
+            }
+            WindowEvent::ModifiersChanged(_) | WindowEvent::Ime(_) => true,
+            _ => false,
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, win: &Window) {
+        self.drain();
+        self.update_grab();
+        if self.keys.toggle_fullscreen.swap(false, Ordering::Relaxed) {
+            self.set_fullscreen(!self.fullscreen, win);
+        }
+        if !self.live() {
+            if self.fullscreen {
+                self.set_fullscreen(false, win);
+            }
+            return self.dialog(ui);
+        }
+        self.bar(ui, win);
+        if self.show_stats {
+            self.stats(ui);
+        }
+        let k = win.scale_factor();
+        if let Some((x, y)) = self.remote_pointer {
+            // Quelqu'un bouge la souris sur place : on montre où.
+            let (x, y) = self.place.to_window(x, y);
+            let at = egui::pos2((x / k) as f32, (y / k) as f32);
+            let p = ui.ctx().layer_painter(egui::LayerId::background());
+            p.circle_stroke(at, 7.0, egui::Stroke::new(3.0, theme::BG));
+            p.circle_stroke(at, 7.0, egui::Stroke::new(1.5, theme::ACCENT));
+        }
+        if let Some((text, t)) = &self.notice {
+            let left = Duration::from_secs(6).saturating_sub(t.elapsed());
+            if left.is_zero() {
+                self.notice = None;
+            } else {
+                ui.ctx().request_repaint_after(left);
+                egui::Area::new(egui::Id::unique("avis")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -24.0]).show(ui.ctx(), |ui| {
+                    theme::card().stroke(egui::Stroke::new(1.0, theme::DANGER)).show(ui, |ui| ui.label(text));
+                });
+            }
+        }
+    }
+
+    fn paint(&mut self, gl: &glow::Context, win: &Window) {
+        let Some(s) = &self.session else { return };
+        if self.quad.is_none() {
+            match Quad::new(gl) {
+                Ok(q) => self.quad = Some(q),
+                Err(e) => {
+                    log::error!("{e:#}");
+                    self.phase = Phase::Closed(format!("Affichage impossible : {e:#}"));
+                    return;
+                }
+            }
+        }
+        let Some(quad) = &mut self.quad else { return };
+        let size = win.inner_size().into();
+        let mut screen = s.screen();
+        let up = screen.take_update();
+        self.place = Placement::fit(screen.size(), size, self.fullscreen);
+        if up.resized || !up.dirty.is_empty() {
+            quad.upload(gl, screen.size(), screen.pixels(), up);
+        }
+        drop(screen);
+        if self.place.w > 0.0 {
+            quad.draw(gl, self.place, size);
+        }
+    }
+
+    fn after(&mut self, win: &Window, el: &ActiveEventLoop) {
+        if let Some(Some(c)) = &self.shape {
+            let made = CustomCursor::from_rgba(c.rgba.clone(), c.width, c.height, c.hot_x, c.hot_y);
+            match made {
+                Ok(src) => self.cursor = Some(el.create_custom_cursor(src)),
+                Err(e) => log::debug!("curseur : {e}"),
+            }
+            self.shape = None;
+            self.sync_cursor(win);
+        } else if matches!(self.shape, Some(None)) && self.cursor.take().is_some() {
+            self.sync_cursor(win);
+        }
+        if self.quit {
+            el.exit();
+        }
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        keygrab::set_active(false);
+        self.keys.release_all();
+        *self.keys.session.lock().unwrap() = None;
+        self.session = None;
+        // Laisse partir le message de fermeture.
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}

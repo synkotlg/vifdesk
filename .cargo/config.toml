@@ -1,0 +1,4 @@
+# x86-64-v2 (SSE4.2) : tous les PC depuis 2009 environ. Les bibliothèques JPEG, zstd et H.264
+# détectent d'elles-mêmes AVX2 à l'exécution.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v2"]

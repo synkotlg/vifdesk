@@ -1,0 +1,153 @@
+//! Sonde sans interface, pour les tests et les mesures.
+//!
+//!   sonde hote <mot de passe> [port] [serveur] [clé]
+//!   sonde client <cible> <mot de passe> [secondes] [serveur] [clé] < actions
+//!
+//! Actions lues sur l'entrée standard, une par ligne :
+//!   move X Y (0..65535) | down | up | wheel DY | key CODE_HEXA | wait MS | shot FICHIER.ppm
+//!   clip TEXTE | latency N
+
+use anyhow::{Context, Result};
+use std::io::BufRead;
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use vifdesk_engine::client::{dial, Event, RelayConfig, Session, Target};
+use vifdesk_engine::core::{auth::{Credential, Secret}, proto::*};
+use vifdesk_engine::{config::Config, host};
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,quinn=warn")).init();
+    vifdesk_engine::platform::init();
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let arg = |i: usize| a.get(i).cloned().unwrap_or_default();
+    let rt = vifdesk_engine::runtime()?;
+    match arg(0).as_str() {
+        "hote" => rt.block_on(async {
+            let c = Config::load()?;
+            let h = host::Host::start(
+                host::HostOptions {
+                    name: vifdesk_engine::platform::hostname(),
+                    id: c.id,
+                    identity: c.identity(),
+                    port: arg(2).parse().unwrap_or(c.port),
+                    secrets: vec![Secret::new(&arg(1))],
+                    relay: arg(3),
+                    relay_key: arg(4),
+                },
+                |e| println!("evenement {e:?}"),
+            )?;
+            println!("id {} port {}", c.id, h.port());
+            std::future::pending::<()>().await;
+            Ok(())
+        }),
+        "client" => {
+            let target: Target = arg(1).parse()?;
+            let relay = RelayConfig { host: arg(4), key: arg(5) };
+            let (tx, rx) = channel();
+            let t = Instant::now();
+            let s = rt.block_on(async {
+                let link = dial(&target, &relay).await?;
+                println!("liaison {:?} vers {} en {:?}", link.via, link.addr, t.elapsed());
+                let tx = Mutex::new(tx);
+                link.login("sonde", Credential::Password(arg(2)), move |e| drop(tx.lock().unwrap().send(e)))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))
+            })?;
+            let s = Arc::new(s);
+            wait_frame(&rx, Duration::from_secs(5))?;
+            println!("première image {:?} en {:?} chez {}", s.screen().size(), t.elapsed(), s.host_name);
+            for line in std::io::stdin().lock().lines() {
+                act(&s, &rx, &line?)?;
+            }
+            let secs: f64 = arg(3).parse().unwrap_or(0.0);
+            if secs > 0.0 {
+                let before = s.screen().stats;
+                let t = Instant::now();
+                while t.elapsed().as_secs_f64() < secs {
+                    if let Ok(Event::Closed(w)) = rx.recv_timeout(Duration::from_millis(50)) {
+                        anyhow::bail!("fermé : {w}");
+                    }
+                }
+                let a = s.screen().stats;
+                let n = a.frames - before.frames;
+                println!(
+                    "{:.1} images/s, {:.0} kb/s, décodage {:.2} ms/image, rtt {:?}",
+                    n as f64 / secs,
+                    (a.bytes - before.bytes) as f64 * 8.0 / 1000.0 / secs,
+                    (a.decode - before.decode).as_secs_f64() * 1000.0 / n.max(1) as f64,
+                    s.rtt(),
+                );
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(())
+        }
+        _ => anyhow::bail!("usage : voir l'en-tête du fichier"),
+    }
+}
+
+fn wait_frame(rx: &std::sync::mpsc::Receiver<Event>, max: Duration) -> Result<bool> {
+    let end = Instant::now() + max;
+    loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(Event::Frame) => return Ok(true),
+            Ok(Event::Closed(w)) => anyhow::bail!("fermé : {w}"),
+            Ok(Event::Notice(n)) => println!("avis : {n}"),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn act(s: &Session, rx: &std::sync::mpsc::Receiver<Event>, line: &str) -> Result<()> {
+    let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+    match cmd {
+        "" => {}
+        "move" => {
+            let (x, y) = rest.split_once(' ').context("move X Y")?;
+            s.send(ClientMsg::MouseMove { x: x.parse()?, y: y.parse()? });
+        }
+        "down" | "up" => s.send(ClientMsg::MouseButton { button: MouseButton::Left, down: cmd == "down" }),
+        "wheel" => s.send(ClientMsg::Wheel { dx: 0, dy: rest.parse()? }),
+        "key" => {
+            let scancode = u16::from_str_radix(rest, 16)?;
+            s.send(ClientMsg::Key { scancode, down: true });
+            s.send(ClientMsg::Key { scancode, down: false });
+        }
+        "clip" => s.send(ClientMsg::Clipboard(rest.into())),
+        "wait" => std::thread::sleep(Duration::from_millis(rest.parse()?)),
+        "shot" => {
+            let g = s.screen();
+            let (w, h) = g.size();
+            let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+            g.pixels().chunks_exact(4).for_each(|p| out.extend([p[2], p[1], p[0]]));
+            std::fs::write(rest, out)?;
+        }
+        // Temps entre l'envoi d'une touche et l'arrivée, décodée, de l'image qui en résulte.
+        "latency" => {
+            let mut v = Vec::new();
+            for i in 0..rest.parse::<usize>()? {
+                while wait_frame(rx, Duration::from_millis(120))? {}
+                let t = Instant::now();
+                let scancode = [0x1E, 0x30][i % 2];
+                s.send(ClientMsg::Key { scancode, down: true });
+                if wait_frame(rx, Duration::from_millis(500))? {
+                    v.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                s.send(ClientMsg::Key { scancode, down: false });
+            }
+            v.sort_by(f64::total_cmp);
+            anyhow::ensure!(!v.is_empty(), "aucune réaction de l'hôte");
+            println!(
+                "latence touche -> image décodée : médiane {:.1} ms, 95e centile {:.1} ms ({} mesures)",
+                v[v.len() / 2],
+                v[v.len() * 95 / 100],
+                v.len()
+            );
+        }
+        _ => anyhow::bail!("action inconnue : {cmd}"),
+    }
+    Ok(())
+}

@@ -1,0 +1,171 @@
+// Pas de fenêtre de console sous Windows ; les commandes texte se rattachent au terminal appelant.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod home;
+mod keys;
+mod quad;
+mod shell;
+mod theme;
+mod viewer;
+
+use anyhow::{bail, ensure, Context, Result};
+use home::options as host_options;
+use std::io::BufRead;
+use std::time::Duration;
+use vifdesk_engine::config::Config;
+use vifdesk_engine::core::auth::{self, Secret, MIN_PASSWORD};
+use vifdesk_engine::host::Host;
+use vifdesk_engine::platform;
+
+const HELP: &str = "\
+Vifdesk : contrôle de poste à distance
+
+  vifdesk                    ouvre la fenêtre d'accueil
+  vifdesk view CIBLE         contrôle un poste (identifiant à 9 chiffres ou adresse[:port])
+  vifdesk host               partage ce poste sans fenêtre
+  vifdesk password           définit le mot de passe permanent, lu sur l'entrée standard
+  vifdesk autostart on|off   partage ce poste à chaque ouverture de session
+  vifdesk id                 affiche l'identifiant de ce poste";
+
+fn main() {
+    platform::attach_console();
+    platform::init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,quinn=warn,winit=warn")).init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(e) = run(&args) {
+        eprintln!("vifdesk : {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(args: &[&str]) -> Result<()> {
+    match args {
+        [] => shell::run(
+            shell::WindowSpec { title: "Vifdesk".into(), size: (820.0, 480.0), min: (720.0, 420.0) },
+            home::Home::new()?,
+        ),
+        ["view", target @ ..] if !target.is_empty() => {
+            let target = target.join(" ").parse()?;
+            shell::run(
+                shell::WindowSpec { title: format!("{target} - Vifdesk"), size: (1280.0, 760.0), min: (480.0, 320.0) },
+                viewer::Viewer::new(target)?,
+            )
+        }
+        ["host"] => host(),
+        ["password"] => {
+            let p = read_line().context("mot de passe attendu sur l'entrée standard")?;
+            ensure!(p.chars().count() >= MIN_PASSWORD, "{MIN_PASSWORD} caractères au minimum");
+            Config::update(|c| c.set_password(Some(&p)))?;
+            println!("Mot de passe permanent défini.");
+            Ok(())
+        }
+        ["autostart", v @ ("on" | "off")] => autostart(*v == "on"),
+        ["id"] => {
+            println!("{}", Config::load()?.id);
+            Ok(())
+        }
+        ["-h" | "--help" | "help"] => {
+            println!("{HELP}");
+            Ok(())
+        }
+        ["-V" | "--version"] => {
+            println!("vifdesk {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => bail!("commande inconnue\n\n{HELP}"),
+    }
+}
+
+fn read_line() -> Option<String> {
+    let l = std::io::stdin().lock().lines().next()?.ok()?;
+    Some(l.trim_end_matches(['\r', '\n']).to_owned()).filter(|l| !l.is_empty())
+}
+
+/// Un seul processus partage le poste à la fois. Le verrou disparaît avec le processus.
+pub fn single_instance(cfg: &Config) -> Result<Option<std::fs::File>> {
+    let f = std::fs::File::create(cfg.path().with_file_name("host.lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn host() -> Result<()> {
+    let mut cfg = Config::load()?;
+    let _lock = single_instance(&cfg)?.context("ce poste est déjà partagé par un autre processus Vifdesk")?;
+    // Sans mot de passe permanent, un temporaire est créé et affiché.
+    let temporary = (!cfg.has_password()).then(auth::random_password);
+    println!("Identifiant : {}", cfg.id);
+    if let Some(p) = &temporary {
+        println!("Mot de passe temporaire : {p}");
+    }
+    let stamp = |c: &Config| std::fs::metadata(c.path()).and_then(|m| m.modified()).ok();
+    vifdesk_engine::runtime()?.block_on(async move {
+        loop {
+            let secrets: Vec<Secret> = cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect();
+            let host = Host::start(host_options(&cfg, secrets), |e| log::info!("{e:?}"))?;
+            println!("À l'écoute sur le port UDP {}", host.port());
+            // Les réglages modifiés depuis l'accueil ou la ligne de commande s'appliquent sans relancer.
+            let mut seen = stamp(&cfg);
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let now = stamp(&cfg);
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                let Ok(new) = Config::load() else { continue };
+                let network = (new.port, &new.relay, &new.relay_key) != (cfg.port, &cfg.relay, &cfg.relay_key);
+                cfg = new;
+                if network {
+                    break;
+                }
+                host.set_secrets(cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect());
+            }
+        }
+    })
+}
+
+#[cfg(windows)]
+fn autostart(on: bool) -> Result<()> {
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let mut c = std::process::Command::new("reg");
+    if on {
+        check_unattended()?;
+        let exe = format!("\"{}\" host", std::env::current_exe()?.display());
+        c.args(["add", KEY, "/v", "Vifdesk", "/t", "REG_SZ", "/d", &exe, "/f"]);
+    } else {
+        c.args(["delete", KEY, "/v", "Vifdesk", "/f"]);
+    }
+    let out = c.output().context("commande reg")?;
+    ensure!(out.status.success(), "registre : {}", String::from_utf8_lossy(&out.stderr).trim());
+    println!("Démarrage automatique {}.", if on { "activé" } else { "désactivé" });
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn autostart(on: bool) -> Result<()> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".config")))
+        .context("dossier personnel introuvable")?;
+    let path = base.join("autostart/vifdesk.desktop");
+    if on {
+        check_unattended()?;
+        std::fs::create_dir_all(path.parent().context("chemin invalide")?)?;
+        let exe = std::env::current_exe()?;
+        let text = format!("[Desktop Entry]\nType=Application\nName=Vifdesk\nExec=\"{}\" host\n", exe.display());
+        std::fs::write(&path, text)?;
+    } else if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    println!("Démarrage automatique {}.", if on { "activé" } else { "désactivé" });
+    Ok(())
+}
+
+fn check_unattended() -> Result<()> {
+    ensure!(Config::load()?.has_password(), "définir d'abord un mot de passe permanent : vifdesk password");
+    Ok(())
+}

@@ -49,6 +49,8 @@ struct Shared {
     sessions: Mutex<BTreeMap<u32, Connection>>,
     next: AtomicU32,
     pending: AtomicUsize,
+    /// Threads d'injection en vie : chacun relâche ses touches avant de finir.
+    inputs: Arc<AtomicUsize>,
     events: Events,
 }
 
@@ -81,6 +83,7 @@ impl Host {
             sessions: Mutex::default(),
             next: AtomicU32::new(1),
             pending: AtomicUsize::new(0),
+            inputs: Arc::default(),
             events: Arc::new(events),
         });
         let mut tasks = vec![tokio::spawn(accept_loop(net.clone(), shared.clone()))];
@@ -115,6 +118,11 @@ impl Drop for Host {
     fn drop(&mut self) {
         self.tasks.iter().for_each(|t| t.abort());
         self.net.endpoint.close(0u32.into(), "hôte arrêté".as_bytes());
+        // Quitter tout de suite laisserait enfoncées les touches tenues par un client.
+        let end = Instant::now() + Duration::from_millis(500);
+        while self.shared.inputs.load(Ordering::Acquire) > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -244,10 +252,14 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, mut rx: Rec
     };
     let (input, input_rx) = std::sync::mpsc::channel::<ClientMsg>();
     {
-        let (pointer, ctl) = (pointer.clone(), ctl.clone());
+        let (pointer, ctl, alive) = (pointer.clone(), ctl.clone(), shared.inputs.clone());
+        alive.fetch_add(1, Ordering::AcqRel);
         std::thread::Builder::new()
             .name("vifdesk-input".into())
-            .spawn(move || input_loop(input_rx, &pointer, &ctl))
+            .spawn(move || {
+                input_loop(input_rx, &pointer, &ctl);
+                alive.fetch_sub(1, Ordering::AcqRel);
+            })
             .expect("création de thread");
     }
 

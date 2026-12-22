@@ -40,6 +40,10 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - Desktop Duplication : la première image peut être noire, voir `first` dans `windows/dxgi.rs`.
 - MinGW : `.cargo/config.toml` lie libstdc++ en statique. Vérifier les DLL après un changement de
   dépendance C++ (commande dans la compétence `version-windows`).
+- Fin de session : une touche tenue doit toujours être relâchée. `Input::release_all` attend la prise en
+  compte par le système, et `Host` attend ses threads d'injection avant de disparaître.
+- egui suit le thème du système : garder `set_theme(Dark)`, sinon le texte devient illisible sur un
+  Windows en thème clair (invisible sous Linux).
 - Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.
 - Toute modification du format des messages impose d'augmenter `VERSION` dans `proto.rs`.
 

@@ -35,7 +35,9 @@ pub fn apply(ctx: &egui::Context) {
         w.expansion = 0.0;
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
-    ctx.set_visuals(v);
+    // Sans choix explicite, egui suivrait le thème clair du système et mélangerait les deux.
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, v);
     ctx.global_style_mut(|s| {
         s.spacing.button_padding = egui::vec2(12.0, 7.0);
         s.spacing.item_spacing = egui::vec2(8.0, 8.0);

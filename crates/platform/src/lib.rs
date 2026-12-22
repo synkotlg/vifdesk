@@ -116,6 +116,8 @@ trait Inject: Send {
     fn key(&mut self, scancode: u16, down: bool) -> Result<()>;
     /// Le système répète-t-il de lui-même une touche virtuelle maintenue ?
     fn auto_repeats(&self) -> bool;
+    /// Attend que le système ait pris en compte tout ce qui précède.
+    fn settle(&mut self) {}
 }
 
 /// Clavier et souris virtuels. Mémorise ce qui est enfoncé pour pouvoir tout relâcher.
@@ -164,6 +166,8 @@ impl Input {
         for b in std::mem::take(&mut self.buttons) {
             let _ = self.imp.mouse_button(b, false);
         }
+        // Sans attendre, fermer juste après pourrait laisser une touche enfoncée sur le poste.
+        self.imp.settle();
     }
 }
 

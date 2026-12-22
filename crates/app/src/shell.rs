@@ -106,6 +106,7 @@ impl Gfx {
             .with_title(&spec.title)
             .with_inner_size(LogicalSize::new(spec.size.0, spec.size.1))
             .with_min_inner_size(LogicalSize::new(spec.min.0, spec.min.1))
+            .with_theme(Some(winit::window::Theme::Dark))
             .with_window_icon(Icon::from_rgba(icon_rgba(64), 64, 64).ok())
             .with_visible(false);
         let template = ConfigTemplateBuilder::new().with_depth_size(0).with_stencil_size(0).prefer_hardware_accelerated(None);

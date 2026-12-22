@@ -353,6 +353,10 @@ impl Inject for XTest {
     fn auto_repeats(&self) -> bool {
         true
     }
+
+    fn settle(&mut self) {
+        let _ = self.conn.get_input_focus().map(|c| c.reply());
+    }
 }
 
 /// Code « set 1 » vers code evdev du noyau Linux ; X11 y ajoute 8.

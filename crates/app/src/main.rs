@@ -115,7 +115,7 @@ fn host() -> Result<()> {
         println!("Mot de passe temporaire : {p}");
     }
     let stamp = |c: &Config| std::fs::metadata(c.path()).and_then(|m| m.modified()).ok();
-    vifdesk_engine::runtime()?.block_on(async move {
+    let share = async move {
         loop {
             let secrets: Vec<Secret> = cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect();
             let host = Host::start(host_options(&cfg, secrets), |e| log::info!("{e:?}"))?;
@@ -138,7 +138,28 @@ fn host() -> Result<()> {
                 host.set_secrets(cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect());
             }
         }
+    };
+    vifdesk_engine::runtime()?.block_on(async {
+        tokio::select! {
+            r = share => r,
+            // Arrêt propre : l'hôte relâche les touches et prévient les clients.
+            _ = stop_requested() => Ok(()),
+        }
     })
+}
+
+async fn stop_requested() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        return;
+    }
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 #[cfg(windows)]

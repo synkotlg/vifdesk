@@ -9,7 +9,7 @@ vifdesk-engine.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
 egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "x11"] }
 egui_glow = { version = "0.38", default-features = false, features = ["winit"] }

@@ -22,6 +22,7 @@ $t.Add_TextChanged({ [IO.File]::WriteAllText("$env:TEMOIN.txt", $t.Text) })
 $t.Add_MouseDown({ $p = [Windows.Forms.Cursor]::Position; [IO.File]::WriteAllText("$env:TEMOIN.clic", "$($p.X),$($p.Y)") })
 $t.Add_MouseWheel({ [IO.File]::WriteAllText("$env:TEMOIN.molette", "$($_.Delta)") })
 $f.Controls.Add($t)
+$f.Add_Shown({ $f.Activate(); [IO.File]::WriteAllText("$env:TEMOIN.pret", '') })
 [Windows.Forms.Application]::Run($f)
 '@
 Set-Content "$tmp/temoin.ps1" $temoin
@@ -32,7 +33,9 @@ function Essai($nom, $gdi) {
     Remove-Item "$tmp/$nom.*" -ErrorAction SilentlyContinue
     $env:VIFDESK_GDI = if ($gdi) { '1' } else { $null }
     $f = Start-Process powershell "-STA -ExecutionPolicy Bypass -WindowStyle Hidden -File $tmp/temoin.ps1" -PassThru
-    Start-Sleep 4
+    for ($i = 0; $i -lt 120 -and -not (Test-Path "$tmp/$nom.pret"); $i++) { Start-Sleep -Milliseconds 500 }
+    Verifier (Test-Path "$tmp/$nom.pret") "fenêtre témoin prête"
+    Start-Sleep 1
     $env:VIFDESK_DIR = "$tmp/hote"
     $h = Start-Process "$bin/examples/sonde.exe" "hote essai-local 47210" -PassThru -NoNewWindow `
         -RedirectStandardOutput "$out/$nom-hote.txt" -RedirectStandardError "$out/$nom-hote.log"

@@ -34,6 +34,7 @@ fn main() -> Result<()> {
                     secrets: vec![Secret::new(&arg(1))],
                     relay: arg(3),
                     relay_key: arg(4),
+                    internet: false,
                 },
                 |e| println!("evenement {e:?}"),
             )?;

@@ -1,5 +1,6 @@
 //! Réglages persistants du poste.
 
+use crate::hosting::Hosting;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,9 @@ pub struct Config {
     pub relay: String,
     #[serde(default)]
     pub relay_key: String,
+    /// Ce poste héberge lui-même son accès par Internet, en ouvrant un port sur sa box.
+    #[serde(default)]
+    pub internet: bool,
     #[serde(default)]
     pub recent: Vec<Recent>,
     #[serde(skip)]
@@ -89,6 +93,7 @@ impl Config {
                     port: HOST_PORT,
                     relay: String::new(),
                     relay_key: String::new(),
+                    internet: false,
                     recent: Vec::new(),
                     path,
                 };
@@ -155,6 +160,28 @@ impl Config {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Note l'état de l'hébergement pour les autres processus : quand le partage tourne sans fenêtre,
+    /// l'accueil doit pouvoir afficher l'adresse. `None` à l'arrêt.
+    pub fn note_hosting(&self, s: Option<&Hosting>) {
+        let p = self.path.with_file_name("internet.json");
+        let r = match s.map(serde_json::to_vec) {
+            Some(Ok(b)) => write_private(&p, &b),
+            Some(Err(e)) => Err(e.into()),
+            None => {
+                let _ = std::fs::remove_file(&p);
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            log::warn!("état de l'hébergement non enregistré : {e:#}");
+        }
+    }
+
+    /// État noté par le processus qui partage ce poste.
+    pub fn noted_hosting(&self) -> Option<Hosting> {
+        serde_json::from_slice(&std::fs::read(self.path.with_file_name("internet.json")).ok()?).ok()
     }
 }
 

@@ -27,3 +27,9 @@ Outils : `xvfb openbox xterm xdotool xclip imagemagick`.
 Comparer toujours au résultat obtenu avant le changement, sur la même machine.
 Internet simulé : deux espaces réseau derrière deux NAT (`iptables MASQUERADE`), `vifdesk-relay` au milieu ;
 `--random-fully` empêche la liaison directe et force le relais.
+
+Accès hébergé par l'hôte (UPnP) : remplacer la box de l'hôte par `miniupnpd` et des chaînes nftables
+(`upnp_table_name`, `upnp_forward_chain`, `upnp_nat_chain`), donner à son interface extérieure une adresse
+publique, par exemple 82.65.1.2, puis `vifdesk internet on`. Vérifier avec `nft list ruleset` que le port
+s'ouvre, puis disparaît quand on décoche la case et à la fermeture. Avec une adresse extérieure en
+100.64.0.0/10, l'application doit expliquer pourquoi c'est impossible.

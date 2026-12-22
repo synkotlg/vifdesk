@@ -10,6 +10,7 @@ use vifdesk_engine::client::Target;
 use vifdesk_engine::config::{Config, Recent};
 use vifdesk_engine::core::auth::{self, Secret};
 use vifdesk_engine::host::{Host, HostEvent, HostOptions};
+use vifdesk_engine::hosting::Hosting;
 use vifdesk_engine::platform;
 use winit::event::WindowEvent;
 use winit::window::Window;
@@ -26,6 +27,7 @@ pub struct Home {
     waker: Option<Waker>,
     sessions: BTreeMap<u32, String>,
     relay: Option<(bool, String)>,
+    internet: Option<Hosting>,
     target: String,
     error: String,
     settings: Option<SettingsForm>,
@@ -55,6 +57,7 @@ impl Home {
             waker: None,
             sessions: BTreeMap::new(),
             relay: None,
+            internet: None,
             target: String::new(),
             error: String::new(),
             settings: None,
@@ -72,6 +75,7 @@ impl Home {
         self.host = None;
         self.sessions.clear();
         self.relay = None;
+        self.internet = None;
         let _guard = self.rt.enter();
         let (tx, waker) = (Mutex::new(self.tx.clone()), self.waker.clone());
         let host = Host::start(crate::host_options(&self.cfg, self.secrets()), move |e| {
@@ -110,6 +114,8 @@ impl Home {
         });
         if self.lock.is_none() {
             ui.label("Déjà partagé en arrière-plan par un autre processus Vifdesk.");
+            self.internet = self.cfg.noted_hosting();
+            self.hosting(ui);
             return;
         }
         ui.label(theme::muted("Mot de passe temporaire, valable jusqu'à la fermeture"));
@@ -126,12 +132,13 @@ impl Home {
             }
         });
         let (color, text) = match (&self.relay, self.cfg.relay.is_empty()) {
-            (_, true) => (theme::MUTED, "Joignable sur le réseau local et par adresse".to_owned()),
+            (_, true) => (theme::MUTED, "Joignable sur le réseau local".to_owned()),
             (Some((true, _)), _) => (theme::ACCENT, format!("Joignable par Internet via {}", self.cfg.relay)),
             (Some((false, why)), _) => (theme::DANGER, format!("Serveur de mise en relation : {why}")),
             (None, _) => (theme::MUTED, "Connexion au serveur de mise en relation".to_owned()),
         };
         ui.colored_label(color, text);
+        self.hosting(ui);
         ui.add_space(6.0);
         ui.separator();
         if self.sessions.is_empty() {
@@ -146,6 +153,41 @@ impl Home {
                     }
                 }
             });
+        }
+    }
+
+    /// Accès par Internet hébergé par ce poste.
+    fn hosting(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.cfg.internet;
+        if ui.checkbox(&mut on, "Héberger l'accès par Internet").changed() && self.save(|c| c.internet = on) {
+            self.internet = None;
+            self.cfg.note_hosting(None);
+            if let Some(h) = &self.host {
+                h.set_internet(on);
+            }
+        }
+        if !self.cfg.internet {
+            ui.label(theme::muted("Ouvre un port sur la box ; mot de passe exigé."));
+            return;
+        }
+        match &self.internet {
+            None | Some(Hosting::Opening) => {
+                ui.label(theme::muted("Ouverture du port sur la box"));
+                if self.lock.is_none() {
+                    // L'état vient d'un autre processus : le relire jusqu'à la réponse de la box.
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                }
+            }
+            Some(Hosting::Open(address)) => {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(address).monospace().size(18.0).color(theme::ACCENT));
+                    if ui.button("Copier").clicked() {
+                        ui.ctx().copy_text(address.clone());
+                    }
+                });
+                ui.label(theme::muted("Adresse à saisir sur l'autre poste, depuis l'extérieur"));
+            }
+            Some(Hosting::Failed(why)) => drop(ui.colored_label(theme::DANGER, why)),
         }
     }
 
@@ -234,8 +276,8 @@ impl Home {
                     }
                 }
                 ui.add_space(8.0);
-                ui.strong("Accès par Internet");
-                ui.label(theme::muted("Adresse de votre serveur vifdesk-relay. Vide : réseau local seulement."));
+                ui.strong("Serveur de mise en relation");
+                ui.label(theme::muted("Facultatif : votre serveur vifdesk-relay, quand la box ne permet pas l'hébergement."));
                 egui::Grid::new("relais").num_columns(2).show(ui, |ui| {
                     ui.label("Serveur");
                     ui.add(egui::TextEdit::singleline(&mut f.relay).hint_text("exemple.fr").desired_width(260.0));
@@ -282,6 +324,10 @@ impl View for Home {
         while let Ok(e) = self.rx.try_recv() {
             match e {
                 HostEvent::Relay { online, detail } => self.relay = Some((online, detail)),
+                HostEvent::Internet(s) => {
+                    self.cfg.note_hosting(Some(&s));
+                    self.internet = Some(s);
+                }
                 HostEvent::SessionStarted { session, name, addr } => {
                     self.sessions.insert(session, format!("{name} ({})", addr.ip()));
                     // Un contrôle à distance ne doit jamais passer inaperçu.
@@ -310,11 +356,14 @@ impl View for Home {
                     theme::card().show(ui, |ui| {
                         ui.set_min_height(h);
                         ui.set_width(ui.available_width());
-                        if i == 0 {
-                            self.this_desk(ui);
-                        } else {
-                            self.other_desk(ui);
-                        }
+                        // Sans cela, les colonnes d'egui étirent les mots pour remplir chaque ligne.
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            if i == 0 {
+                                self.this_desk(ui);
+                            } else {
+                                self.other_desk(ui);
+                            }
+                        });
                     });
                 }
             });
@@ -332,5 +381,6 @@ pub fn options(cfg: &Config, secrets: Vec<Secret>) -> HostOptions {
         secrets,
         relay: cfg.relay.clone(),
         relay_key: cfg.relay_key.clone(),
+        internet: cfg.internet,
     }
 }

@@ -15,6 +15,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - `crates/core` : codec d'écran, protocole, authentification, QUIC. Aucun appel système.
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
+  `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut.
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
 
@@ -44,6 +45,8 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   compte par le système, et `Host` attend ses threads d'injection avant de disparaître.
 - egui suit le thème du système : garder `set_theme(Dark)`, sinon le texte devient illisible sur un
   Windows en thème clair (invisible sous Linux).
+- UPnP : les box répondent de façons très diverses (adresse vide, durée refusée, port déjà pris). Ne jamais
+  montrer leur réponse brute ; essayer avec `miniupnpd`, pas seulement avec la fausse box des tests.
 - Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.
 - Toute modification du format des messages impose d'augmenter `VERSION` dans `proto.rs`.
 

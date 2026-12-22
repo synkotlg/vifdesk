@@ -20,11 +20,16 @@ bascule en plein écran ; sous Windows, `Alt+Tab` et la touche Windows partent a
 
 ## Accès par Internet
 
-Deux possibilités :
-
-- **Adresse directe** : ouvrir le port UDP 47110 sur la box du poste à contrôler, puis se connecter à son
-  adresse. Un VPN de type WireGuard ou Tailscale convient aussi.
-- **Par identifiant** : installer `vifdesk-relay` sur un petit serveur public.
+- **Hébergé par le poste à contrôler** : cocher « Héberger l'accès par Internet » dans sa fenêtre
+  d'accueil (ou `vifdesk internet on`). Il ouvre lui-même un port sur la box et affiche l'adresse à saisir
+  sur l'autre poste. Aucun serveur n'est nécessaire. Le port se referme quand on décoche la case ou qu'on
+  ferme Vifdesk, et au plus tard en une heure après un arrêt brutal si la box gère les durées.
+  Le poste devient joignable depuis tout Internet : choisir un mot de passe permanent long.
+- **Port ouvert à la main**, si la box n'a pas l'UPnP : port UDP 47110 vers le poste à contrôler, puis
+  saisir l'adresse Internet de la box.
+- **VPN** de type WireGuard ou Tailscale, ou **serveur `vifdesk-relay`** : les seules solutions quand
+  l'opérateur partage une même adresse entre plusieurs clients (Vifdesk le signale). Le serveur permet
+  aussi de se connecter par identifiant.
 
       vifdesk-relay --key UNE_LONGUE_CLE --data /var/lib/vifdesk
 

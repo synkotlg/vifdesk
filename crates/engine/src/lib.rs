@@ -3,6 +3,7 @@
 pub mod client;
 pub mod config;
 pub mod host;
+pub mod hosting;
 
 mod clip;
 mod discovery;

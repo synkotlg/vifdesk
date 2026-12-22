@@ -14,7 +14,8 @@ use std::io::BufRead;
 use std::time::Duration;
 use vifdesk_engine::config::Config;
 use vifdesk_engine::core::auth::{self, Secret, MIN_PASSWORD};
-use vifdesk_engine::host::Host;
+use vifdesk_engine::host::{Host, HostEvent};
+use vifdesk_engine::hosting::Hosting;
 use vifdesk_engine::platform;
 
 const HELP: &str = "\
@@ -25,6 +26,8 @@ Vifdesk : contrôle de poste à distance
   vifdesk host               partage ce poste sans fenêtre
   vifdesk password           définit le mot de passe permanent, lu sur l'entrée standard
   vifdesk autostart on|off   partage ce poste à chaque ouverture de session
+  vifdesk internet on|off    héberge l'accès par Internet en ouvrant un port sur la box
+  vifdesk internet           affiche l'adresse à saisir depuis l'extérieur
   vifdesk id                 affiche l'identifiant de ce poste";
 
 fn main() {
@@ -74,6 +77,17 @@ fn run(args: &[&str]) -> Result<()> {
             Ok(())
         }
         ["autostart", v @ ("on" | "off")] => autostart(*v == "on"),
+        ["internet", v @ ("on" | "off")] => {
+            let on = *v == "on";
+            let cfg = Config::update(|c| c.internet = on)?;
+            cfg.note_hosting(None);
+            println!("Accès par Internet {}.", if on { "activé" } else { "désactivé" });
+            if single_instance(&cfg)?.is_some() {
+                println!("Il s'appliquera au prochain partage de ce poste.");
+            }
+            Ok(())
+        }
+        ["internet"] => internet(),
         ["id"] => {
             println!("{}", Config::load()?.id);
             Ok(())
@@ -88,6 +102,18 @@ fn run(args: &[&str]) -> Result<()> {
         }
         _ => bail!("commande inconnue\n\n{HELP}"),
     }
+}
+
+fn internet() -> Result<()> {
+    let cfg = Config::load()?;
+    ensure!(cfg.internet, "accès par Internet désactivé : vifdesk internet on");
+    ensure!(single_instance(&cfg)?.is_none(), "ce poste n'est pas partagé en ce moment");
+    match cfg.noted_hosting() {
+        Some(Hosting::Open(address)) => println!("{address}"),
+        Some(Hosting::Failed(why)) => bail!(why),
+        Some(Hosting::Opening) | None => bail!("ouverture du port en cours"),
+    }
+    Ok(())
 }
 
 fn read_line() -> Option<String> {
@@ -118,7 +144,20 @@ fn host() -> Result<()> {
     let share = async move {
         loop {
             let secrets: Vec<Secret> = cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect();
-            let host = Host::start(host_options(&cfg, secrets), |e| log::info!("{e:?}"))?;
+            let host = {
+                let noted = cfg.clone();
+                Host::start(host_options(&cfg, secrets), move |e| match e {
+                    HostEvent::Internet(s) => {
+                        noted.note_hosting(Some(&s));
+                        match s {
+                            Hosting::Opening => {}
+                            Hosting::Open(a) => println!("Joignable par Internet : {a}"),
+                            Hosting::Failed(why) => println!("Accès par Internet : {why}"),
+                        }
+                    }
+                    e => log::info!("{e:?}"),
+                })?
+            };
             println!("À l'écoute sur le port UDP {}", host.port());
             // Les réglages modifiés depuis l'accueil ou la ligne de commande s'appliquent sans relancer.
             let mut seen = stamp(&cfg);
@@ -135,6 +174,7 @@ fn host() -> Result<()> {
                 if network {
                     break;
                 }
+                host.set_internet(cfg.internet);
                 host.set_secrets(cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect());
             }
         }

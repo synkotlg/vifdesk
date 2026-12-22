@@ -21,6 +21,10 @@ pub const MAX_CLIPBOARD: usize = 4 << 20;
 pub struct DeskId(u32);
 
 impl DeskId {
+    pub fn number(self) -> u32 {
+        self.0
+    }
+
     pub fn random() -> Self {
         Self(rand::random_range(100_000_000..1_000_000_000))
     }

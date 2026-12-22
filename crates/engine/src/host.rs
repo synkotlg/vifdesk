@@ -1,6 +1,7 @@
 //! Côté poste contrôlé.
 
 use crate::flow::{Credit, Flow, Path, Rate};
+use crate::hosting::{self, Hosting};
 use crate::{clip, discovery, rendezvous};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -30,12 +31,16 @@ pub struct HostOptions {
     pub secrets: Vec<Secret>,
     pub relay: String,
     pub relay_key: String,
+    /// Ouvrir un port sur la box pour être joignable par Internet sans serveur.
+    pub internet: bool,
 }
 
 #[derive(Clone, Debug)]
 pub enum HostEvent {
     /// Joignable par identifiant via le serveur de mise en relation, ou plus.
     Relay { online: bool, detail: String },
+    /// Accès par Internet hébergé par ce poste.
+    Internet(Hosting),
     SessionStarted { session: u32, name: String, addr: SocketAddr },
     SessionEnded { session: u32 },
 }
@@ -58,6 +63,9 @@ struct Shared {
 pub struct Host {
     shared: Arc<Shared>,
     port: u16,
+    /// Port extérieur souhaité, et identifiant pour en choisir un autre s'il est pris.
+    wanted: (u16, DeskId),
+    hosting: Mutex<Option<hosting::Handle>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     net: Arc<Bound>,
 }
@@ -96,7 +104,20 @@ impl Host {
         if !o.relay.is_empty() {
             tasks.push(tokio::spawn(relay_loop(net.clone(), shared.clone(), o.relay, o.relay_key, id)));
         }
-        Ok(Self { shared, port, tasks, net })
+        let wanted = (if o.port == 0 { port } else { o.port }, id);
+        let host = Self { shared, port, wanted, hosting: Mutex::default(), tasks, net };
+        host.set_internet(o.internet);
+        Ok(host)
+    }
+
+    /// Ouvre ou referme l'accès par Internet, sans interrompre les sessions en cours.
+    pub fn set_internet(&self, on: bool) {
+        let mut h = self.hosting.lock().unwrap();
+        if on != h.is_some() {
+            let shared = self.shared.clone();
+            let (port, id) = self.wanted;
+            *h = on.then(|| hosting::Handle::start(self.port, port, id.number(), move |s| (shared.events)(HostEvent::Internet(s))));
+        }
     }
 
     pub fn port(&self) -> u16 {
@@ -122,6 +143,9 @@ impl Drop for Host {
         let end = Instant::now() + Duration::from_millis(500);
         while self.shared.inputs.load(Ordering::Acquire) > 0 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(h) = self.hosting.lock().unwrap().take() {
+            h.close(Duration::from_secs(1));
         }
     }
 }

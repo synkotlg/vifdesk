@@ -79,11 +79,22 @@ pub async fn dial(target: &Target, relay: &RelayConfig) -> Result<Link> {
     Ok(Link { addr: conn.remote_address(), conn, via, _net: net })
 }
 
+#[derive(Debug)]
+struct NotOnLan;
+
+impl std::fmt::Display for NotOnLan {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("poste absent du réseau local")
+    }
+}
+
+impl std::error::Error for NotOnLan {}
+
 async fn by_id(net: &Arc<Bound>, id: DeskId, relay: &RelayConfig) -> Result<(Connection, Via)> {
     let mut tries: JoinSet<Result<(Connection, Via)>> = JoinSet::new();
     let n = net.clone();
     tries.spawn(async move {
-        let addr = discovery::find(id).await?.ok_or_else(|| anyhow!("poste absent du réseau local"))?;
+        let addr = discovery::find(id).await?.ok_or(NotOnLan)?;
         Ok((n.connect(addr)?.await?, Via::Direct))
     });
     if !relay.host.is_empty() {
@@ -97,7 +108,11 @@ async fn by_id(net: &Arc<Bound>, id: DeskId, relay: &RelayConfig) -> Result<(Con
                 Ok(Ok(found)) => return Ok(found),
                 Ok(Err(e)) => {
                     log::info!("tentative : {e:#}");
-                    why = e;
+                    // Avec un serveur configuré, c'est sa réponse qui explique l'échec, pas
+                    // l'absence du poste sur le réseau local.
+                    if !e.is::<NotOnLan>() {
+                        why = e;
+                    }
                 }
                 Err(e) => log::warn!("tentative interrompue : {e}"),
             }

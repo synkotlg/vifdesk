@@ -45,11 +45,14 @@ pub struct EncodeParams {
     pub refine: Refine,
     /// Nombre maximal de tuiles affinées dans cette image.
     pub refine_budget: usize,
+    /// Temps passé à attendre la liaison avant cette image. Sans lui, une liaison lente ferait
+    /// passer une vidéo pour une suite d'images isolées.
+    pub waited_ms: u64,
 }
 
 impl Default for EncodeParams {
     fn default() -> Self {
-        Self { jpeg_quality: 75, video_kbps: 8000, allow_video: true, refine: Refine::Lossless, refine_budget: 64 }
+        Self { jpeg_quality: 75, video_kbps: 8000, allow_video: true, refine: Refine::Lossless, refine_budget: 64, waited_ms: 0 }
     }
 }
 
@@ -161,7 +164,7 @@ impl Encoder {
         if let Some(f) = frame {
             self.encode_changes(f, p, now_ms, &mut trail)?;
         }
-        if self.video.as_ref().is_some_and(|v| now_ms > v.last_change_ms + VIDEO_IDLE_MS) {
+        if self.video.as_ref().is_some_and(|v| now_ms > v.last_change_ms + VIDEO_IDLE_MS + p.waited_ms) {
             self.video = None;
         }
         self.refine(p, now_ms, &mut trail)?;
@@ -275,10 +278,12 @@ impl Encoder {
             self.raw.extend_from_slice(&ops);
             photos.extend(ph);
         }
+        // Sur une liaison saturée chaque image JPEG coûte cher : on passe plus vite à la vidéo.
+        let step = if p.waited_ms > HOT_GAP_MS / 2 { 2 } else { 1 };
         for t in &photos {
             let s = &mut self.tiles[*t];
             s.fidelity = Fidelity::Lossy;
-            s.heat = if now_ms <= s.heat_ms + HOT_GAP_MS { s.heat.saturating_add(1) } else { 1 };
+            s.heat = if now_ms <= s.heat_ms + HOT_GAP_MS + p.waited_ms { s.heat.saturating_add(step) } else { 1 };
             s.heat_ms = now_ms;
         }
         self.stats.photo_tiles = photos.len();
@@ -386,7 +391,7 @@ impl Encoder {
             return;
         }
         let hot: Vec<usize> = (0..self.tiles.len())
-            .filter(|t| self.tiles[*t].heat >= HOT && now_ms <= self.tiles[*t].heat_ms + HOT_GAP_MS)
+            .filter(|t| self.tiles[*t].heat >= HOT && now_ms <= self.tiles[*t].heat_ms + HOT_GAP_MS + p.waited_ms)
             .collect();
         let current = self.video.as_ref().map(|v| v.enc.rect);
         let outside = hot.iter().filter(|t| {
@@ -510,7 +515,7 @@ impl Encoder {
                 let s = &self.tiles[*t];
                 let pending = s.fidelity == Fidelity::Lossy || (s.fidelity == Fidelity::High && p.refine == Refine::Lossless);
                 pending
-                    && now_ms >= s.changed_ms + REFINE_DELAY_MS
+                    && now_ms >= s.changed_ms + REFINE_DELAY_MS + p.waited_ms
                     && video.is_none_or(|v| !v.contains(&self.tile_rect(t % self.cols, t / self.cols)))
             })
             .take(p.refine_budget)

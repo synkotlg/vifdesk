@@ -412,13 +412,18 @@ impl Screen {
             }
             let asked = self.flow.view().0;
             let mut last_frame = Instant::now() - Duration::from_secs(1);
+            let mut waited = Duration::ZERO;
             loop {
                 let t = Instant::now();
                 match self.flow.wait(Duration::from_millis(100)) {
                     Credit::Stop => return Ok(()),
-                    Credit::Ready => rate.blocked(t.elapsed()),
+                    Credit::Ready => {
+                        rate.blocked(t.elapsed());
+                        waited += t.elapsed();
+                    }
                     Credit::Blocked => {
                         rate.blocked(t.elapsed());
+                        waited += t.elapsed();
                         self.track_cursor(&mut cursor);
                         continue;
                     }
@@ -430,14 +435,15 @@ impl Screen {
                 let stats = self.conn.stats().path;
                 let path = Path { rtt: stats.rtt, min_rtt: self.conn.min_rtt(), cwnd: stats.cwnd };
                 rate.update(&self.flow, &path, settings.max_fps);
-                let params = rate.params(settings.quality, pixels);
+                let mut params = rate.params(settings.quality, pixels);
+                params.waited_ms = std::mem::take(&mut waited).as_millis() as u64;
 
                 let gap = Duration::from_secs_f64(1.0 / settings.max_fps.clamp(1, 240) as f64);
                 std::thread::sleep((last_frame + gap).saturating_duration_since(Instant::now()));
 
                 let refine = enc.refine_due_in(now_ms(start)).map_or(250, |ms| ms.clamp(1, 250));
                 match self.step(&mut *cap, &mut enc, &params, Duration::from_millis(refine), start)? {
-                    Step::Sent => last_frame = Instant::now(),
+                    Step::Sent(at) => last_frame = at,
                     Step::Idle => {}
                     Step::Reopen => continue 'capture,
                     Step::Closed => return Ok(()),
@@ -449,7 +455,12 @@ impl Screen {
 
     fn step(&self, cap: &mut dyn Capture, enc: &mut Encoder, p: &EncodeParams, wait: Duration, start: Instant) -> Result<Step> {
         let mut packet = Ok(None);
-        let mut encode = |f: &FrameRef| packet = enc.encode(Some(f), p, now_ms(start));
+        // La cadence se compte d'une capture à l'autre : le temps d'encodage ne doit pas s'y ajouter.
+        let mut at = Instant::now();
+        let mut encode = |f: &FrameRef| {
+            at = Instant::now();
+            packet = enc.encode(Some(f), p, now_ms(start));
+        };
         match cap.next(wait, &mut encode) {
             Ok(true) => {}
             Ok(false) => packet = enc.encode(None, p, now_ms(start)),
@@ -462,7 +473,7 @@ impl Screen {
         self.flow.sent(enc.seq(), packet.len());
         STATS.frames.fetch_add(1, Ordering::Relaxed);
         STATS.bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
-        Ok(if self.video.blocking_send(packet).is_ok() { Step::Sent } else { Step::Closed })
+        Ok(if self.video.blocking_send(packet).is_ok() { Step::Sent(at) } else { Step::Closed })
     }
 
     fn track_cursor(&self, cursor: &mut Option<Box<dyn platform::Cursor>>) {
@@ -486,7 +497,8 @@ impl Screen {
 }
 
 enum Step {
-    Sent,
+    /// Image envoyée, et moment où elle a été capturée.
+    Sent(Instant),
     Idle,
     Reopen,
     Closed,

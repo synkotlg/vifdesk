@@ -2,3 +2,13 @@
 # détectent d'elles-mêmes AVX2 à l'exécution.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+# L'exécutable ne dépend d'aucune bibliothèque à installer.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Même chose avec MinGW : sans cela, l'exécutable réclamerait libstdc++-6.dll.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-args=-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic"]
+[env]
+CXXSTDLIB_x86_64_pc_windows_gnu = ""

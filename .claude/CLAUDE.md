@@ -1,0 +1,49 @@
+# Vifdesk
+
+Contrôle à distance (écran, souris, clavier, presse-papiers) en Rust, pour Windows et Linux X11.
+Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk.
+
+## Règles du projet
+
+- Interface, documentation et commentaires en français ; identifiants du code en anglais.
+- Aucun emoji, nulle part.
+- Priorités, dans l'ordre : réactivité, sobriété (0 % de processeur quand rien ne bouge), qualité d'image.
+- Ne pas annoncer de gain sans mesure. Aucune comparaison directe avec AnyDesk n'a été faite.
+
+## Organisation
+
+- `crates/core` : codec d'écran, protocole, authentification, QUIC. Aucun appel système.
+- `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
+- `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
+- `crates/relay` : serveur `vifdesk-relay`.
+- `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
+
+## Commandes
+
+- Essais rapides : `cargo build --profile fast --workspace --bins --examples`
+- Tests : `cargo test --profile fast --workspace`
+- Contrôle : `cargo clippy --workspace --all-targets`
+- Mesure du codec seul : `cargo run --profile fast -p vifdesk-core --example banc`
+- Production : `cargo build --release --workspace`
+- Essai réel sans interface et Windows : voir `.claude/skills/`.
+
+`VIFDESK_DIR` change le dossier de réglages (indispensable pour lancer deux postes sur une machine).
+`VIFDESK_GDI=1` force la capture GDI sous Windows.
+
+## Pièges connus
+
+- Boucles sur les pixels : lire avec `as_chunks` ou des tableaux de taille fixe. `chunks_exact` puis
+  `from_le_bytes([c[0], c[1], ...])` est jusqu'à dix fois plus lent. Toujours vérifier avec `banc`.
+- Le nombre de fils d'OpenH264 est sans effet : la vidéo est découpée en bandes encodées en parallèle.
+- L'encodeur doit connaître le temps d'attente du réseau (`EncodeParams::waited_ms`), sinon une
+  liaison lente fait passer une vidéo pour des images isolées et le H.264 ne démarre jamais.
+- Desktop Duplication : la première image peut être noire, voir `first` dans `windows/dxgi.rs`.
+- MinGW : `.cargo/config.toml` lie libstdc++ en statique. Vérifier les DLL après un changement de
+  dépendance C++ (commande dans la compétence `version-windows`).
+- Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.
+- Toute modification du format des messages impose d'augmenter `VERSION` dans `proto.rs`.
+
+## Limites assumées
+
+IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de son ni de transfert de fichiers. Sous
+Windows, l'écran UAC et l'écran de connexion demanderaient un service système.

@@ -1,0 +1,28 @@
+---
+name: version-windows
+description: Produire et vérifier la version Windows de Vifdesk (vifdesk.exe). À utiliser pour une nouvelle version Windows ou après un changement dans crates/platform/src/windows.
+---
+
+## Depuis Windows
+
+Installer Rust (outils MSVC) et NASM, puis `cargo build --release`. Sans NASM, la vidéo est encodée plus lentement.
+
+## Depuis Linux
+
+    apt install mingw-w64 nasm
+    rustup target add x86_64-pc-windows-gnu
+    CARGO_TARGET_DIR=target/win cargo build --release --target x86_64-pc-windows-gnu --workspace --bins
+
+Vérifier qu'aucune DLL étrangère à Windows n'est demandée ; cette commande ne doit rien afficher :
+
+    x86_64-w64-mingw32-objdump -p target/win/x86_64-pc-windows-gnu/release/vifdesk.exe |
+      grep -iE 'DLL Name: (lib|vcruntime|msvcp)'
+
+## Vérification
+
+`.github/workflows/windows.yml` compile sur Windows, puis `scripts/verif-windows.ps1` fait cliquer et taper un
+client dans une fenêtre témoin, en capture DXGI puis GDI, et compare l'image reçue à une capture
+indépendante. Captures et journaux sont dans l'artefact `preuves`.
+
+Les serveurs de GitHub n'ont pas de carte graphique : l'ouverture de la fenêtre OpenGL n'y est pas
+exigée et reste à contrôler sur un vrai PC.

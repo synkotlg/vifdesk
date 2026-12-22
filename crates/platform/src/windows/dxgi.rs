@@ -163,7 +163,10 @@ impl Capture for DxgiCapture {
                     return Ok(false);
                 }
                 let tex: ID3D11Texture2D = res.context("image absente")?.cast()?;
-                let dirty = if std::mem::take(&mut self.first) {
+                let dirty = if self.first {
+                    // La première image peut être noire si rien n'a encore été présenté : on relit
+                    // l'écran entier jusqu'à en obtenir une vraie.
+                    self.first = info.LastPresentTime == 0;
                     vec![Rect::new(0, 0, self.w, self.h)]
                 } else {
                     self.dirty(info.TotalMetadataBufferSize)?

@@ -166,7 +166,7 @@ impl Rate {
         } else {
             self.scale = (self.scale * 1.02).min(1.0);
         }
-        self.limit = ((path.cwnd as f64 * self.scale) as usize).clamp(24 * 1024, 8 << 20);
+        self.limit = ((path.cwnd as f64 * self.scale) as usize).clamp(12 * 1024, 8 << 20);
         let frames = 3 + (path.rtt.as_secs_f64() * fps as f64).ceil() as usize;
         flow.set_limits(self.limit, frames.min(30));
 
@@ -199,6 +199,7 @@ impl Rate {
             allow_video: true,
             refine: Refine::Lossless,
             refine_budget: budget,
+            waited_ms: 0,
         };
         match q {
             Quality::Auto => auto,

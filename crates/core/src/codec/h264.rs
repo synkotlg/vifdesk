@@ -96,7 +96,7 @@ impl Band {
             .bitrate(BitRate::from_bps(kbps.max(100) as u32 * 1000))
             .max_frame_rate(FrameRate::from_hz(60.0))
             .complexity(Complexity::Low)
-            .skip_frames(false)
+            .skip_frames(true)
             .scene_change_detect(false)
             .adaptive_quantization(false)
             .background_detection(false)

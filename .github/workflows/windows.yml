@@ -1,0 +1,42 @@
+# Compile la version Windows et l'essaie sur un vrai bureau Windows : capture, souris, clavier.
+name: Windows
+on:
+  push:
+    paths: ["crates/**", "Cargo.*", ".cargo/**", "scripts/verif-windows.ps1", ".github/workflows/windows.yml"]
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: win-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: win-${{ hashFiles('Cargo.lock') }}-
+      # Sans NASM, OpenH264 se compile sans ses routines rapides.
+      - run: |
+          choco install nasm -y --no-progress
+          "C:\Program Files\NASM" >> $env:GITHUB_PATH
+      - run: rustup toolchain install stable --profile minimal --no-self-update; rustup default stable
+      - run: cargo build --release --workspace --bins --examples
+      - run: cargo test --release -p vifdesk-core -p vifdesk-engine --lib
+      - run: ./scripts/verif-windows.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: preuves
+          path: preuves
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vifdesk-windows
+          path: |
+            target/release/vifdesk.exe
+            target/release/vifdesk-relay.exe

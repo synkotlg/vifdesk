@@ -177,6 +177,38 @@ fn video_en_h264_puis_nette() {
     l.assert_exact(&img);
 }
 
+/// Quand la liaison ne laisse passer qu'une image de temps en temps, la vidéo doit quand même être
+/// reconnue : c'est là que le H.264 fait gagner le plus.
+#[test]
+fn video_reconnue_sur_liaison_lente() {
+    let mut l = Link::new();
+    l.p.video_kbps = 1000;
+    let mut img = Img::new(1280, 720, [255, 255, 255]);
+    let (mut jpeg, mut video) = (0, 0);
+    for i in 0..8 {
+        img.photo(Rect::new(100, 60, 854, 480), i as f32 * 0.3);
+        l.now += 400;
+        l.p.waited_ms = 380;
+        let n = l.send(&img);
+        if i == 1 {
+            jpeg = n;
+        }
+        if i == 7 {
+            assert!(l.enc.stats().video, "vidéo non reconnue");
+            video = n;
+        }
+    }
+    assert!(video * 3 < jpeg, "gain insuffisant : {video} contre {jpeg} octets");
+    // Sans attente réseau, un diaporama lent reste en images nettes.
+    let mut l = Link::new();
+    for i in 0..8 {
+        img.photo(Rect::new(100, 60, 854, 480), i as f32 * 0.3);
+        l.now += 400;
+        l.send(&img);
+        assert!(!l.enc.stats().video);
+    }
+}
+
 #[test]
 fn changement_de_resolution() {
     let mut l = Link::new();

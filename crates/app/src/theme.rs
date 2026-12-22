@@ -39,6 +39,8 @@ pub fn apply(ctx: &egui::Context) {
     ctx.global_style_mut(|s| {
         s.spacing.button_padding = egui::vec2(12.0, 7.0);
         s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        // Hauteur d'un bouton : sans elle, un texte placé avant un bouton est aligné trop haut.
+        s.spacing.interact_size.y = 31.0;
         s.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
         s.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
         s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));

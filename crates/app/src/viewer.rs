@@ -478,6 +478,14 @@ impl View for Viewer {
                 // redessinerait la fenêtre à chaque mouvement.
                 !(was || is || position.y <= REVEAL || self.bar_shown)
             }
+            // En fenêtre, le bord haut est trop fin pour s'y arrêter : sortir par là montre aussi la barre.
+            WindowEvent::CursorLeft { .. } => {
+                if self.pointer.1 < 48.0 * win.scale_factor() && self.buttons.is_empty() {
+                    self.bar_until = Instant::now() + Duration::from_millis(2500);
+                    win.request_redraw();
+                }
+                false
+            }
             WindowEvent::MouseInput { state, button: b, .. } => {
                 let Some(b) = button(*b) else { return true };
                 let down = *state == ElementState::Pressed;

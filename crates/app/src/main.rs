@@ -33,8 +33,21 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,quinn=warn,winit=warn")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let window = matches!(args[..], [] | ["view", ..]);
+    if window {
+        let print = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            print(info);
+            if std::thread::current().name() == Some("main") {
+                platform::alert(&format!("Erreur interne, l'application va se fermer.\n\n{info}"));
+            }
+        }));
+    }
     if let Err(e) = run(&args) {
-        eprintln!("vifdesk : {e:#}");
+        match window {
+            true => platform::alert(&format!("{e:#}")),
+            false => eprintln!("vifdesk : {e:#}"),
+        }
         std::process::exit(1);
     }
 }

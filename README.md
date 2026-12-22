@@ -53,8 +53,8 @@ Mesures, hôte et client sur la même machine virtuelle Linux (4 coeurs à 2,1 G
 |---|---|---|
 | Écran immobile, session ouverte | aucun envoi | 0 % |
 | Frappe au clavier jusqu'à l'image décodée | 2 ms (médiane) | |
-| Terminal qui défile en continu | 55 images/s, 1,1 Mb/s | 35 % |
-| Vidéo 1700x900 à 60 images/s | 54 images/s, 7,8 Mb/s | 105 % |
+| Terminal qui défile en continu | 55 images/s, 1,1 Mb/s | 26 % |
+| Vidéo 1700x900 à 60 images/s | 54 images/s, 7,8 Mb/s | 108 % |
 | Même frappe, réseau simulé à 40 ms aller-retour | 43 ms | |
 
 Vifdesk n'a pas été comparé directement à AnyDesk.
@@ -74,6 +74,8 @@ Ce code n'a pas fait l'objet d'un audit de sécurité externe.
 
 - Windows : l'écran de connexion et les demandes d'autorisation administrateur (UAC) ne sont pas
   contrôlables. Pour piloter une application lancée en administrateur, lancer aussi Vifdesk en administrateur.
+- L'affichage demande OpenGL 3.1, présent sur tout PC doté de son pilote graphique. Sans lui (machine
+  virtuelle, bureau à distance), `vifdesk host` reste utilisable pour être contrôlé.
 - Pas de son, de transfert de fichiers, de macOS ni de Wayland.
 - IPv4 et UDP seulement : un réseau qui bloque l'UDP empêche la connexion.
 

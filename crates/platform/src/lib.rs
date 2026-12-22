@@ -67,6 +67,14 @@ pub fn attach_console() {
     imp::attach_console();
 }
 
+/// Message d'erreur pour une application à fenêtre. Sous Windows, elle n'a pas de sortie texte
+/// visible quand on la lance par un double-clic.
+pub fn alert(text: &str) {
+    eprintln!("vifdesk : {text}");
+    #[cfg(windows)]
+    imp::alert(text);
+}
+
 pub fn hostname() -> String {
     imp::hostname().filter(|h| !h.is_empty()).unwrap_or_else(|| "Poste sans nom".into())
 }

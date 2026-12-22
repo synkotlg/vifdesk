@@ -1,7 +1,7 @@
 //! Fenêtre OpenGL et boucle d'événements, communes à l'accueil et à la visionneuse. Rien n'est
 //! redessiné tant que rien ne change.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use egui_glow::glow::{self, HasContext};
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext};
@@ -138,6 +138,18 @@ impl Gfx {
         let _ = surface.set_swap_interval(&ctx, SwapInterval::DontWait);
         // SAFETY: le contexte est courant ; les adresses viennent du pilote.
         let gl = Arc::new(unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) });
+        let v = gl.version();
+        let needed = if v.is_embedded { (3, 0) } else { (3, 1) };
+        ensure!(
+            (v.major, v.minor) >= needed,
+            "cet ordinateur ne fournit qu'OpenGL {}.{}, il faut au moins {}.{}.\n\nInstaller le pilote de la carte \
+             graphique. Sur une machine virtuelle ou un bureau à distance, le partage sans fenêtre reste \
+             possible : vifdesk password, puis vifdesk host.",
+            v.major,
+            v.minor,
+            needed.0,
+            needed.1
+        );
         let egui = egui_glow::EguiGlow::new(el, gl.clone(), None, None, true);
         let w = waker.0;
         egui.egui_ctx.set_request_repaint_callback(move |i| drop(w.send_event(Ev::RepaintAfter(i.delay))));

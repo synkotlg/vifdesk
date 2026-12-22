@@ -46,6 +46,12 @@ pub fn attach_console() {
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
+pub fn alert(text: &str) {
+    let text = windows::core::HSTRING::from(text);
+    // SAFETY: les deux chaînes vivent pendant l'appel.
+    unsafe { MessageBoxW(None, &text, windows::core::w!("Vifdesk"), MB_OK | MB_ICONERROR) };
+}
+
 /// Rattache le thread au bureau qui reçoit les entrées (il change avec l'écran de verrouillage ou
 /// l'UAC). N'aboutit que si le processus a les droits sur ce bureau.
 fn attach_input_desktop() {

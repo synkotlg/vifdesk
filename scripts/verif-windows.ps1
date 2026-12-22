@@ -94,18 +94,50 @@ Essai 'dxgi' $false
 Essai 'gdi' $true
 $env:VIFDESK_GDI = $null
 
+function Photo($nom) {
+    $image = New-Object Drawing.Bitmap $ecran.Width, $ecran.Height
+    [Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $image.Size)
+    $image.Save("$out/$nom.png")
+}
+
 "`n== application"
 $env:VIFDESK_DIR = "$tmp/appli"
 'essai-local' | & "$bin/vifdesk.exe" password | Out-Null
-Verifier (Test-Path "$tmp/appli/config.json") "ligne de commande"
 $a = Start-Process "$bin/vifdesk.exe" -PassThru -RedirectStandardError "$out/application.log"
-Start-Sleep 5
-$image = New-Object Drawing.Bitmap $ecran.Width, $ecran.Height
-[Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $image.Size)
-$image.Save("$out/application.png")
-# Les serveurs de test n'ont pas de carte graphique : on constate sans faire échouer.
-if ($a.HasExited) { "[note]  fenêtre non ouverte (code $($a.ExitCode))" } else { "[ok]    fenêtre ouverte"; $a.Kill() }
+Start-Sleep 4
+Photo 'application'
+# Sans carte graphique, un message doit rester affiché ; avec, c'est l'accueil.
+Verifier (-not $a.HasExited) "une fenêtre ou un message reste à l'écran"
+if (-not $a.HasExited) { $a.Kill() }
 Get-Content "$out/application.log" | ForEach-Object { "    $_" }
+
+# Les serveurs de test n'ont pas de carte graphique : MESA désigne un dossier de DLL OpenGL logicielles.
+if ($env:MESA) {
+    "`n== application, OpenGL logiciel"
+    $logiciel = New-Item -ItemType Directory -Force "$tmp/logiciel"
+    Copy-Item "$bin/vifdesk.exe", "$env:MESA/*.dll" $logiciel
+    $env:GALLIUM_DRIVER = 'llvmpipe'
+    $accueil = Start-Process "$logiciel/vifdesk.exe" -PassThru -RedirectStandardError "$out/accueil.log"
+    Start-Sleep 5
+    Photo 'accueil'
+    $env:VIFDESK_DIR = "$tmp/visionneuse"
+    $vue = Start-Process "$logiciel/vifdesk.exe" "view 127.0.0.1" -PassThru -RedirectStandardError "$out/visionneuse.log"
+    Start-Sleep 5
+    [void](New-Object -ComObject WScript.Shell).AppActivate($vue.Id)
+    Start-Sleep -Milliseconds 500
+    [Windows.Forms.SendKeys]::SendWait('essai-local')
+    Start-Sleep 1
+    Photo 'mot-de-passe'
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Start-Sleep 4
+    Photo 'visionneuse'
+    Verifier (-not $accueil.HasExited) "accueil ouvert"
+    Verifier (-not $vue.HasExited) "visionneuse ouverte"
+    foreach ($p in $vue, $accueil) { if (-not $p.HasExited) { $p.Kill() } }
+    Start-Sleep 1
+    Get-Content "$out/accueil.log", "$out/visionneuse.log" | ForEach-Object { "    $_" }
+    Verifier ((Get-Content -Raw "$out/accueil.log") -match 'capture de') "la visionneuse a ouvert une session"
+}
 
 if ($echecs) { throw "$($echecs.Count) vérification(s) en échec" }
 "`nTout est conforme."

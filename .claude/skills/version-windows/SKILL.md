@@ -24,5 +24,5 @@ Vérifier qu'aucune DLL étrangère à Windows n'est demandée ; cette commande 
 client dans une fenêtre témoin, en capture DXGI puis GDI, et compare l'image reçue à une capture
 indépendante. Captures et journaux sont dans l'artefact `preuves`.
 
-Les serveurs de GitHub n'ont pas de carte graphique : l'ouverture de la fenêtre OpenGL n'y est pas
-exigée et reste à contrôler sur un vrai PC.
+Les serveurs de GitHub n'ont pas de carte graphique : l'accueil et la visionneuse y sont essayés avec l'OpenGL
+logiciel de Mesa. Regarder les captures `accueil.png` et `visionneuse.png`, le script ne juge pas leur contenu.

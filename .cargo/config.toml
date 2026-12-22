@@ -9,6 +9,6 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 # Même chose avec MinGW : sans cela, l'exécutable réclamerait libstdc++-6.dll.
 [target.x86_64-pc-windows-gnu]
-rustflags = ["-C", "link-args=-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic"]
+rustflags = ["-C", "link-args=-Wl,-Bstatic,--start-group -lstdc++ -lgcc_eh -lgcc -lmingw32 -lmingwex -lmsvcrt -lkernel32 -Wl,--end-group,-Bdynamic"]
 [env]
 CXXSTDLIB_x86_64_pc_windows_gnu = ""

@@ -53,11 +53,12 @@ Mesures, hôte et client sur la même machine virtuelle Linux (4 coeurs à 2,1 G
 |---|---|---|
 | Écran immobile, session ouverte | aucun envoi | 0 % |
 | Frappe au clavier jusqu'à l'image décodée | 2 ms (médiane) | |
-| Terminal qui défile en continu | 55 images/s, 1,1 Mb/s | 26 % |
-| Vidéo 1700x900 à 60 images/s | 54 images/s, 7,8 Mb/s | 108 % |
+| Terminal qui défile en continu | 55 images/s, 1,1 Mb/s | 20 à 26 % |
+| Vidéo 1700x900 à 60 images/s | 54 images/s, 7,8 Mb/s | 90 à 108 % |
 | Même frappe, réseau simulé à 40 ms aller-retour | 43 ms | |
 
-Vifdesk n'a pas été comparé directement à AnyDesk.
+Sous Windows Server 2025 virtualisé, sans carte graphique, la frappe met 33 ms à revenir à l'écran. Aucune
+mesure n'a encore été faite sur un PC Windows ordinaire, et Vifdesk n'a pas été comparé directement à AnyDesk.
 
 ## Sécurité
 

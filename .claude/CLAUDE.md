@@ -68,7 +68,8 @@ pour mesurer ce qu'il apporte.
 - État de la box : ne jamais afficher « fermé » sans preuve. Un silence de l'UPnP ou un essai manqué par
   l'adresse Internet (beaucoup de box refusent ce détour) donnent `Hosting::Unsure`, pas `Failed`.
 - « Accès ouvert » engage : la box qui accepte ne suffit pas. `platform::firewall_blocks` lit les règles du pare-feu
-  Windows, attachées au chemin du programme. Une connexion venue d'Internet lève tous les doutes.
+  Windows, attachées au chemin du programme et au type de réseau ; dans le doute, aucune alerte.
+  `IsPortAllowed` est à éviter : il dit « autorisé » pour un programme sans règle. Une connexion venue d'Internet lève tous les doutes.
 - Deux Vifdesk ouverts (changement de version) : un seul partage. L'autre attend le verrou `host.lock` et prend le
   relais (`Home::wait_turn`), sinon il montrerait une adresse où plus personne ne répond.
 - Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.

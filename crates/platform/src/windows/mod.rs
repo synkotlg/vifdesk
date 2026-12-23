@@ -134,7 +134,7 @@ unsafe fn firewall_state() -> Result<(Vec<Profile>, Vec<Rule>)> {
             let package = r.cast::<INetFwRule3>().and_then(|r| r.LocalAppPackageId()).unwrap_or_default();
             rules.push(Rule {
                 app: r.ApplicationName().unwrap_or_default().to_string(),
-                other: !package.is_empty() || !r.ServiceName().unwrap_or_default().is_empty(),
+                other: firewall::is_other(&r.Name()?.to_string(), &r.ServiceName().unwrap_or_default().to_string(), &package.to_string()),
                 profiles: r.Profiles()?,
                 protocol: r.Protocol()?,
                 ports: r.LocalPorts().unwrap_or_default().to_string(),

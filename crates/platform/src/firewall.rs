@@ -45,6 +45,12 @@ impl Rule {
     }
 }
 
+/// Règle réservée à un service ou à une application du Store. Windows ne remplit pas toujours l'identifiant
+/// `package` de ces dernières, qui semblent alors autoriser tout le monde ; leur nom les trahit.
+pub fn is_other(name: &str, service: &str, package: &str) -> bool {
+    !service.is_empty() || !package.is_empty() || name.starts_with("@{")
+}
+
 /// Vrai seulement si les connexions sont refusées sur tous les réseaux en service.
 /// `exe` : les écritures possibles du chemin de ce programme.
 pub fn blocks(profiles: &[Profile], rules: &[Rule], exe: &[String], port: u16) -> bool {
@@ -93,5 +99,8 @@ mod tests {
         }
         assert!(!blocked(&[on(PRIVATE)], &[Rule { ports: "80, 47000-48000".into(), ..all.clone() }]));
         assert!(!blocked(&[on(PRIVATE)], &[Rule { protocol: 256, ports: String::new(), ..all }]));
+        // Noms relevés sous Windows Server 2025.
+        assert!(is_other("@{Microsoft.AAD.BrokerPlugin_1000.19580.1000.2_neutral_neutral_cw5n1h2txyewy?ms-resource://Microsoft.AAD.BrokerPlugin/resources/PackageDisplayName}", "", ""));
+        assert!(!is_other("HNS Container Networking - DNS (UDP-In)", "", "") && !is_other("vifdesk.exe", "", ""));
     }
 }

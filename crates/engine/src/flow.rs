@@ -117,14 +117,12 @@ impl Flow {
 /// État du réseau vu par QUIC.
 pub struct Path {
     pub rtt: Duration,
-    pub min_rtt: Duration,
+    /// Quantité que la connexion accepte en route ; elle baisse dès qu'une file d'attente se forme.
     pub cwnd: u64,
 }
 
 /// Règle la quantité de données en route et la qualité selon l'état de la liaison.
 pub struct Rate {
-    scale: f64,
-    last_cut: Instant,
     window_start: Instant,
     blocked: Duration,
     acked_at_start: u64,
@@ -137,8 +135,6 @@ impl Rate {
     pub fn new() -> Self {
         let now = Instant::now();
         Self {
-            scale: 1.0,
-            last_cut: now,
             window_start: now,
             blocked: Duration::ZERO,
             acked_at_start: 0,
@@ -155,18 +151,7 @@ impl Rate {
     /// À appeler avant chaque image.
     pub fn update(&mut self, flow: &Flow, path: &Path, fps: u8) {
         let now = Instant::now();
-        // Un aller-retour nettement plus long que le minimum trahit une file d'attente en chemin.
-        let queue = path.rtt.saturating_sub(path.min_rtt);
-        let tolerated = Duration::from_millis(25).max(path.min_rtt / 2);
-        if queue > tolerated {
-            if now - self.last_cut > path.rtt.max(Duration::from_millis(20)) {
-                self.scale = (self.scale * 0.8).max(0.15);
-                self.last_cut = now;
-            }
-        } else {
-            self.scale = (self.scale * 1.02).min(1.0);
-        }
-        self.limit = ((path.cwnd as f64 * self.scale) as usize).clamp(12 * 1024, 8 << 20);
+        self.limit = (path.cwnd as usize).clamp(12 * 1024, 8 << 20);
         let frames = 3 + (path.rtt.as_secs_f64() * fps as f64).ceil() as usize;
         flow.set_limits(self.limit, frames.min(30));
 
@@ -218,7 +203,7 @@ impl Rate {
 mod tests {
     use super::*;
 
-    const LAN: Path = Path { rtt: Duration::from_millis(1), min_rtt: Duration::from_millis(1), cwnd: 128 * 1024 };
+    const LAN: Path = Path { rtt: Duration::from_millis(1), cwnd: 128 * 1024 };
 
     #[test]
     fn jamais_plus_que_la_limite_en_route() {
@@ -247,12 +232,11 @@ mod tests {
     }
 
     #[test]
-    fn reduit_quand_une_file_se_forme() {
+    fn suit_la_fenetre_de_la_connexion() {
         let (f, mut r) = (Flow::default(), Rate::new());
         r.update(&f, &LAN, 60);
         let before = r.limit;
-        std::thread::sleep(Duration::from_millis(210));
-        r.update(&f, &Path { rtt: Duration::from_millis(200), ..LAN }, 60);
+        r.update(&f, &Path { cwnd: 64 * 1024, ..LAN }, 60);
         assert!(r.limit < before);
     }
 }

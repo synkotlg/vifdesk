@@ -97,6 +97,91 @@ Essai 'dxgi' $false
 Essai 'gdi' $true
 $env:VIFDESK_GDI = $null
 
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class Main { [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e); }
+'@
+# Couleur d'un pixel d'une image PPM.
+function Pixel($fichier, $x, $y) {
+    $o = [IO.File]::ReadAllBytes($fichier)
+    $i = [Array]::IndexOf($o, [byte]10) + 1 + ($y * $ecran.Width + $x) * 3
+    , @($o[$i], $o[$i + 1], $o[$i + 2])
+}
+
+# Priorité à la personne sur place, puis dessin que la souris traverse.
+function Partage($nom, $gdi) {
+    "`n== priorité et dessin, $nom"
+    $env:TEMOIN = "$tmp/partage-$nom"
+    Remove-Item "$env:TEMOIN*" -ErrorAction SilentlyContinue
+    $env:VIFDESK_GDI = if ($gdi) { '1' } else { $null }
+    $f = Start-Process powershell "-STA -ExecutionPolicy Bypass -WindowStyle Hidden -File $tmp/temoin.ps1" -PassThru
+    for ($i = 0; $i -lt 120 -and -not (Test-Path "$env:TEMOIN.pret"); $i++) { Start-Sleep -Milliseconds 500 }
+    Start-Sleep 1
+    $env:VIFDESK_DIR = "$tmp/hote"
+    $h = Start-Process "$bin/examples/sonde.exe" "hote essai-local 47212" -PassThru -NoNewWindow `
+        -RedirectStandardOutput "$out/partage-$nom-hote.txt" -RedirectStandardError "$out/partage-$nom-hote.log"
+    Start-Sleep 2
+    $env:VIFDESK_DIR = "$tmp/client"
+    $u = { param($x, $y) "$([int]($x * 65535 / ($ecran.Width - 1))) $([int]($y * 65535 / ($ecran.Height - 1)))" }
+    $actions = @("move $(& $u 400 300)", "wait 200", "down", "up", "listen 2000",
+        "key 1E", "listen 3500", "key 30", "listen 300",
+        "pen $(& $u 200 300) $(& $u 600 300)", "listen 800", "shot $env:TEMOIN-trait.ppm",
+        "move $(& $u 300 300)", "wait 100", "down", "up", "listen 300",
+        "erase $(& $u 400 200) $(& $u 400 400)", "listen 800", "shot $env:TEMOIN-gomme.ppm",
+        "clear", "listen 800", "shot $env:TEMOIN-vide.ppm")
+    [IO.File]::WriteAllLines("$env:TEMOIN.actions", [string[]]$actions)
+    $c = Start-Process "$bin/examples/sonde.exe" "client 127.0.0.1:47212 essai-local 0" -PassThru -NoNewWindow `
+        -RedirectStandardInput "$env:TEMOIN.actions" -RedirectStandardOutput "$out/partage-$nom-client.txt" -RedirectStandardError "$out/partage-$nom-client.log"
+    Start-Sleep -Milliseconds 1100
+    # Sans la marque de Vifdesk, ce mouvement compte comme celui de la personne sur place.
+    for ($i = 0; $i -lt 8; $i++) { [Main]::mouse_event(1, 2, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 15 }
+    [void]$c.WaitForExit(30000)
+    if (-not $c.HasExited) { $c.Kill() }
+    Get-Content "$out/partage-$nom-client.txt", "$out/partage-$nom-client.log", "$out/partage-$nom-hote.log" | ForEach-Object { "    $_" }
+    $dit = Get-Content -Raw "$out/partage-$nom-client.txt"
+    Verifier ($dit -match '(?s)main prise sur place.*main rendue') "l'invité perd puis retrouve la main"
+    $texte = if (Test-Path "$env:TEMOIN.txt") { [IO.File]::ReadAllText("$env:TEMOIN.txt") } else { '(rien)' }
+    Verifier ($texte -eq 'b') "frappe refusée pendant la priorité, acceptée ensuite : reçu '$texte'"
+    $clic = [IO.File]::ReadAllText("$env:TEMOIN.clic")
+    Verifier ($clic -eq '300,300') "le clic traverse le dessin : reçu en $clic"
+    $rouge = { param($p) $p[0] -gt 200 -and $p[1] -lt 90 -and $p[2] -lt 90 }
+    if (Test-Path "$env:TEMOIN-vide.ppm") {
+        $a = Pixel "$env:TEMOIN-trait.ppm" 400 300; Verifier (& $rouge $a) "crayon : $a"
+        $a = Pixel "$env:TEMOIN-gomme.ppm" 400 300; Verifier (-not (& $rouge $a)) "gomme : $a"
+        $a = Pixel "$env:TEMOIN-gomme.ppm" 250 300; Verifier (& $rouge $a) "la gomme ne prend que son passage : $a"
+        $a = Pixel "$env:TEMOIN-vide.ppm" 250 300; Verifier (-not (& $rouge $a)) "tout effacer : $a"
+    } else { Verifier $false "images du dessin reçues" }
+    foreach ($p in $h, $f) { if (-not $p.HasExited) { $p.Kill() } }
+    Start-Sleep 1
+}
+Partage 'dxgi' $false
+Partage 'gdi' $true
+$env:VIFDESK_GDI = $null
+
+# Images par seconde et âge de l'image à travers une liaison simulée, avec et sans les réglages de
+# `platform::Boost`. Indicatif : la machine n'a pas de carte graphique.
+"`n== fluidité"
+foreach ($reglage in 'avec', 'sans') {
+    $env:VIFDESK_SANS_PRIORITE = if ($reglage -eq 'sans') { '1' } else { $null }
+    $env:VIFDESK_DIR = "$tmp/hote"
+    $h = Start-Process "$bin/examples/sonde.exe" "hote essai-local 47213" -PassThru -WindowStyle Hidden
+    foreach ($l in @(@('réseau local', '0.3 0.2 0 0 0'), @('fibre', '10 3 0.3 50 100'))) {
+        $p = Start-Process "$bin/examples/lien.exe" "47214 127.0.0.1:47213 $($l[1])" -PassThru -WindowStyle Hidden
+        foreach ($m in 'video', 'fenetre') {
+            $v = Start-Process "$bin/examples/mire.exe" "960 600 60 9 $m" -PassThru -WindowStyle Hidden
+            Start-Sleep 2
+            $env:VIFDESK_DIR = "$tmp/client"
+            $r = '' | & "$bin/examples/sonde.exe" client 127.0.0.1:47214 essai-local 4 2>$null | Select-String 'mire|kb/s'
+            "    $reglage réglages, $($l[0]), $m : $($r -join ' ; ')"
+            if (-not $v.HasExited) { $v.Kill() }
+        }
+        $p.Kill()
+    }
+    $h.Kill()
+    Start-Sleep 1
+}
+$env:VIFDESK_SANS_PRIORITE = $null
+
 function Photo($nom) {
     $image = New-Object Drawing.Bitmap $ecran.Width, $ecran.Height
     [Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $image.Size)

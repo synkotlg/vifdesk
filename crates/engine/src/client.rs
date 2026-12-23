@@ -192,6 +192,8 @@ pub enum Event {
     Displays { list: Vec<DisplayInfo>, current: usize },
     Cursor(Option<CursorShape>),
     CursorPos { x: u16, y: u16 },
+    /// La personne sur place a pris la main, ou l'a rendue.
+    LocalControl(bool),
     Notice(String),
     /// Fin de session, avec la raison à montrer.
     Closed(String),
@@ -261,6 +263,7 @@ async fn run(
     screen: Arc<Mutex<Screen>>,
     events: Events,
 ) {
+    let _boost = vifdesk_platform::Boost::new();
     let (packets, packets_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let decoder = {
         let (screen, events, out) = (screen, events.clone(), out.clone());
@@ -317,6 +320,7 @@ async fn run(
                 HostMsg::CursorPos { x, y } => events(Event::CursorPos { x, y }),
                 HostMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => drop(clip.send(t)),
                 HostMsg::Clipboard(_) => {}
+                HostMsg::LocalControl(on) => events(Event::LocalControl(on)),
                 HostMsg::Notice(t) => events(Event::Notice(t.chars().filter(|c| !c.is_control()).take(300).collect())),
             }
         }

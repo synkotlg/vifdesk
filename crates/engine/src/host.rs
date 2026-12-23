@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use vifdesk_core::auth::{self, Secret, Throttle, WrongPassword};
 use vifdesk_core::codec::{EncodeParams, Encoder, FrameRef};
-use vifdesk_core::proto::{self, ClientMsg, DeskId, DisplayInfo, HostMsg, Verdict, MAX_CLIPBOARD, MAX_CONTROL_MSG};
+use vifdesk_core::proto::{
+    self, ClientMsg, DeskId, DisplayInfo, HostMsg, Tool, Verdict, MAX_CLIPBOARD, MAX_CONTROL_MSG, MAX_POINTS, PEN_COLOR,
+};
 use vifdesk_core::quic::{self, Bound, Identity};
 use vifdesk_core::quinn::{Connection, Incoming, RecvStream, SendStream};
-use vifdesk_platform::{self as platform, Capture, Display, Input};
+use vifdesk_platform::{self as platform, board::Board, presence::Presence, Capture, Display, Input};
 
 const MAX_SESSIONS: usize = 4;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -56,6 +58,7 @@ struct Shared {
     pending: AtomicUsize,
     /// Threads d'injection en vie : chacun relâche ses touches avant de finir.
     inputs: Arc<AtomicUsize>,
+    local: Arc<Local>,
     events: Events,
 }
 
@@ -92,6 +95,7 @@ impl Host {
             next: AtomicU32::new(1),
             pending: AtomicUsize::new(0),
             inputs: Arc::default(),
+            local: Arc::default(),
             events: Arc::new(events),
         });
         let mut tasks = vec![tokio::spawn(accept_loop(net.clone(), shared.clone()))];
@@ -274,14 +278,17 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, mut rx: Rec
             })
             .expect("création de thread")
     };
-    let (input, input_rx) = std::sync::mpsc::channel::<ClientMsg>();
+    let (input, input_rx) = std::sync::mpsc::channel::<Action>();
     {
-        let (pointer, ctl, alive) = (pointer.clone(), ctl.clone(), shared.inputs.clone());
+        let (pointer, ctl, alive, local, tx) =
+            (pointer.clone(), ctl.clone(), shared.inputs.clone(), shared.local.clone(), input.clone());
         alive.fetch_add(1, Ordering::AcqRel);
         std::thread::Builder::new()
             .name("vifdesk-input".into())
             .spawn(move || {
-                input_loop(input_rx, &pointer, &ctl);
+                local.join(session, tx);
+                input_loop(input_rx, &pointer, &ctl, &local);
+                local.leave(session);
                 alive.fetch_sub(1, Ordering::AcqRel);
             })
             .expect("création de thread");
@@ -305,14 +312,25 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, mut rx: Rec
         Ok::<_, anyhow::Error>(())
     };
     let reader = async {
+        let mut board = None;
         loop {
             match proto::recv::<ClientMsg>(&mut rx, MAX_CONTROL_MSG).await? {
                 ClientMsg::FrameAck { seq } => flow.ack(seq),
                 ClientMsg::Settings(s) => flow.set_settings(s),
-                ClientMsg::SelectDisplay(n) => flow.set_display(n as usize),
+                ClientMsg::SelectDisplay(n) => {
+                    board = None;
+                    flow.set_display(n as usize);
+                }
+                ClientMsg::Draw { tool, start, points } => {
+                    if let Err(e) = draw(&mut board, &pointer, tool, start, &points) {
+                        let _ = ctl.send(HostMsg::Notice(format!("dessin impossible sur ce poste : {e:#}")));
+                    }
+                }
+                // Fermer la fenêtre de dessin efface tout.
+                ClientMsg::ClearDrawing => board = None,
                 ClientMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => drop(clip.send(t)),
                 ClientMsg::Clipboard(_) => {}
-                m => input.send(m).context("injection arrêtée")?,
+                m => input.send(Action::Client(m)).context("injection arrêtée")?,
             }
         }
         #[allow(unreachable_code)]
@@ -328,14 +346,102 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, mut rx: Rec
     }
     conn.close(0u32.into(), b"");
     flow.stop();
-    drop(input);
+    let _ = input.send(Action::Stop);
     shared.sessions.lock().unwrap().remove(&session);
     let _ = tokio::task::spawn_blocking(move || screen.join()).await;
     (shared.events)(HostEvent::SessionEnded { session });
 }
 
+/// Temps pendant lequel la personne sur place garde la main après son dernier geste.
+const LOCAL_HOLD: Duration = Duration::from_secs(3);
+
+/// Ce que reçoit un thread d'injection.
+enum Action {
+    Client(ClientMsg),
+    /// Quelqu'un vient d'agir sur place.
+    Local,
+    /// La session est finie.
+    Stop,
+}
+
+/// Priorité à la personne sur place : dès qu'elle touche sa souris ou son clavier, aucun client n'agit.
+#[derive(Default)]
+struct Local {
+    last: Mutex<Option<Instant>>,
+    watched: Mutex<Watched>,
+}
+
+/// Sessions à prévenir. La surveillance n'existe que s'il y en a.
+#[derive(Default)]
+struct Watched {
+    sessions: BTreeMap<u32, std::sync::mpsc::Sender<Action>>,
+    presence: Option<Presence>,
+}
+
+impl Local {
+    /// Temps restant avant que les clients retrouvent la main.
+    fn hold(&self) -> Option<Duration> {
+        let last = (*self.last.lock().unwrap())?;
+        LOCAL_HOLD.checked_sub(last.elapsed()).filter(|d| !d.is_zero())
+    }
+
+    fn acted(&self) {
+        let held = self.hold().is_some();
+        *self.last.lock().unwrap() = Some(Instant::now());
+        if !held {
+            self.watched.lock().unwrap().sessions.values().for_each(|s| drop(s.send(Action::Local)));
+        }
+    }
+
+    fn join(self: &Arc<Self>, session: u32, tx: std::sync::mpsc::Sender<Action>) {
+        let mut w = self.watched.lock().unwrap();
+        w.sessions.insert(session, tx);
+        if w.presence.is_none() {
+            let me = Arc::downgrade(self);
+            match Presence::watch(move || {
+                if let Some(l) = me.upgrade() {
+                    l.acted();
+                }
+            }) {
+                Ok(p) => w.presence = Some(p),
+                Err(e) => log::warn!("priorité à la personne sur place indisponible : {e:#}"),
+            }
+        }
+    }
+
+    fn leave(&self, session: u32) {
+        let mut w = self.watched.lock().unwrap();
+        w.sessions.remove(&session);
+        if w.sessions.is_empty() {
+            w.presence = None;
+        }
+    }
+}
+
+/// Dessine sur l'écran que voit le client. La fenêtre de dessin n'est ouverte qu'au premier trait.
+fn draw(board: &mut Option<(Display, Board)>, pointer: &Pointer, tool: Tool, start: bool, points: &[(u16, u16)]) -> Result<()> {
+    let Some(d) = pointer.display.lock().unwrap().clone() else { return Ok(()) };
+    if board.as_ref().is_none_or(|(on, _)| *on != d) {
+        *board = None;
+        if tool == Tool::Eraser {
+            return Ok(());
+        }
+        *board = Some((d.clone(), Board::open(&d)?));
+    }
+    let Some((_, b)) = board else { return Ok(()) };
+    let points = points.iter().take(MAX_POINTS).map(|p| (on_screen(p.0, d.width), on_screen(p.1, d.height)));
+    b.stroke(start, (tool == Tool::Pen).then_some(PEN_COLOR), tool.width(d.height), points.collect());
+    Ok(())
+}
+
+/// Position du protocole (0 à 65535) vers un pixel.
+fn on_screen(v: u16, size: u32) -> i32 {
+    ((v as u64 * (size.max(1) - 1) as u64 + 32767) / 65535) as i32
+}
+
 /// Applique les entrées dans l'ordre. En sortant, `Input` relâche tout ce qui était enfoncé.
-fn input_loop(rx: std::sync::mpsc::Receiver<ClientMsg>, pointer: &Pointer, ctl: &mpsc::UnboundedSender<HostMsg>) {
+fn input_loop(rx: std::sync::mpsc::Receiver<Action>, pointer: &Pointer, ctl: &mpsc::UnboundedSender<HostMsg>, local: &Local) {
+    use std::sync::mpsc::RecvTimeoutError;
     let mut input = match Input::new() {
         Ok(i) => i,
         Err(e) => {
@@ -344,43 +450,69 @@ fn input_loop(rx: std::sync::mpsc::Receiver<ClientMsg>, pointer: &Pointer, ctl: 
         }
     };
     let mut warned: Option<Instant> = None;
-    while let Ok(mut m) = rx.recv() {
+    let mut paused = false;
+    let mut next = None;
+    loop {
+        let action = match (next.take(), paused) {
+            (Some(a), _) => a,
+            (None, false) => match rx.recv() {
+                Ok(a) => a,
+                Err(_) => return,
+            },
+            (None, true) => match rx.recv_timeout(local.hold().unwrap_or_default()) {
+                Ok(a) => a,
+                Err(RecvTimeoutError::Timeout) => Action::Local,
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+        };
+        if let Action::Stop = action {
+            return;
+        }
+        let hold = local.hold().is_some();
+        if hold != paused {
+            paused = hold;
+            if paused {
+                // Rien ne doit rester enfoncé sous les doigts de la personne sur place.
+                input.release_all();
+            }
+            let _ = ctl.send(HostMsg::LocalControl(paused));
+        }
+        let Action::Client(mut m) = action else { continue };
+        if paused {
+            continue;
+        }
         // Les déplacements en retard sont sautés : seule compte la dernière position avant l'action suivante.
-        let mut after = None;
         while let ClientMsg::MouseMove { .. } = m {
             match rx.try_recv() {
-                Ok(n @ ClientMsg::MouseMove { .. }) => m = n,
+                Ok(Action::Client(n @ ClientMsg::MouseMove { .. })) => m = n,
                 Ok(n) => {
-                    after = Some(n);
+                    next = Some(n);
                     break;
                 }
                 Err(_) => break,
             }
         }
-        for m in std::iter::once(m).chain(after) {
-            let r = match m {
-                ClientMsg::MouseMove { x, y } => {
-                    let Some(d) = pointer.display.lock().unwrap().clone() else { continue };
-                    let at = |v: u16, size: u32| (v as u64 * (size.max(1) - 1) as u64 + 32767).div_euclid(65535) as i32;
-                    let p = (d.x + at(x, d.width), d.y + at(y, d.height));
-                    *pointer.injected.lock().unwrap() = Some((p, Instant::now()));
-                    input.mouse_move(p.0, p.1)
-                }
-                ClientMsg::MouseButton { button, down } => input.mouse_button(button, down),
-                ClientMsg::Wheel { dx, dy } => input.wheel(dx, dy),
-                ClientMsg::Key { scancode, down } => input.key(scancode, down),
-                ClientMsg::ReleaseAll => {
-                    input.release_all();
-                    Ok(())
-                }
-                _ => Ok(()),
-            };
-            if let Err(e) = r {
-                log::debug!("injection : {e:#}");
-                if warned.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
-                    warned = Some(Instant::now());
-                    let _ = ctl.send(HostMsg::Notice(format!("{e:#}")));
-                }
+        let r = match m {
+            ClientMsg::MouseMove { x, y } => {
+                let Some(d) = pointer.display.lock().unwrap().clone() else { continue };
+                let p = (d.x + on_screen(x, d.width), d.y + on_screen(y, d.height));
+                *pointer.injected.lock().unwrap() = Some((p, Instant::now()));
+                input.mouse_move(p.0, p.1)
+            }
+            ClientMsg::MouseButton { button, down } => input.mouse_button(button, down),
+            ClientMsg::Wheel { dx, dy } => input.wheel(dx, dy),
+            ClientMsg::Key { scancode, down } => input.key(scancode, down),
+            ClientMsg::ReleaseAll => {
+                input.release_all();
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = r {
+            log::debug!("injection : {e:#}");
+            if warned.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                warned = Some(Instant::now());
+                let _ = ctl.send(HostMsg::Notice(format!("{e:#}")));
             }
         }
     }
@@ -402,6 +534,7 @@ fn now_ms(start: Instant) -> u64 {
 impl Screen {
     fn run(&mut self) -> Result<()> {
         let _awake = platform::KeepAwake::new();
+        let _boost = platform::Boost::new();
         let start = Instant::now();
         let mut enc = Encoder::new()?;
         let mut rate = Rate::new();
@@ -447,7 +580,9 @@ impl Screen {
                 announced = Some(state);
             }
             let asked = self.flow.view().0;
-            let mut last_frame = Instant::now() - Duration::from_secs(1);
+            // Cadence moyenne, avec une image d'avance : à 60 Hz contre 60 images/s, chaque image part dès
+            // qu'elle existe au lieu d'attendre son tour.
+            let mut due = Instant::now();
             let mut waited = Duration::ZERO;
             loop {
                 let t = Instant::now();
@@ -469,17 +604,17 @@ impl Screen {
                     continue 'capture;
                 }
                 let stats = self.conn.stats().path;
-                let path = Path { rtt: stats.rtt, min_rtt: self.conn.min_rtt(), cwnd: stats.cwnd };
+                let path = Path { rtt: stats.rtt, cwnd: stats.cwnd };
                 rate.update(&self.flow, &path, settings.max_fps);
                 let mut params = rate.params(settings.quality, pixels);
                 params.waited_ms = std::mem::take(&mut waited).as_millis() as u64;
 
-                let gap = Duration::from_secs_f64(1.0 / settings.max_fps.clamp(1, 240) as f64);
-                std::thread::sleep((last_frame + gap).saturating_duration_since(Instant::now()));
+                let gap = Duration::from_secs_f64(1.0 / (settings.max_fps.clamp(1, 240) as f64 * 1.05));
+                std::thread::sleep((due - gap).saturating_duration_since(Instant::now()));
 
                 let refine = enc.refine_due_in(now_ms(start)).map_or(250, |ms| ms.clamp(1, 250));
                 match self.step(&mut *cap, &mut enc, &params, Duration::from_millis(refine), start)? {
-                    Step::Sent(at) => last_frame = at,
+                    Step::Sent(at) => due = due.max(at) + gap,
                     Step::Idle => {}
                     Step::Reopen => continue 'capture,
                     Step::Closed => return Ok(()),
@@ -498,7 +633,7 @@ impl Screen {
             packet = enc.encode(Some(f), p, now_ms(start));
         };
         match cap.next(wait, &mut encode) {
-            Ok(true) => {}
+            Ok(true) => cap.changed(enc.stats().changed_tiles > 0),
             Ok(false) => packet = enc.encode(None, p, now_ms(start)),
             Err(e) => {
                 log::info!("capture à rouvrir : {e:#}");
@@ -507,6 +642,7 @@ impl Screen {
         }
         let Some(packet) = packet? else { return Ok(Step::Idle) };
         self.flow.sent(enc.seq(), packet.len());
+        log::debug!("image {} octets, attente {} ms, q{} v{} : {:?}", packet.len(), p.waited_ms, p.jpeg_quality, p.video_kbps, enc.stats());
         STATS.frames.fetch_add(1, Ordering::Relaxed);
         STATS.bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
         Ok(if self.video.blocking_send(packet).is_ok() { Step::Sent(at) } else { Step::Closed })
@@ -547,3 +683,32 @@ pub struct Stats {
 }
 
 pub static STATS: Stats = Stats { frames: AtomicU64::new(0), bytes: AtomicU64::new(0) };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_personne_sur_place_garde_la_main() {
+        let local = Local::default();
+        assert!(local.hold().is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        local.watched.lock().unwrap().sessions.insert(1, tx);
+        local.acted();
+        local.acted();
+        assert!(local.hold().is_some_and(|d| d > Duration::from_millis(2900)));
+        // Un seul avis, même si la souris bouge sans arrêt.
+        assert!(matches!(rx.try_recv(), Ok(Action::Local)));
+        assert!(rx.try_recv().is_err());
+        *local.last.lock().unwrap() = Instant::now().checked_sub(LOCAL_HOLD);
+        assert!(local.hold().is_none());
+    }
+
+    #[test]
+    fn positions_dans_l_ecran() {
+        for size in [1, 2, 1080, 3840] {
+            assert_eq!(on_screen(0, size), 0);
+            assert_eq!(on_screen(u16::MAX, size), size as i32 - 1);
+        }
+    }
+}

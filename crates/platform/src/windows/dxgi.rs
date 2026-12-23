@@ -70,6 +70,10 @@ impl DxgiCapture {
                 "création du périphérique Direct3D 11",
             )?;
             let dev: ID3D11Device = dev.context("périphérique Direct3D absent")?;
+            // Un jeu ou une vidéo qui occupe la carte graphique ne doit pas retarder la relecture.
+            if let Ok(g) = dev.cast::<IDXGIDevice>() {
+                let _ = g.SetGPUThreadPriority(7);
+            }
             let dup = ctx(output.DuplicateOutput(&dev), "duplication de l'écran")?;
             let desc = dup.GetDesc();
             ensure!(desc.ModeDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM, "format d'écran {:?}", desc.ModeDesc.Format);

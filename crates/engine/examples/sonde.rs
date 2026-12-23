@@ -5,7 +5,7 @@
 //!
 //! Actions lues sur l'entrée standard, une par ligne :
 //!   move X Y (0..65535) | down | up | wheel DY | key CODE_HEXA | wait MS | shot FICHIER.ppm
-//!   clip TEXTE | latency N
+//!   clip TEXTE | latency N | pen X Y X Y ... | erase X Y X Y ... | clear
 
 use anyhow::{Context, Result};
 use std::io::BufRead;
@@ -65,10 +65,27 @@ fn main() -> Result<()> {
             if secs > 0.0 {
                 let before = s.screen().stats;
                 let t = Instant::now();
+                let (mut ages, mut last) = (Vec::new(), None);
                 while t.elapsed().as_secs_f64() < secs {
-                    if let Ok(Event::Closed(w)) = rx.recv_timeout(Duration::from_millis(50)) {
-                        anyhow::bail!("fermé : {w}");
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(Event::Closed(w)) => anyhow::bail!("fermé : {w}"),
+                        Ok(Event::Frame) => {
+                            let (stamp, age) = stamp(&s);
+                            if last.replace(stamp) != Some(stamp) && age < 60_000 {
+                                ages.push(age);
+                            }
+                        }
+                        _ => {}
                     }
+                }
+                ages.sort_unstable();
+                if !ages.is_empty() {
+                    println!(
+                        "mire : {:.0} images différentes/s, âge médian {} ms, 95e centile {} ms",
+                        ages.len() as f64 / secs,
+                        ages[ages.len() / 2],
+                        ages[ages.len() * 95 / 100]
+                    );
                 }
                 let a = s.screen().stats;
                 let n = a.frames - before.frames;
@@ -88,6 +105,19 @@ fn main() -> Result<()> {
     }
 }
 
+/// Heure affichée par `mire` dans l'image reçue, et temps écoulé depuis, en millisecondes.
+fn stamp(s: &Session) -> (u64, u64) {
+    let g = s.screen();
+    let (w, h) = g.size();
+    if w < 24 * 16 || h < 16 {
+        return (0, u64::MAX);
+    }
+    let px = g.pixels();
+    let shown = (0..24).filter(|b| px[(8 * w + b * 16 + 8) * 4 + 1] > 127).fold(0u64, |v, b| v | 1 << b);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    (shown, now.wrapping_sub(shown) & 0xFF_FFFF)
+}
+
 fn wait_frame(rx: &std::sync::mpsc::Receiver<Event>, max: Duration) -> Result<bool> {
     let end = Instant::now() + max;
     loop {
@@ -95,6 +125,7 @@ fn wait_frame(rx: &std::sync::mpsc::Receiver<Event>, max: Duration) -> Result<bo
             Ok(Event::Frame) => return Ok(true),
             Ok(Event::Closed(w)) => anyhow::bail!("fermé : {w}"),
             Ok(Event::Notice(n)) => println!("avis : {n}"),
+            Ok(Event::LocalControl(on)) => println!("main {}", if on { "prise sur place" } else { "rendue" }),
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => return Ok(false),
             Err(e) => return Err(e.into()),
@@ -118,6 +149,20 @@ fn act(s: &Session, rx: &std::sync::mpsc::Receiver<Event>, line: &str) -> Result
             s.send(ClientMsg::Key { scancode, down: false });
         }
         "clip" => s.send(ClientMsg::Clipboard(rest.into())),
+        "pen" | "erase" => {
+            let v = rest.split(' ').map(|v| v.parse()).collect::<Result<Vec<u16>, _>>()?;
+            let points = v.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+            let tool = if cmd == "pen" { Tool::Pen } else { Tool::Eraser };
+            s.send(ClientMsg::Draw { tool, start: true, points });
+        }
+        "clear" => s.send(ClientMsg::ClearDrawing),
+        // Affiche ce qui arrive pendant ce temps.
+        "listen" => {
+            let end = Instant::now() + Duration::from_millis(rest.parse()?);
+            while Instant::now() < end {
+                wait_frame(rx, end.saturating_duration_since(Instant::now()))?;
+            }
+        }
         "wait" => std::thread::sleep(Duration::from_millis(rest.parse()?)),
         "shot" => {
             let g = s.screen();

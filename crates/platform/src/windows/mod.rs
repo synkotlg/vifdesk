@@ -1,22 +1,28 @@
 //! Windows 8 et suivants : Desktop Duplication pour l'image (repli sur GDI), SendInput pour agir.
 
+pub mod board;
 mod dxgi;
 mod gdi;
+pub mod presence;
 
 use crate::{Capture, Cursor, CursorUpdate, Display, Inject};
 use anyhow::{bail, ensure, Context, Result};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
 use vifdesk_core::proto::{CursorShape, MouseButton};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -38,6 +44,31 @@ pub fn keep_awake(on: bool) {
     let flags = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
     // SAFETY: appel sans pointeur. L'état est attaché au thread appelant.
     unsafe { SetThreadExecutionState(flags) };
+}
+
+/// Pendant une session, demande à Windows de ne pas brider le programme. Fenêtre masquée ou réduite,
+/// Windows 11 le relègue sinon sur les coeurs lents et ramène ses minuteries à 15,6 ms, alors que
+/// l'envoi sur le réseau en compte 2.
+pub fn boost(on: bool) {
+    let all = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    // SAFETY: structure complète, taille exacte ; le descripteur du processus courant est toujours valide.
+    unsafe {
+        let me = GetCurrentProcess();
+        let ask = |mask: u32| {
+            let s = PROCESS_POWER_THROTTLING_STATE { Version: 1, ControlMask: mask, StateMask: 0 };
+            SetProcessInformation(me, ProcessPowerThrottling, (&raw const s).cast(), size_of_val(&s) as u32)
+        };
+        // Windows 10 ne connaît que le premier réglage, et refuse les deux ensemble.
+        if ask(if on { all } else { 0 }).is_err() && on {
+            let _ = ask(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+        }
+        if on {
+            timeBeginPeriod(1);
+        } else {
+            timeEndPeriod(1);
+        }
+        let _ = SetPriorityClass(me, if on { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS });
+    }
 }
 
 pub fn attach_console() {
@@ -99,14 +130,25 @@ pub fn displays() -> Result<Vec<Display>> {
 }
 
 pub fn capture(d: &Display) -> Result<Box<dyn Capture>> {
+    /// Replis de suite : l'écran de verrouillage ou l'UAC ne coupent Desktop Duplication qu'un instant,
+    /// mais certaines machines ne l'ont jamais.
+    static FAILURES: AtomicU32 = AtomicU32::new(0);
     attach_input_desktop();
-    if std::env::var_os("VIFDESK_GDI").is_none() {
-        match dxgi::DxgiCapture::new(d) {
-            Ok(c) => return Ok(Box::new(c)),
-            Err(e) => log::info!("Desktop Duplication indisponible ({e:#}), repli sur GDI"),
+    if std::env::var_os("VIFDESK_GDI").is_some() {
+        return Ok(Box::new(gdi::GdiCapture::new(d, None)?));
+    }
+    match dxgi::DxgiCapture::new(d) {
+        Ok(c) => {
+            FAILURES.store(0, Ordering::Relaxed);
+            Ok(Box::new(c))
+        }
+        Err(e) => {
+            let n = FAILURES.fetch_add(1, Ordering::Relaxed).min(6);
+            let retry = Duration::from_secs(1 << n);
+            log::info!("Desktop Duplication indisponible ({e:#}), repli sur GDI, nouvel essai dans {retry:?}");
+            Ok(Box::new(gdi::GdiCapture::new(d, Some(retry))?))
         }
     }
-    Ok(Box::new(gdi::GdiCapture::new(d)?))
 }
 
 // ---------------------------------------------------------------------------------------------

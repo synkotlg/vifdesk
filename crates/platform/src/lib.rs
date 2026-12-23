@@ -7,14 +7,16 @@ use vifdesk_core::codec::{FrameRef, Rect};
 use vifdesk_core::proto::{CursorShape, MouseButton};
 
 #[cfg(target_os = "linux")]
-#[path = "x11.rs"]
+#[path = "x11/mod.rs"]
 mod imp;
 #[cfg(windows)]
 #[path = "windows/mod.rs"]
 mod imp;
 
+pub mod board;
 pub mod clipboard;
 pub mod keygrab;
+pub mod presence;
 
 /// Écran physique, dans les coordonnées du bureau.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +63,47 @@ impl Drop for KeepAwake {
     }
 }
 
+/// Maintient les minuteries précises et le programme prioritaire tant que la valeur existe : un par
+/// session, hôte ou visionneuse. Sans effet ailleurs que sous Windows.
+pub struct Boost(());
+
+#[cfg(windows)]
+static BOOSTS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+impl Boost {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            let mut n = BOOSTS.lock().unwrap_or_else(|e| e.into_inner());
+            *n += 1;
+            // Interrupteur réservé aux mesures.
+            if *n == 1 && std::env::var_os("VIFDESK_SANS_PRIORITE").is_none() {
+                imp::boost(true);
+            }
+        }
+        Self(())
+    }
+}
+
+impl Default for Boost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Boost {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let mut n = BOOSTS.lock().unwrap_or_else(|e| e.into_inner());
+            *n -= 1;
+            if *n == 0 && std::env::var_os("VIFDESK_SANS_PRIORITE").is_none() {
+                imp::boost(false);
+            }
+        }
+    }
+}
+
 /// Rattache la sortie texte au terminal qui a lancé le programme (application Windows sans console).
 pub fn attach_console() {
     #[cfg(windows)]
@@ -85,6 +128,8 @@ pub trait Capture {
     /// rien n'a changé. Une erreur signifie que la capture doit être recréée (résolution modifiée,
     /// bureau verrouillé...).
     fn next(&mut self, timeout: Duration, f: &mut dyn FnMut(&FrameRef)) -> Result<bool>;
+    /// Dit si la dernière image rendue contenait un vrai changement.
+    fn changed(&mut self, _yes: bool) {}
     /// Méthode employée, pour le diagnostic.
     fn method(&self) -> &'static str;
 }
@@ -137,9 +182,13 @@ impl Input {
     }
 
     pub fn mouse_button(&mut self, b: MouseButton, down: bool) -> Result<()> {
+        let held = self.buttons.contains(&b);
         self.buttons.retain(|o| *o != b);
         if down {
             self.buttons.push(b);
+        } else if !held {
+            // Déjà relâché de force : le relâcher encore ouvrirait un menu avec le bouton droit.
+            return Ok(());
         }
         self.imp.mouse_button(b, down)
     }
@@ -153,8 +202,8 @@ impl Input {
             if !self.keys.insert(scancode) && self.imp.auto_repeats() {
                 return Ok(());
             }
-        } else {
-            self.keys.remove(&scancode);
+        } else if !self.keys.remove(&scancode) {
+            return Ok(());
         }
         self.imp.key(scancode, down)
     }

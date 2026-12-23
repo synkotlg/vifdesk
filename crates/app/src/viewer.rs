@@ -5,7 +5,7 @@ use crate::shell::{View, Waker};
 use crate::{keys, theme};
 use anyhow::Result;
 use egui_glow::glow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use vifdesk_engine::client::{self, Event, RelayConfig, Session, Target, Via};
 use vifdesk_engine::config::Config;
 use vifdesk_engine::core::auth::{Credential, LoginError};
-use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DisplayInfo, MouseButton, Quality, Settings};
+use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DisplayInfo, MouseButton, Quality, Settings, Tool, PEN_COLOR};
 use vifdesk_engine::platform::{self, keygrab};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -105,6 +105,13 @@ pub struct Viewer {
     shape: Option<Option<CursorShape>>,
     cursor: Option<CustomCursor>,
     remote_pointer: Option<(u16, u16)>,
+    /// Outil de dessin choisi : la souris dessine au lieu de piloter le poste distant.
+    tool: Option<Tool>,
+    /// Dernier point du trait en cours.
+    stroke: Option<(u16, u16)>,
+    echo: VecDeque<Echo>,
+    /// La personne sur place a la main.
+    local: bool,
     notice: Option<(String, Instant)>,
     bar_rect: egui::Rect,
     bar_until: Instant,
@@ -113,6 +120,16 @@ pub struct Viewer {
     rates: Rates,
     quit: bool,
 }
+
+/// Segment tracé à l'instant, montré ici sans attendre qu'il revienne dans l'image du poste distant.
+struct Echo {
+    at: Instant,
+    from: (u16, u16),
+    to: (u16, u16),
+}
+
+/// Marge ajoutée à l'aller-retour avant de retirer un segment : l'image l'a alors remplacé.
+const ECHO: Duration = Duration::from_millis(200);
 
 /// Hauteur de la bande, en haut de la fenêtre, qui fait apparaître la barre.
 const REVEAL: f64 = 3.0;
@@ -149,6 +166,10 @@ impl Viewer {
             shape: None,
             cursor: None,
             remote_pointer: None,
+            tool: None,
+            stroke: None,
+            echo: VecDeque::new(),
+            local: false,
             notice: None,
             bar_rect: egui::Rect::NOTHING,
             bar_until: Instant::now(),
@@ -214,6 +235,8 @@ impl Viewer {
                     s.send(ClientMsg::Settings(self.settings));
                     *self.keys.session.lock().unwrap() = Some(s.clone());
                     self.session = Some(s);
+                    self.local = false;
+                    self.tool = None;
                     self.password.clear();
                     self.phase = Phase::Live;
                     self.bar_until = Instant::now() + Duration::from_secs(4);
@@ -227,6 +250,7 @@ impl Viewer {
                 }
                 Msg::Event(Event::Cursor(c)) => self.shape = Some(c),
                 Msg::Event(Event::CursorPos { x, y }) => self.remote_pointer = Some((x, y)),
+                Msg::Event(Event::LocalControl(on)) => self.local = on,
                 Msg::Event(Event::Notice(t)) => self.notice = Some((t, Instant::now())),
                 Msg::Event(Event::Closed(why)) => {
                     *self.keys.session.lock().unwrap() = None;
@@ -258,6 +282,56 @@ impl Viewer {
     fn send(&self, m: ClientMsg) {
         if let Some(s) = &self.session {
             s.send(m);
+        }
+    }
+
+    fn pick(&mut self, tool: Option<Tool>) {
+        // Un bouton de souris encore tenu à distance le resterait pendant tout le dessin.
+        self.keys.release_all();
+        self.buttons.clear();
+        self.stroke = None;
+        self.tool = tool;
+    }
+
+    /// Prolonge le trait jusqu'au pointeur, ou en commence un.
+    fn draw_to_pointer(&mut self, tool: Tool, start: bool) {
+        let Some(at) = self.place.normalize(self.pointer.0, self.pointer.1) else { return };
+        let from = if start { at } else { self.stroke.unwrap_or(at) };
+        self.stroke = Some(at);
+        match tool {
+            Tool::Pen => self.echo.push_back(Echo { at: Instant::now(), from, to: at }),
+            Tool::Eraser => self.echo.clear(),
+        }
+        self.send(ClientMsg::Draw { tool, start, points: vec![at] });
+    }
+
+    /// Trait en cours et contour de la gomme.
+    fn drawing(&mut self, ui: &egui::Ui, k: f64) {
+        let Some(s) = &self.session else { return };
+        let keep = s.rtt() + ECHO;
+        while self.echo.front().is_some_and(|e| e.at.elapsed() > keep) {
+            self.echo.pop_front();
+        }
+        let height = self.displays.get(self.display).map_or(1080, |d| d.height);
+        let width = |t: Tool| (t.width(height) as f64 * self.place.h / height as f64 / k) as f32;
+        let p = ui.ctx().layer_painter(egui::LayerId::background());
+        let [r, g, b] = PEN_COLOR;
+        let (color, pen) = (egui::Color32::from_rgb(r, g, b), width(Tool::Pen));
+        for e in &self.echo {
+            let at = |v: (u16, u16)| {
+                let (x, y) = self.place.to_window(v.0, v.1);
+                egui::pos2((x / k) as f32, (y / k) as f32)
+            };
+            p.line_segment([at(e.from), at(e.to)], egui::Stroke::new(pen, color));
+            p.circle_filled(at(e.to), pen / 2.0, color);
+        }
+        if let Some(e) = self.echo.front() {
+            ui.ctx().request_repaint_after(keep.saturating_sub(e.at.elapsed()));
+        }
+        if self.tool == Some(Tool::Eraser) && !self.bar_rect.contains(egui::pos2((self.pointer.0 / k) as f32, (self.pointer.1 / k) as f32)) {
+            let at = egui::pos2((self.pointer.0 / k) as f32, (self.pointer.1 / k) as f32);
+            p.circle_stroke(at, width(Tool::Eraser) / 2.0, egui::Stroke::new(3.0, theme::BG));
+            p.circle_stroke(at, width(Tool::Eraser) / 2.0, egui::Stroke::new(1.5, theme::TEXT));
         }
     }
 
@@ -329,19 +403,29 @@ impl Viewer {
         if self.pointer.1 <= REVEAL && self.focused || self.over_bar(win) {
             self.bar_until = now + Duration::from_millis(900);
         }
+        if self.tool.is_some() {
+            // Les outils restent sous la main, sauf pendant un trait, qui peut passer dessous.
+            self.bar_until = if self.stroke.is_some() { now } else { now + Duration::from_secs(1) };
+        }
         self.bar_shown = now < self.bar_until;
         if !self.bar_shown {
             return;
         }
-        ui.ctx().request_repaint_after(self.bar_until - now);
+        if self.tool.is_none() {
+            ui.ctx().request_repaint_after(self.bar_until - now);
+        }
         let Some(s) = self.session.clone() else { return };
+        // Dans une petite fenêtre, la barre se passe de ce qui n'est pas un bouton.
+        let narrow = ui.ctx().content_rect().width() < 1080.0;
         let shown = egui::Area::new(egui::Id::unique("barre")).anchor(egui::Align2::CENTER_TOP, [0.0, 8.0]).show(ui.ctx(), |ui| {
             let frame = theme::card().inner_margin(egui::Margin::symmetric(14, 8)).stroke(egui::Stroke::new(1.0, theme::LINE));
             frame.show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong(&s.host_name);
-                    ui.label(theme::muted(if s.via == Via::Direct { "direct" } else { "via relais" }));
-                    ui.separator();
+                    if !narrow {
+                        ui.strong(&s.host_name);
+                        ui.label(theme::muted(if s.via == Via::Direct { "direct" } else { "via relais" }));
+                        ui.separator();
+                    }
                     if self.displays.len() > 1 {
                         for i in 0..self.displays.len() {
                             let d = &self.displays[i];
@@ -363,7 +447,21 @@ impl Viewer {
                         }
                     }
                     ui.separator();
-                    if ui.button("Gestionnaire des tâches").on_hover_text("Envoie Ctrl+Maj+Échap").clicked() {
+                    for (tool, name, tip) in [
+                        (Tool::Pen, "Crayon", "Dessine sur l'écran distant ; recliquer rend la souris"),
+                        (Tool::Eraser, "Gomme", "Efface le dessin sous la souris ; recliquer rend la souris"),
+                    ] {
+                        let on = self.tool == Some(tool);
+                        if ui.selectable_label(on, name).on_hover_text(tip).clicked() {
+                            self.pick((!on).then_some(tool));
+                        }
+                    }
+                    if ui.button("Tout effacer").on_hover_text("Retire tout le dessin").clicked() {
+                        self.echo.clear();
+                        s.send(ClientMsg::ClearDrawing);
+                    }
+                    ui.separator();
+                    if ui.button(if narrow { "Tâches" } else { "Gestionnaire des tâches" }).on_hover_text("Ouvre le gestionnaire des tâches distant (Ctrl+Maj+Échap)").clicked() {
                         for (scancode, down) in [(0x1D, true), (0x2A, true), (1, true), (1, false), (0x2A, false), (0x1D, false)] {
                             s.send(ClientMsg::Key { scancode, down });
                         }
@@ -411,6 +509,11 @@ impl Viewer {
             win.set_cursor(winit::window::CursorIcon::Default);
             return;
         }
+        if self.tool.is_some() {
+            win.set_cursor_visible(true);
+            win.set_cursor(winit::window::CursorIcon::Crosshair);
+            return;
+        }
         match &self.cursor {
             Some(c) => {
                 win.set_cursor(Cursor::Custom(c.clone()));
@@ -448,6 +551,7 @@ impl View for Viewer {
                 // Sinon une touche relâchée ailleurs resterait enfoncée à distance.
                 self.keys.release_all();
                 self.buttons.clear();
+                self.stroke = None;
             }
             self.update_grab();
             return false;
@@ -463,7 +567,14 @@ impl View for Viewer {
                 let was = self.over_bar(win);
                 self.pointer = (position.x, position.y);
                 let is = self.over_bar(win);
-                if !is || !self.buttons.is_empty() {
+                if let Some(tool) = self.tool {
+                    if self.stroke.is_some() {
+                        self.draw_to_pointer(tool, false);
+                    }
+                    if self.stroke.is_some() || tool == Tool::Eraser {
+                        win.request_redraw();
+                    }
+                } else if !is || !self.buttons.is_empty() {
                     if let Some((x, y)) = self.place.normalize(position.x, position.y) {
                         self.send(ClientMsg::MouseMove { x, y });
                     }
@@ -491,6 +602,16 @@ impl View for Viewer {
                 let down = *state == ElementState::Pressed;
                 if down && self.over_bar(win) {
                     return false;
+                }
+                if let Some(tool) = self.tool {
+                    if b == MouseButton::Left {
+                        self.stroke = None;
+                        if down {
+                            self.draw_to_pointer(tool, true);
+                        }
+                        win.request_redraw();
+                    }
+                    return !self.bar_shown || down;
                 }
                 let held = self.buttons.contains(&b);
                 if !down && !held {
@@ -543,6 +664,7 @@ impl View for Viewer {
             self.stats(ui);
         }
         let k = win.scale_factor();
+        self.drawing(ui, k);
         if let Some((x, y)) = self.remote_pointer {
             // Quelqu'un bouge la souris sur place : on montre où.
             let (x, y) = self.place.to_window(x, y);
@@ -551,13 +673,19 @@ impl View for Viewer {
             p.circle_stroke(at, 7.0, egui::Stroke::new(3.0, theme::BG));
             p.circle_stroke(at, 7.0, egui::Stroke::new(1.5, theme::ACCENT));
         }
+        if self.local {
+            egui::Area::new(egui::Id::unique("main")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -24.0]).show(ui.ctx(), |ui| {
+                let frame = theme::card().inner_margin(egui::Margin::symmetric(14, 10)).stroke(egui::Stroke::new(1.0, theme::ACCENT));
+                frame.show(ui, |ui| ui.label("La personne sur place a la main. Vous la retrouvez 3 s après son dernier geste."));
+            });
+        }
         if let Some((text, t)) = &self.notice {
             let left = Duration::from_secs(6).saturating_sub(t.elapsed());
             if left.is_zero() {
                 self.notice = None;
             } else {
                 ui.ctx().request_repaint_after(left);
-                egui::Area::new(egui::Id::unique("avis")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -24.0]).show(ui.ctx(), |ui| {
+                egui::Area::new(egui::Id::unique("avis")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, if self.local { -84.0 } else { -24.0 }]).show(ui.ctx(), |ui| {
                     theme::card().stroke(egui::Stroke::new(1.0, theme::DANGER)).show(ui, |ui| ui.label(text));
                 });
             }

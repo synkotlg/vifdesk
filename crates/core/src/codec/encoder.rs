@@ -10,6 +10,13 @@ use zstd::zstd_safe::{zstd_sys::ZSTD_EndDirective, CCtx, CParameter, InBuffer, O
 /// Au-delà, le travail est réparti sur plusieurs coeurs ; en dessous, réveiller des threads coûte plus cher.
 const PARALLEL_TILES: usize = 12;
 const SCROLL_TILES: usize = 6;
+/// Attente du réseau qui trahit une liaison saturée, et temps pendant lequel on s'en souvient.
+const BUSY_MS: u64 = 40;
+const BUSY_MEMORY_MS: u64 = 1000;
+/// Taille avant compression à partir de laquelle une tuile de texte pèse sur une liaison saturée.
+const HEAVY: usize = 600;
+/// Sous cette taille d'image, le texte exact coûte moins que la première image d'une vidéo.
+const HEAVY_FRAME: usize = 40_000;
 /// Une tuile photographique modifiée ce nombre de fois de suite est considérée comme de la vidéo.
 const HOT: u8 = 6;
 const HOT_GAP_MS: u64 = 150;
@@ -101,6 +108,11 @@ pub struct Encoder {
     raw: Vec<u8>,
     seq: u32,
     video: Option<Video>,
+    /// Dernière attente sensible du réseau et son heure.
+    wait: (u64, u64),
+    changed_ms: u64,
+    /// Taille de la dernière image modifiée.
+    last_len: usize,
     stats: EncoderStats,
 }
 
@@ -131,6 +143,9 @@ impl Encoder {
             raw: Vec::new(),
             seq: 0,
             video: None,
+            wait: (0, 0),
+            changed_ms: 0,
+            last_len: 0,
             stats: EncoderStats::default(),
         })
     }
@@ -161,19 +176,36 @@ impl Encoder {
         self.raw.clear();
         let mut trail: Vec<u8> = Vec::new();
 
+        // Une image qui passe sans attendre ne veut pas dire que la liaison s'est libérée.
+        if p.waited_ms > BUSY_MS {
+            self.wait = (p.waited_ms, now_ms);
+        }
+        let busy = self.wait.0 > 0 && now_ms <= self.wait.1 + BUSY_MEMORY_MS;
+        let p = &EncodeParams { waited_ms: if busy { p.waited_ms.max(self.wait.0) } else { p.waited_ms }, ..*p };
         if let Some(f) = frame {
             self.encode_changes(f, p, now_ms, &mut trail)?;
+        }
+        // Un curseur qui clignote ne doit pas empêcher le reste de redevenir net.
+        if self.stats.changed_tiles >= VIDEO_MIN_TILES {
+            self.changed_ms = now_ms;
         }
         if self.video.as_ref().is_some_and(|v| now_ms > v.last_change_ms + VIDEO_IDLE_MS + p.waited_ms) {
             self.video = None;
         }
-        self.refine(p, now_ms, &mut trail)?;
+        // Tant que ça bouge sur une liaison saturée, tout le débit va au mouvement.
+        if !busy || now_ms >= self.changed_ms + REFINE_DELAY_MS + p.waited_ms {
+            self.refine(p, now_ms, &mut trail)?;
+        }
 
         if self.raw.is_empty() {
             return Ok(None);
         }
         self.seq = self.seq.wrapping_add(1);
-        Ok(Some(self.finish(now_ms, &trail)?))
+        let out = self.finish(now_ms, &trail)?;
+        if self.stats.changed_tiles > 0 {
+            self.last_len = out.len();
+        }
+        Ok(Some(out))
     }
 
     fn reset(&mut self, w: usize, h: usize) -> Result<()> {
@@ -247,7 +279,7 @@ impl Encoder {
         }
         let run = |(list, band): (&[Change], &mut [u8])| {
             let mut ops = Vec::with_capacity(list.len() * 1024);
-            let mut photos = Vec::new();
+            let (mut photos, mut heavy) = (Vec::new(), Vec::new());
             SCRATCH.with_borrow_mut(|s| {
                 for (t, r) in list {
                     let top = t / cols * TILE;
@@ -255,14 +287,17 @@ impl Encoder {
                         let src = &f.data[y * f.stride + r.x * 4..][..r.w * 4];
                         band[(y - top) * stride + r.x * 4..][..r.w * 4].copy_from_slice(src);
                     }
+                    let before = ops.len();
                     if tile::encode(s, f.data, f.stride, *r, false, &mut ops) == Outcome::Photo {
                         photos.push(*t);
+                    } else if ops.len() - before > HEAVY {
+                        heavy.push(*t);
                     }
                 }
             });
-            (ops, photos)
+            (ops, photos, heavy)
         };
-        let done: Vec<(Vec<u8>, Vec<usize>)> = if changes.len() >= PARALLEL_TILES {
+        let done: Vec<(Vec<u8>, Vec<usize>, Vec<usize>)> = if changes.len() >= PARALLEL_TILES {
             by_row.into_par_iter().map(run).collect()
         } else {
             by_row.into_iter().map(run).collect()
@@ -273,16 +308,20 @@ impl Encoder {
                 self.tiles[*t].fidelity = Fidelity::Exact;
             }
         }
-        let mut photos = Vec::new();
-        for (ops, ph) in done {
+        let (mut photos, mut heavy) = (Vec::new(), Vec::new());
+        for (ops, ph, hv) in done {
             self.raw.extend_from_slice(&ops);
             photos.extend(ph);
+            heavy.extend(hv);
         }
-        // Sur une liaison saturée chaque image JPEG coûte cher : on passe plus vite à la vidéo.
-        let step = if p.waited_ms > HOT_GAP_MS / 2 { 2 } else { 1 };
-        for t in &photos {
+        // Liaison saturée : chaque image coûte cher, on passe plus vite à la vidéo, et même du texte en
+        // mouvement (une fenêtre qu'on déplace) y a droit. Il redevient net dès qu'il s'arrête.
+        let busy = p.waited_ms > BUSY_MS;
+        let step = if busy { 2 } else { 1 };
+        photos.iter().for_each(|t| self.tiles[*t].fidelity = Fidelity::Lossy);
+        let costly = busy && self.last_len > HEAVY_FRAME;
+        for t in photos.iter().chain(heavy.iter().filter(|_| costly)) {
             let s = &mut self.tiles[*t];
-            s.fidelity = Fidelity::Lossy;
             s.heat = if now_ms <= s.heat_ms + HOT_GAP_MS + p.waited_ms { s.heat.saturating_add(step) } else { 1 };
             s.heat_ms = now_ms;
         }
@@ -399,11 +438,18 @@ impl Encoder {
             current.is_none_or(|c| !c.contains(&r))
         });
         if outside.count() >= VIDEO_MIN_TILES {
-            let area = hot.iter().fold(Rect::new(0, 0, 0, 0), |a, t| a.union(&self.tile_rect(t % self.cols, t / self.cols)));
+            let busy = p.waited_ms > BUSY_MS;
+            let mut area = hot.iter().fold(Rect::new(0, 0, 0, 0), |a, t| a.union(&self.tile_rect(t % self.cols, t / self.cols)));
+            if busy {
+                // Chaque nouvelle zone coûte une image complète : on la prend assez large pour qu'elle dure.
+                area = area.union(&current.unwrap_or(area));
+                let (x, y) = (area.x.saturating_sub(2 * TILE), area.y.saturating_sub(2 * TILE));
+                area = Rect::new(x, y, area.right() + 2 * TILE - x, area.bottom() + 2 * TILE - y).clip(self.w, self.h);
+            }
             // openh264 exige des dimensions paires ; une colonne ou ligne impaire reste en tuiles.
             let area = Rect::new(area.x, area.y, area.w & !1, area.h & !1);
             let total = area.w.div_ceil(TILE) * area.h.div_ceil(TILE);
-            if hot.len() * 2 >= total {
+            if hot.len() * if busy { 5 } else { 2 } >= total {
                 match VideoEncoder::new(area, p.video_kbps) {
                     Ok(enc) => self.video = Some(Video { enc, last_change_ms: now_ms, activity: 1.0 }),
                     Err(e) => log::warn!("H.264 indisponible, la vidéo reste en JPEG : {e}"),
@@ -515,7 +561,7 @@ impl Encoder {
                 let s = &self.tiles[*t];
                 let pending = s.fidelity == Fidelity::Lossy || (s.fidelity == Fidelity::High && p.refine == Refine::Lossless);
                 pending
-                    && now_ms >= s.changed_ms + REFINE_DELAY_MS + p.waited_ms
+                    && now_ms >= s.changed_ms + REFINE_DELAY_MS
                     && video.is_none_or(|v| !v.contains(&self.tile_rect(t % self.cols, t / self.cols)))
             })
             .take(p.refine_budget)

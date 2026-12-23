@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{congestion::CubicConfig, Endpoint, EndpointConfig, IdleTimeout, TransportConfig, VarInt};
+use quinn::{Endpoint, EndpointConfig, IdleTimeout, TransportConfig, VarInt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{ring, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -120,10 +120,7 @@ impl ClientCertVerifier for SelfSigned {
 
 fn transport() -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
-    let mut cubic = CubicConfig::default();
-    // La première image part sans attendre plusieurs allers-retours.
-    cubic.initial_window(128 * 1024);
-    t.congestion_controller_factory(Arc::new(cubic))
+    t.congestion_controller_factory(Arc::new(crate::congestion::Factory))
         .initial_rtt(Duration::from_millis(100))
         .keep_alive_interval(Some(Duration::from_secs(4)))
         .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(15_000))))

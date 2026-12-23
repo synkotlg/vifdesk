@@ -209,6 +209,46 @@ fn video_reconnue_sur_liaison_lente() {
     }
 }
 
+/// Une fenêtre déplacée sur une liaison saturée passe en vidéo si son contenu exact est lourd, et
+/// redevient exacte à l'arrêt.
+#[test]
+fn fenetre_deplacee_sur_liaison_saturee() {
+    for heavy in [false, true] {
+        let mut l = Link::new();
+        l.p.video_kbps = 2000;
+        let mut img = Img::new(1280, 720, [40, 60, 80]);
+        let mut sizes = Vec::new();
+        for i in 0..30usize {
+            img.rect(Rect::new(0, 0, 1280, 720), [40, 60, 80]);
+            let (x, y) = (60 + i * 7, 40 + i * 4);
+            if heavy {
+                // Petits pavés de gris tirés au sort, impossibles à compresser sans perte.
+                let mut rng = StdRng::seed_from_u64(1);
+                for cy in 0..210 {
+                    for cx in 0..350 {
+                        img.rect(Rect::new(x + cx * 2, y + cy * 2, 2, 2), [rng.random_range(0..16u8) * 16; 3]);
+                    }
+                }
+            } else {
+                img.text(Rect::new(x, y, 700, 420), 0, 3);
+            }
+            // Une image sur trois passe sans attendre : la saturation ne doit pas être oubliée pour autant.
+            l.p.waited_ms = if i % 3 == 0 { 0 } else { 120 };
+            l.now += 100;
+            sizes.push(l.send(&img));
+            assert!(i < 10 || l.enc.stats().video == heavy, "image {i}, contenu lourd : {heavy}");
+        }
+        if heavy {
+            let mean = |s: &[usize]| s.iter().sum::<usize>() / s.len();
+            assert!(mean(&sizes[10..]) * 2 < mean(&sizes[1..4]), "{sizes:?}");
+        }
+        l.p.waited_ms = 0;
+        l.now += 2000;
+        l.settle();
+        l.assert_exact(&img);
+    }
+}
+
 #[test]
 fn changement_de_resolution() {
     let mut l = Link::new();

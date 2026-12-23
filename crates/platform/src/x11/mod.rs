@@ -1,5 +1,8 @@
 //! Linux sous X11 : MIT-SHM pour l'image, DAMAGE pour savoir ce qui a changé, XTEST pour agir.
 
+pub mod board;
+pub mod presence;
+
 use crate::{Capture, Cursor, CursorUpdate, Display, Inject};
 use anyhow::{bail, ensure, Context, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

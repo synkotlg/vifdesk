@@ -4,7 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, str::FromStr};
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// Port UDP d'écoute par défaut d'un hôte.
 pub const HOST_PORT: u16 = 47110;
 /// Port UDP de découverte sur le réseau local.
@@ -145,6 +145,30 @@ pub enum ClientMsg {
     SelectDisplay(u8),
     Settings(Settings),
     Clipboard(String),
+    /// Points à relier au trait en cours, ou à un nouveau trait, dans le repère de `MouseMove`.
+    Draw { tool: Tool, start: bool, points: Vec<(u16, u16)> },
+    ClearDrawing,
+}
+
+/// Points acceptés dans un message `Draw` ; le reste est ignoré.
+pub const MAX_POINTS: usize = 512;
+/// Couleur du crayon : rouge, vert, bleu.
+pub const PEN_COLOR: [u8; 3] = [240, 50, 60];
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Pen,
+    Eraser,
+}
+
+impl Tool {
+    /// Épaisseur du trait en pixels, sur un écran de cette hauteur.
+    pub fn width(self, screen_height: u32) -> u32 {
+        match self {
+            Tool::Pen => (screen_height / 270).max(3),
+            Tool::Eraser => (screen_height / 27).max(24),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -185,6 +209,8 @@ pub enum HostMsg {
     Clipboard(String),
     /// Problème côté hôte à montrer à l'utilisateur (capture impossible, par exemple).
     Notice(String),
+    /// La personne sur place se sert de sa souris ou de son clavier : le client n'a plus la main.
+    LocalControl(bool),
 }
 
 // ---------------------------------------------------------------------------------------------

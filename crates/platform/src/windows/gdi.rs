@@ -4,12 +4,15 @@
 use super::bitmap_info;
 use crate::{Capture, Display};
 use anyhow::{ensure, Context, Result};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use vifdesk_core::codec::{FrameRef, Rect};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN};
 
-const INTERVAL: Duration = Duration::from_millis(33);
+/// Entre deux lectures de l'écran, selon que la précédente a montré un changement ou non.
+const BUSY: Duration = Duration::from_millis(16);
+const CALM: Duration = Duration::from_millis(33);
 
 pub struct GdiCapture {
     screen: HDC,
@@ -20,6 +23,9 @@ pub struct GdiCapture {
     d: Display,
     desk: (i32, i32),
     last: Option<Instant>,
+    interval: Duration,
+    /// Moment de retenter Desktop Duplication.
+    retry: Option<Instant>,
 }
 
 fn desk_size() -> (i32, i32) {
@@ -28,7 +34,7 @@ fn desk_size() -> (i32, i32) {
 }
 
 impl GdiCapture {
-    pub fn new(d: &Display) -> Result<Self> {
+    pub fn new(d: &Display, retry: Option<Duration>) -> Result<Self> {
         // SAFETY: chaque objet créé est vérifié, puis libéré dans `drop`.
         unsafe {
             let screen = GetDC(None);
@@ -43,7 +49,18 @@ impl GdiCapture {
                 return Err(bmp.unwrap_err()).context("mémoire image GDI");
             };
             let old = SelectObject(mem, bmp.into());
-            Ok(Self { screen, mem, bmp, old, bits: bits.cast(), d: d.clone(), desk: desk_size(), last: None })
+            Ok(Self {
+                screen,
+                mem,
+                bmp,
+                old,
+                bits: bits.cast(),
+                d: d.clone(),
+                desk: desk_size(),
+                last: None,
+                interval: CALM,
+                retry: retry.map(|r| Instant::now() + r),
+            })
         }
     }
 }
@@ -51,24 +68,31 @@ impl GdiCapture {
 impl Capture for GdiCapture {
     fn next(&mut self, timeout: Duration, f: &mut dyn FnMut(&FrameRef)) -> Result<bool> {
         if let Some(last) = self.last {
-            let wait = (last + INTERVAL).saturating_duration_since(Instant::now());
+            let wait = (last + self.interval).saturating_duration_since(Instant::now());
             std::thread::sleep(wait.min(timeout));
             if wait > timeout {
                 return Ok(false);
             }
         }
         ensure!(desk_size() == self.desk, "configuration d'écran modifiée");
+        ensure!(self.retry.is_none_or(|t| Instant::now() < t), "nouvel essai de Desktop Duplication");
         self.last = Some(Instant::now());
+        // Le dessin est une fenêtre superposée, que GDI ne lit que sur demande.
+        let rop = if super::board::OPEN.load(Ordering::Acquire) > 0 { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
         let (w, h) = (self.d.width as usize, self.d.height as usize);
         // SAFETY: la mémoire du DIB (w * h * 4 octets) reste valide jusqu'à `drop`.
         let data = unsafe {
-            BitBlt(self.mem, 0, 0, w as i32, h as i32, Some(self.screen), self.d.x, self.d.y, SRCCOPY)
+            BitBlt(self.mem, 0, 0, w as i32, h as i32, Some(self.screen), self.d.x, self.d.y, rop)
                 .context("copie de l'écran")?;
             let _ = GdiFlush();
             std::slice::from_raw_parts(self.bits, w * h * 4)
         };
         f(&FrameRef { data, stride: w * 4, width: w, height: h, dirty: &[Rect::new(0, 0, w, h)] });
         Ok(true)
+    }
+
+    fn changed(&mut self, yes: bool) {
+        self.interval = if yes { BUSY } else { CALM };
     }
 
     fn method(&self) -> &'static str {

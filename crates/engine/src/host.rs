@@ -3,7 +3,7 @@
 use crate::flow::{Credit, Flow, Path, Rate};
 use crate::hosting::{self, Hosting};
 use crate::{clip, discovery, rendezvous};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -330,7 +330,8 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, mut rx: Rec
                 ClientMsg::ClearDrawing => board = None,
                 ClientMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => drop(clip.send(t)),
                 ClientMsg::Clipboard(_) => {}
-                m => input.send(Action::Client(m)).context("injection arrêtée")?,
+                // Sans contrôle possible sur ce poste, l'invité peut encore regarder.
+                m => drop(input.send(Action::Client(m))),
             }
         }
         #[allow(unreachable_code)]
@@ -642,7 +643,15 @@ impl Screen {
         }
         let Some(packet) = packet? else { return Ok(Step::Idle) };
         self.flow.sent(enc.seq(), packet.len());
-        log::debug!("image {} octets, attente {} ms, q{} v{} : {:?}", packet.len(), p.waited_ms, p.jpeg_quality, p.video_kbps, enc.stats());
+        log::debug!(
+            "image {} octets, attente {} ms, q{} v{}, fenêtre {} : {:?}",
+            packet.len(),
+            p.waited_ms,
+            p.jpeg_quality,
+            p.video_kbps,
+            self.conn.stats().path.cwnd,
+            enc.stats()
+        );
         STATS.frames.fetch_add(1, Ordering::Relaxed);
         STATS.bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
         Ok(if self.video.blocking_send(packet).is_ok() { Step::Sent(at) } else { Step::Closed })

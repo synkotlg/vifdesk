@@ -18,6 +18,15 @@ pare-feu : l'accepter pour les réseaux privés.
 Pendant le contrôle, amener la souris en haut de la fenêtre affiche la barre d'outils. `Ctrl+Alt+Entrée`
 bascule en plein écran ; sous Windows, `Alt+Tab` et la touche Windows partent alors vers le poste distant.
 
+**La personne sur place passe en premier.** Dès qu'elle bouge sa souris ou touche son clavier, l'autre perd
+la main, et la retrouve 3 secondes après son dernier geste. Un message le lui indique.
+
+**Dessiner sur l'écran distant** : « Crayon », « Gomme » et « Tout effacer » dans la barre d'outils. Le dessin
+se voit des deux côtés et ne gêne pas les clics. Recliquer sur l'outil rend la souris. Le dessin disparaît
+aussi à la fin de la session.
+
+Les deux postes doivent avoir la même version de Vifdesk ; sinon, un message le signale.
+
 ## Accès par Internet
 
 - **Hébergé par le poste à contrôler** : cocher « Héberger l'accès par Internet » dans sa fenêtre
@@ -50,6 +59,8 @@ bascule en plein écran ; sous Windows, `Alt+Tab` et la touche Windows partent a
   déplacement. Photos en JPEG, vidéos en H.264, puis retour à l'image exacte dès que l'écran se calme.
 - Rien n'est encodé tant que le réseau n'a pas absorbé ce qui précède : on voit toujours l'état le plus
   récent, jamais une file d'images en retard.
+- Quelques paquets perdus, courants en Wi-Fi, ne ralentissent pas l'envoi. Seule une file d'attente qui se
+  forme le fait, car c'est elle qui crée du retard.
 - Aucune activité quand rien ne bouge.
 
 Mesures, hôte et client sur la même machine virtuelle Linux (4 coeurs à 2,1 GHz, sans carte graphique) :
@@ -61,6 +72,19 @@ Mesures, hôte et client sur la même machine virtuelle Linux (4 coeurs à 2,1 G
 | Terminal qui défile en continu | 55 images/s, 1,1 Mb/s | 20 à 26 % |
 | Vidéo 1700x900 à 60 images/s | 54 images/s, 7,8 Mb/s | 90 à 108 % |
 | Même frappe, réseau simulé à 40 ms aller-retour | 43 ms | |
+
+À travers une liaison simulée, images différentes reçues par seconde pour une source à 60 images/s, et âge
+médian de l'image à l'arrivée. Trois contenus : vidéo, page qui défile, fenêtre déplacée.
+
+| Liaison (aller simple, gigue, pertes, débit) | Vidéo | Page | Fenêtre |
+|---|---|---|---|
+| Réseau local | 60, 18 ms | 60, 17 ms | 61, 19 ms |
+| Wi-Fi (2 ms, 8 ms, 0,5 %, 60 Mb/s) | 57, 32 ms | 57, 26 ms | 54, 30 ms |
+| Wi-Fi faible (3 ms, 30 ms, 2 %, 25 Mb/s) | 34, 54 ms | 39, 47 ms | 30, 57 ms |
+| Fibre (10 ms, 3 ms, 0,3 %, 50 Mb/s) | 56, 37 ms | 58, 29 ms | 53, 34 ms |
+| Envoi lent (20 ms, 5 ms, 0,3 %, 8 Mb/s) | 49, 54 ms | 48, 47 ms | 29, 54 ms |
+
+Avec un envoi de 1 Mb/s, un grand mouvement reste saccadé : environ 3 images par seconde.
 
 Sous Windows Server 2025 virtualisé, sans carte graphique, la frappe met 33 ms à revenir à l'écran. Aucune
 mesure n'a encore été faite sur un PC Windows ordinaire, et Vifdesk n'a pas été comparé directement à AnyDesk.

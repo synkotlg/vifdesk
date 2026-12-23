@@ -317,7 +317,12 @@ impl Encoder {
         // Liaison saturée : chaque image coûte cher, on passe plus vite à la vidéo, et même du texte en
         // mouvement (une fenêtre qu'on déplace) y a droit. Il redevient net dès qu'il s'arrête.
         let busy = p.waited_ms > BUSY_MS;
-        let step = if busy { 2 } else { 1 };
+        let step = match p.waited_ms {
+            // Chaque image exacte se paie en demi-secondes : deux changements de suite suffisent.
+            w if w > 400 => HOT / 2,
+            _ if busy => 2,
+            _ => 1,
+        };
         photos.iter().for_each(|t| self.tiles[*t].fidelity = Fidelity::Lossy);
         let costly = busy && self.last_len > HEAVY_FRAME;
         for t in photos.iter().chain(heavy.iter().filter(|_| costly)) {

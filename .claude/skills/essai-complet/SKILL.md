@@ -19,10 +19,18 @@ Outils : `xvfb openbox xterm xdotool xclip imagemagick`.
 
    `latency` mesure de la touche envoyée à l'image décodée. L'écran doit être calme et une fenêtre de
    saisie active. Référence sur la même machine : environ 2 ms.
-4. Vidéo : `DISPLAY=:11 target/fast/examples/mire 1280 720 30 30`, puis client avec une durée en dernier argument.
+4. Fluidité : `DISPLAY=:11 target/fast/examples/mire 1280 720 60 30 video` (ou `page`, `fenetre`), puis client avec
+   une durée en dernier argument. Il affiche les images différentes par seconde et l'âge de l'image reçue.
+   Passer par une liaison simulée, `lien PORT 127.0.0.1:47110 DELAI GIGUE PERTES DEBIT TAMPON` :
+   Wi-Fi `2 8 0.5 60 100`, Wi-Fi faible `3 30 2 25 100`, fibre `10 3 0.3 50 100`, envoi lent `20 5 0.3 8 150`.
+   Les résultats varient d'un essai à l'autre : en faire deux avant de conclure. `RUST_LOG=vifdesk_engine=debug`
+   sur l'hôte détaille chaque image.
 5. Interface réelle : `vifdesk` sur `:11`, `vifdesk view 127.0.0.1` sur un second écran virtuel, piloté par
    `xdotool`, contrôlé par `import -window root vue.png`.
-6. Arrêter chaque processus lancé par son numéro, jamais par son nom.
+6. Priorité à la personne sur place : `xdotool` passe par XTEST, comme l'hôte, et ne compte donc pas comme une
+   personne. Lancer l'hôte dans `Xephyr :12` affiché sur `:11` ; `DISPLAY=:11 xdotool` y agit alors comme une vraie
+   souris. Dessin : actions `pen X Y X Y`, `erase X Y X Y` et `clear` de `sonde`, puis `shot`.
+7. Arrêter chaque processus lancé par son numéro, jamais par son nom.
 
 Comparer toujours au résultat obtenu avant le changement, sur la même machine.
 Internet simulé : deux espaces réseau derrière deux NAT (`iptables MASQUERADE`), `vifdesk-relay` au milieu ;

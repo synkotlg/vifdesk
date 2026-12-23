@@ -13,7 +13,9 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 ## Organisation
 
 - `crates/core` : codec d'écran, protocole, authentification, QUIC. Aucun appel système.
+  `congestion.rs` : contrôle de congestion, fondé sur l'allongement du trajet et non sur les pertes.
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
+  `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
   `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut.
 - `crates/relay` : serveur `vifdesk-relay`.
@@ -29,7 +31,8 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - Essai réel sans interface et Windows : voir `.claude/skills/`.
 
 `VIFDESK_DIR` change le dossier de réglages (indispensable pour lancer deux postes sur une machine).
-`VIFDESK_GDI=1` force la capture GDI sous Windows.
+`VIFDESK_GDI=1` force la capture GDI sous Windows. `VIFDESK_SANS_PRIORITE=1` y désactive `platform::Boost`,
+pour mesurer ce qu'il apporte.
 
 ## Pièges connus
 
@@ -38,6 +41,14 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - Le nombre de fils d'OpenH264 est sans effet : la vidéo est découpée en bandes encodées en parallèle.
 - L'encodeur doit connaître le temps d'attente du réseau (`EncodeParams::waited_ms`), sinon une
   liaison lente fait passer une vidéo pour des images isolées et le H.264 ne démarre jamais.
+- Débit : essayer tout changement avec `lien` (pertes, gigue, débit), pas seulement en local. Une réduction de la
+  fenêtre qui ne raccourcit pas le trajet doit être annulée, sinon la gigue du Wi-Fi étouffe l'image.
+- Liaison saturée : l'encodeur garde une seconde le souvenir de l'attente (`Encoder::wait`). Sans lui,
+  l'affinage reprend entre deux images et la vidéo redémarre sans cesse, donc une image complète à chaque fois.
+- Minuteries de tokio sous Windows : pas de 15,6 ms sans `platform::Boost`, alors que QUIC espace ses envois de 2 ms.
+- Priorité locale : nos entrées simulées se reconnaissent à `INJECTED_TAG` (Windows) ou à l'appareil XTEST (X11).
+  Ne jamais lire ni transmettre quelle touche a été frappée, seulement qu'il y a eu une action.
+- Dessin : GDI ne voit la fenêtre superposée qu'avec `CAPTUREBLT`, demandé seulement quand elle existe.
 - Desktop Duplication : la première image peut être noire, voir `first` dans `windows/dxgi.rs`.
 - MinGW : `.cargo/config.toml` lie libstdc++ en statique. Vérifier les DLL après un changement de
   dépendance C++ (commande dans la compétence `version-windows`).
@@ -52,5 +63,6 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 
 ## Limites assumées
 
+Un programme du poste contrôlé qui simule des clics (AutoHotkey) compte comme la personne sur place.
 IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de son ni de transfert de fichiers. Sous
 Windows, l'écran UAC et l'écran de connexion demanderaient un service système.

@@ -165,15 +165,26 @@ $r = & "$bin/examples/sonde.exe" adresse 2>$null
 
 # Pare-feu : la réponse doit suivre les règles posées pour ce programme, copié là où il n'en a aucune.
 "`n== pare-feu"
-$copie = New-Item -ItemType Directory -Force "$tmp/pare-feu"
+# Pas dans le dossier temporaire : son chemin abrégé (RUNNER~1) est refusé dans une règle.
+$copie = (New-Item -ItemType Directory -Force "$bin/pare-feu").FullName
 Copy-Item "$bin/examples/sonde.exe" $copie
-$avant = Get-NetFirewallProfile | Select-Object Name, Enabled
+$avant = Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction
+$defaut = (Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object { "$($_.Name) $($_.DefaultInboundAction)" }) -join ', '
+"    connexions entrantes sans règle : $defaut ; réseau : $((Get-NetConnectionProfile).NetworkCategory -join ', ')"
 "    au départ : $(($avant | ForEach-Object { "$($_.Name) $($_.Enabled)" }) -join ', ')"
 function PareFeu { (& "$copie/sonde.exe" parefeu 2>&1 | Out-String).Trim() }
 try {
-    Set-NetFirewallProfile -All -Enabled True
+    Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Allow
     $r = PareFeu
-    Verifier ($r -match ': true$') "sans règle : $r"
+    Verifier ($r -match ': false$') "sans règle, entrées permises par défaut : $r"
+    Set-NetFirewallProfile -All -DefaultInboundAction Block
+    $r = PareFeu
+    Verifier ($r -match ': true$') "sans règle, réglage habituel de Windows : $r"
+    if ($r -notmatch ': true$') {
+        (New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object {
+            $_.Enabled -and $_.Direction -eq 1 -and -not $_.ApplicationName -and -not $_.serviceName -and -not $_.LocalAppPackageId -and $_.Protocol -in 17, 256
+        } | ForEach-Object { "    règle générale : $($_.Name), ports $($_.LocalPorts), action $($_.Action)" }
+    }
     $regle = @{ Program = "$copie\sonde.exe"; Direction = 'Inbound'; Protocol = 'UDP'; Profile = 'Any' }
     New-NetFirewallRule -DisplayName 'vifdesk-essai-oui' @regle -Action Allow | Out-Null
     $r = PareFeu
@@ -184,9 +195,11 @@ try {
     Set-NetFirewallProfile -All -Enabled False
     $r = PareFeu
     Verifier ($r -match ': false$') "pare-feu éteint : $r"
+} catch {
+    Verifier $false "pare-feu : $_"
 } finally {
     Remove-NetFirewallRule -DisplayName 'vifdesk-essai-*' -ErrorAction SilentlyContinue
-    $avant | ForEach-Object { Set-NetFirewallProfile -Name $_.Name -Enabled $_.Enabled }
+    $avant | ForEach-Object { Set-NetFirewallProfile -Name $_.Name -Enabled $_.Enabled -DefaultInboundAction $_.DefaultInboundAction }
 }
 
 # Images par seconde et âge de l'image à travers une liaison simulée, avec et sans les réglages de

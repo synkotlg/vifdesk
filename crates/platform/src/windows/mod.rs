@@ -5,18 +5,17 @@ mod dxgi;
 mod gdi;
 pub mod presence;
 
+use crate::firewall::{self, Profile, Rule};
 use crate::{Capture, Cursor, CursorUpdate, Display, Inject};
 use anyhow::{bail, ensure, Context, Result};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use vifdesk_core::proto::{CursorShape, MouseButton};
-use windows::core::{BOOL, BSTR};
+use windows::core::{IUnknown, Interface, BOOL};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::NetworkManagement::WindowsFirewall::{
-    INetFwMgr, NetFwMgr, NET_FW_IP_PROTOCOL_UDP, NET_FW_IP_VERSION_V4,
-};
+use windows::Win32::NetworkManagement::WindowsFirewall::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -27,6 +26,7 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::Ole::IEnumVARIANT;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -77,26 +77,65 @@ pub fn boost(on: bool) {
 }
 
 /// Lit seulement les règles, ce que tout utilisateur a le droit de faire.
-pub fn firewall_allows(port: u16) -> Result<bool> {
-    let exe = BSTR::from(std::env::current_exe()?.to_str().context("chemin du programme illisible")?);
-    let ask = || {
-        let (mut allowed, mut restricted) = (VARIANT::default(), VARIANT::default());
-        // SAFETY: COM est prêt sur ce thread, et chaque valeur vit pendant l'appel.
-        unsafe {
-            let fw: INetFwMgr = CoCreateInstance(&NetFwMgr, None, CLSCTX_INPROC_SERVER)?;
-            let any = BSTR::new();
-            fw.IsPortAllowed(&exe, NET_FW_IP_VERSION_V4, port.into(), &any, NET_FW_IP_PROTOCOL_UDP, &mut allowed, &mut restricted)?;
-        }
-        Ok(bool::try_from(&allowed)?)
-    };
-    // SAFETY: chaque ouverture réussie de COM est suivie d'une fermeture, après la fin de `ask`.
+pub fn firewall_blocks(port: u16) -> Result<bool> {
+    let raw = std::env::current_exe()?;
+    // Les règles portent le chemin complet, pas sa forme abrégée ni un lien.
+    let full = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
+    let exe = [raw, full].map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_owned());
+    // SAFETY: chaque ouverture réussie de COM est suivie d'une fermeture, après la fin de la lecture.
     unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let r = ask();
+        let r = firewall_state();
         if com.is_ok() {
             CoUninitialize();
         }
-        r
+        r.map(|(profiles, rules)| firewall::blocks(&profiles, &rules, &exe, port))
+    }
+}
+
+/// Types de réseau en service et règles actives pour les connexions entrantes.
+///
+/// # Safety
+/// COM doit être prêt sur ce thread.
+unsafe fn firewall_state() -> Result<(Vec<Profile>, Vec<Rule>)> {
+    // SAFETY: COM est prêt ; chaque valeur vit pendant l'appel qui l'emploie.
+    unsafe {
+        let fw: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
+        let current = fw.CurrentProfileTypes()?;
+        let mut profiles = Vec::new();
+        for p in [NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC] {
+            if current & p.0 != 0 {
+                profiles.push(Profile {
+                    bit: p.0,
+                    enabled: fw.get_FirewallEnabled(p)?.as_bool(),
+                    block_all: fw.get_BlockAllInboundTraffic(p)?.as_bool(),
+                    allow_default: fw.get_DefaultInboundAction(p)? == NET_FW_ACTION_ALLOW,
+                });
+            }
+        }
+        let list: IEnumVARIANT = fw.Rules()?._NewEnum()?.cast()?;
+        let mut rules = Vec::new();
+        loop {
+            let (mut v, mut n) = ([VARIANT::default()], 0);
+            list.Next(&mut v, &mut n).ok()?;
+            if n == 0 {
+                break;
+            }
+            let Ok(r) = IUnknown::try_from(&v[0]).and_then(|u| u.cast::<INetFwRule>()) else { continue };
+            if r.Direction()? != NET_FW_RULE_DIR_IN || !r.Enabled()?.as_bool() {
+                continue;
+            }
+            let package = r.cast::<INetFwRule3>().and_then(|r| r.LocalAppPackageId()).unwrap_or_default();
+            rules.push(Rule {
+                app: r.ApplicationName().unwrap_or_default().to_string(),
+                other: !package.is_empty() || !r.ServiceName().unwrap_or_default().is_empty(),
+                profiles: r.Profiles()?,
+                protocol: r.Protocol()?,
+                ports: r.LocalPorts().unwrap_or_default().to_string(),
+                allow: r.Action()? == NET_FW_ACTION_ALLOW,
+            });
+        }
+        Ok((profiles, rules))
     }
 }
 

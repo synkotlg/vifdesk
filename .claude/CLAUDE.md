@@ -15,7 +15,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - `crates/core` : codec d'écran, protocole, authentification, QUIC. Aucun appel système.
   `congestion.rs` : contrôle de congestion, fondé sur l'allongement du trajet et non sur les pertes.
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
-  `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
+  `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
   `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut. `stun.rs` : adresse
   Internet du poste, demandée à l'extérieur seulement quand la box ne la donne pas.

@@ -15,6 +15,9 @@ mod imp;
 
 pub mod board;
 pub mod clipboard;
+// Employé sous Windows ; compilé et testé partout.
+#[cfg(any(windows, test))]
+mod firewall;
 pub mod keygrab;
 pub mod presence;
 
@@ -43,7 +46,7 @@ pub fn init() {
 /// Faux dans le doute : seul le pare-feu Windows sait répondre.
 pub fn firewall_blocks(port: u16) -> bool {
     #[cfg(windows)]
-    return imp::firewall_allows(port).inspect_err(|e| log::warn!("pare-feu : {e:#}")).is_ok_and(|ok| !ok);
+    return imp::firewall_blocks(port).inspect_err(|e| log::warn!("pare-feu : {e:#}")).unwrap_or(false);
     #[cfg(not(windows))]
     {
         let _ = port;

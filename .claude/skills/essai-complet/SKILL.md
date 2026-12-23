@@ -41,3 +41,6 @@ Accès hébergé par l'hôte (UPnP) : remplacer la box de l'hôte par `miniupnpd
 publique, par exemple 82.65.1.2, puis `vifdesk internet on`. Vérifier avec `nft list ruleset` que le port
 s'ouvre, puis disparaît quand on décoche la case et à la fermeture. Avec une adresse extérieure en
 100.64.0.0/10, l'application doit expliquer pourquoi c'est impossible.
+Refaire aussi les cas sans réponse de la box : `miniupnpd` arrêté, règle `dnat` posée à la main, avec et sans
+détour depuis l'intérieur (`masquerade` de lan vers lan). Le serveur STUN se remplace par un petit script et
+`/etc/netns/NOM/hosts`. Attendu : `Open` avec le détour, `Unsure` sans, puis `Open` dès la première entrée de l'extérieur.

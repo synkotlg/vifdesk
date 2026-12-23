@@ -9,6 +9,7 @@ mod clip;
 mod discovery;
 mod flow;
 mod rendezvous;
+pub mod stun;
 
 pub use vifdesk_core as core;
 pub use vifdesk_platform as platform;

@@ -17,7 +17,8 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
   `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
-  `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut.
+  `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut. `stun.rs` : adresse
+  Internet du poste, demandée à l'extérieur seulement quand la box ne la donne pas.
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
 
@@ -58,6 +59,8 @@ pour mesurer ce qu'il apporte.
   Windows en thème clair (invisible sous Linux).
 - UPnP : les box répondent de façons très diverses (adresse vide, durée refusée, port déjà pris). Ne jamais
   montrer leur réponse brute ; essayer avec `miniupnpd`, pas seulement avec la fausse box des tests.
+- État de la box : ne jamais afficher « fermé » sans preuve. Un silence de l'UPnP ou un essai manqué par
+  l'adresse Internet (beaucoup de box refusent ce détour) donnent `Hosting::Unsure`, pas `Failed`.
 - Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.
 - Toute modification du format des messages impose d'augmenter `VERSION` dans `proto.rs`.
 

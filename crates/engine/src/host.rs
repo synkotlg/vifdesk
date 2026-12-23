@@ -5,7 +5,7 @@ use crate::hosting::{self, Hosting};
 use crate::{clip, discovery, rendezvous};
 use anyhow::Result;
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -59,6 +59,9 @@ struct Shared {
     /// Threads d'injection en vie : chacun relâche ses touches avant de finir.
     inputs: Arc<AtomicUsize>,
     local: Arc<Local>,
+    hosting: Mutex<Option<hosting::Handle>>,
+    /// Faux avec un serveur de mise en relation : on peut alors entrer sans port ouvert.
+    alone: bool,
     events: Events,
 }
 
@@ -68,7 +71,8 @@ pub struct Host {
     port: u16,
     /// Port extérieur souhaité, et identifiant pour en choisir un autre s'il est pris.
     wanted: (u16, DeskId),
-    hosting: Mutex<Option<hosting::Handle>>,
+    /// Empreinte du certificat de ce poste.
+    me: [u8; 32],
     tasks: Vec<tokio::task::JoinHandle<()>>,
     net: Arc<Bound>,
 }
@@ -96,6 +100,8 @@ impl Host {
             pending: AtomicUsize::new(0),
             inputs: Arc::default(),
             local: Arc::default(),
+            hosting: Mutex::default(),
+            alone: o.relay.is_empty(),
             events: Arc::new(events),
         });
         let mut tasks = vec![tokio::spawn(accept_loop(net.clone(), shared.clone()))];
@@ -109,18 +115,26 @@ impl Host {
             tasks.push(tokio::spawn(relay_loop(net.clone(), shared.clone(), o.relay, o.relay_key, id)));
         }
         let wanted = (if o.port == 0 { port } else { o.port }, id);
-        let host = Self { shared, port, wanted, hosting: Mutex::default(), tasks, net };
+        let host = Self { shared, port, wanted, me: o.identity.fingerprint(), tasks, net };
         host.set_internet(o.internet);
         Ok(host)
     }
 
     /// Ouvre ou referme l'accès par Internet, sans interrompre les sessions en cours.
     pub fn set_internet(&self, on: bool) {
-        let mut h = self.hosting.lock().unwrap();
+        let mut h = self.shared.hosting.lock().unwrap();
         if on != h.is_some() {
-            let shared = self.shared.clone();
+            let events = self.shared.events.clone();
             let (port, id) = self.wanted;
-            *h = on.then(|| hosting::Handle::start(self.port, port, id.number(), move |s| (shared.events)(HostEvent::Internet(s))));
+            let report = move |s| events(HostEvent::Internet(s));
+            *h = on.then(|| hosting::Handle::start(self.port, port, id.number(), self.me, report));
+        }
+    }
+
+    /// Vérifie tout de suite l'accès par Internet, par exemple après un réglage de la box.
+    pub fn check_internet(&self) {
+        if let Some(h) = &*self.shared.hosting.lock().unwrap() {
+            h.check();
         }
     }
 
@@ -148,7 +162,7 @@ impl Drop for Host {
         while self.shared.inputs.load(Ordering::Acquire) > 0 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
-        if let Some(h) = self.hosting.lock().unwrap().take() {
+        if let Some(h) = self.shared.hosting.lock().unwrap().take() {
             h.close(Duration::from_secs(1));
         }
     }
@@ -202,6 +216,11 @@ async fn admit(inc: Incoming, shared: &Shared) -> Result<Option<(Connection, Str
     }
     let conn = inc.await?;
     let ip = conn.remote_address().ip();
+    if shared.alone && matches!(ip, IpAddr::V4(ip) if hosting::is_public(ip)) {
+        if let Some(h) = &*shared.hosting.lock().unwrap() {
+            h.reached();
+        }
+    }
     let (mut tx, mut rx) = conn.accept_bi().await?;
     let refuse = {
         let mut t = shared.throttle.lock().unwrap();

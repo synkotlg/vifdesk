@@ -1,7 +1,7 @@
 # Vifdesk
 
 Voir et contrôler un autre ordinateur : écran, souris, clavier et presse-papiers. Écrit en Rust, pour
-Windows et Linux (X11). Un seul exécutable, sans compte ni service tiers.
+Windows et Linux (X11). Un seul exécutable, sans compte.
 
 Vifdesk vise le même usage qu'AnyDesk, avec son propre code, son propre protocole et sa propre interface.
 Les deux ne sont pas compatibles entre eux.
@@ -34,8 +34,14 @@ Les deux postes doivent avoir la même version de Vifdesk ; sinon, un message le
   sur l'autre poste. Aucun serveur n'est nécessaire. Le port se referme quand on décoche la case ou qu'on
   ferme Vifdesk, et au plus tard en une heure après un arrêt brutal si la box gère les durées.
   Le poste devient joignable depuis tout Internet : choisir un mot de passe permanent long.
-- **Port ouvert à la main**, si la box n'a pas l'UPnP : port UDP 47110 vers le poste à contrôler, puis
-  saisir l'adresse Internet de la box.
+- **Port ouvert à la main**, si la box n'a pas l'UPnP : port UDP 47110 vers le poste à contrôler. Cocher aussi
+  « Héberger l'accès par Internet » : Vifdesk affiche l'adresse Internet à saisir sur l'autre poste et essaie
+  d'entrer par là. Beaucoup de box refusent cet essai depuis l'intérieur ; il dit alors qu'il ne peut pas
+  vérifier, et confirme à la première connexion venue d'Internet. Essayer depuis l'extérieur, par exemple
+  avec le partage de connexion d'un téléphone, pas depuis la même box.
+
+  Pour connaître cette adresse quand la box ne la donne pas, Vifdesk interroge un serveur public (STUN de
+  Cloudflare, sinon de Google), qui ne voit que l'adresse Internet du poste. Cela n'arrive que si la case est cochée.
 - **VPN** de type WireGuard ou Tailscale, ou **serveur `vifdesk-relay`** : les seules solutions quand
   l'opérateur partage une même adresse entre plusieurs clients (Vifdesk le signale). Le serveur permet
   aussi de se connecter par identifiant.

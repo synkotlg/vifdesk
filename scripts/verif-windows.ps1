@@ -158,6 +158,11 @@ Partage 'dxgi' $false
 Partage 'gdi' $true
 $env:VIFDESK_GDI = $null
 
+# Adresse Internet demandée à un vrai serveur public. Indicatif : dépend d'un service extérieur.
+"`n== adresse Internet"
+$r = & "$bin/examples/sonde.exe" adresse 2>$null
+"    $(if ($r) { $r } else { 'non trouvée' })"
+
 # Images par seconde et âge de l'image à travers une liaison simulée, avec et sans les réglages de
 # `platform::Boost`. Indicatif : la machine n'a pas de carte graphique.
 "`n== fluidité"

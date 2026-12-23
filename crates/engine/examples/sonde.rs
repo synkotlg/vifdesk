@@ -2,6 +2,7 @@
 //!
 //!   sonde hote <mot de passe> [port] [serveur] [clé]
 //!   sonde client <cible> <mot de passe> [secondes] [serveur] [clé] < actions
+//!   sonde adresse                dit si un serveur STUN public donne l'adresse Internet, sans l'afficher
 //!
 //! Actions lues sur l'entrée standard, une par ligne :
 //!   move X Y (0..65535) | down | up | wheel DY | key CODE_HEXA | wait MS | shot FICHIER.ppm
@@ -42,6 +43,14 @@ fn main() -> Result<()> {
             std::future::pending::<()>().await;
             Ok(())
         }),
+        "adresse" => {
+            let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
+            s.connect("192.0.2.1:9")?;
+            let std::net::IpAddr::V4(local) = s.local_addr()?.ip() else { anyhow::bail!("IPv4 seulement") };
+            let ip = vifdesk_engine::stun::public_ip(local).context("adresse Internet non trouvée")?;
+            println!("adresse Internet trouvée, publique : {}", vifdesk_engine::hosting::is_public(ip));
+            Ok(())
+        }
         "client" => {
             let target: Target = arg(1).parse()?;
             let relay = RelayConfig { host: arg(4), key: arg(5) };

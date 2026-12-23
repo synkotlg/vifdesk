@@ -110,6 +110,10 @@ fn internet() -> Result<()> {
     ensure!(single_instance(&cfg)?.is_none(), "ce poste n'est pas partagé en ce moment");
     match cfg.noted_hosting() {
         Some(Hosting::Open(address)) => println!("{address}"),
+        Some(Hosting::Unsure { address, why }) => {
+            println!("{address}");
+            eprintln!("{why}");
+        }
         Some(Hosting::Failed(why)) => bail!(why),
         Some(Hosting::Opening) | None => bail!("ouverture du port en cours"),
     }
@@ -152,6 +156,7 @@ fn host() -> Result<()> {
                         match s {
                             Hosting::Opening => {}
                             Hosting::Open(a) => println!("Joignable par Internet : {a}"),
+                            Hosting::Unsure { address, why } => println!("Adresse Internet : {address}. {why}"),
                             Hosting::Failed(why) => println!("Accès par Internet : {why}"),
                         }
                     }

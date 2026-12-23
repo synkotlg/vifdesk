@@ -170,24 +170,36 @@ impl Home {
             ui.label(theme::muted("Ouvre un port sur la box ; mot de passe exigé."));
             return;
         }
+        let show = |ui: &mut egui::Ui, address: &str, color| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(address).monospace().size(18.0).color(color));
+                if ui.button("Copier").clicked() {
+                    ui.ctx().copy_text(address.to_owned());
+                }
+            });
+        };
         match &self.internet {
             None | Some(Hosting::Opening) => {
-                ui.label(theme::muted("Ouverture du port sur la box"));
+                ui.label(theme::muted("Vérification de la box"));
                 if self.lock.is_none() {
                     // L'état vient d'un autre processus : le relire jusqu'à la réponse de la box.
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
                 }
             }
             Some(Hosting::Open(address)) => {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(address).monospace().size(18.0).color(theme::ACCENT));
-                    if ui.button("Copier").clicked() {
-                        ui.ctx().copy_text(address.clone());
-                    }
-                });
-                ui.label(theme::muted("Adresse à saisir sur l'autre poste, depuis l'extérieur"));
+                show(ui, address, theme::ACCENT);
+                ui.label(theme::muted("Accès ouvert. Adresse à saisir sur l'autre poste, depuis l'extérieur."));
+            }
+            Some(Hosting::Unsure { address, why }) => {
+                show(ui, address, theme::TEXT);
+                ui.label(theme::muted(why));
             }
             Some(Hosting::Failed(why)) => drop(ui.colored_label(theme::DANGER, why)),
+        }
+        if let (Some(Hosting::Unsure { .. } | Hosting::Failed(_)), Some(h)) = (&self.internet, &self.host) {
+            if ui.button("Vérifier à nouveau").clicked() {
+                h.check_internet();
+            }
         }
     }
 

@@ -28,6 +28,11 @@ impl Identity {
         Ok(Self { cert: c.cert.der().to_vec(), key: c.signing_key.serialize_der() })
     }
 
+    /// Même valeur que [`peer_fingerprint`] chez le correspondant.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        Sha256::digest(&self.cert).into()
+    }
+
     fn rustls(&self) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
         (vec![self.cert.clone().into()], PrivatePkcs8KeyDer::from(self.key.clone()).into())
     }

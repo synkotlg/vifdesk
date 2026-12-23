@@ -1,40 +1,101 @@
 //! Hébergement de l'accès par Internet : ce poste ouvre lui-même un port sur sa box (UPnP), sans
 //! serveur intermédiaire. Le port est rouvert régulièrement et refermé à l'arrêt.
+//!
+//! La box ne sait pas toujours dire si l'accès est ouvert : port ouvert à la main, seconde box devant.
+//! Ce poste essaie alors de se joindre par son adresse Internet. Un essai réussi prouve que c'est ouvert ;
+//! un échec ne prouve rien, car beaucoup de box refusent ce détour depuis l'intérieur.
 
+use crate::stun;
 use anyhow::{bail, Context, Result};
 use igd_next::{search_gateway, AddPortError, Gateway, PortMappingProtocol::UDP, RequestError, SearchOptions};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use vifdesk_core::proto::HOST_PORT;
+use vifdesk_core::{proto::HOST_PORT, quic};
 
 /// Durée demandée à la box : après un arrêt brutal, le port se referme de lui-même.
 const LEASE: Duration = Duration::from_secs(3600);
 const RENEW: Duration = Duration::from_secs(600);
-const FIRST_RETRY: Duration = Duration::from_secs(30);
+/// Tant que l'accès n'est pas sûr. Court : la personne est peut-être en train de régler sa box.
+const RETRY: Duration = Duration::from_secs(60);
 /// Un changement de réseau est remarqué dans ce délai.
 const WATCH: Duration = Duration::from_secs(60);
 /// Une box a le droit de répondre jusqu'à trois secondes après la question.
-const SEARCH: Duration = Duration::from_secs(5);
+const SEARCH: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// Durée de l'essai par l'adresse Internet, qui ne quitte pas la box.
+const REACH: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Hosting {
     Opening,
     /// Adresse à saisir sur l'autre poste, avec le port s'il n'est pas celui par défaut.
     Open(String),
+    /// Adresse probable : d'ici, rien ne dit si la box laisse entrer.
+    Unsure { address: String, why: String },
     Failed(String),
 }
 
-/// Où chercher la box, et l'adresse de ce poste sur son réseau.
+/// Comment chercher la box et vérifier l'accès.
 struct Net {
     search: SocketAddr,
+    /// Adresse de ce poste sur le réseau de la box.
     local: fn() -> Option<Ipv4Addr>,
+    /// Adresse de ce poste vue d'Internet.
+    public: Box<dyn Fn(Ipv4Addr) -> Option<Ipv4Addr> + Send>,
+    /// Vrai si une connexion à cette adresse arrive bien ici.
+    reach: Box<dyn Fn(SocketAddrV4) -> bool + Send>,
 }
 
-const NET: Net = Net { search: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)), 1900), local: local_ip };
+impl Net {
+    fn real(me: [u8; 32], quit: Arc<AtomicBool>) -> Self {
+        let known = Cell::new(None);
+        Self {
+            search: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)), 1900),
+            local: local_ip,
+            public: Box::new(move |local| match known.get() {
+                // Ne pas déranger le serveur extérieur à chaque essai.
+                Some((l, ip, at)) if l == local && Instant::now() < at => Some(ip),
+                _ => {
+                    let ip = stun::public_ip(local)?;
+                    known.set(Some((local, ip, Instant::now() + RENEW / 2)));
+                    Some(ip)
+                }
+            }),
+            reach: Box::new(move |at| {
+                let r = comes_back(at, me, &quit);
+                log::info!("essai par {at} : {}", r.as_ref().map_or_else(|e| format!("{e:#}"), |_| "ouvert".into()));
+                r.is_ok()
+            }),
+        }
+    }
+}
+
+/// Se connecte à `at` et vérifie que c'est ce poste qui répond.
+fn comes_back(at: SocketAddrV4, me: [u8; 32], quit: &AtomicBool) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    rt.block_on(async {
+        let net = quic::bind(0, None)?;
+        let stopped = async {
+            while !quit.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let conn = tokio::select! {
+            c = tokio::time::timeout(REACH, net.connect(at.into())?) => c.context("pas de réponse")??,
+            _ = stopped => bail!("arrêt demandé"),
+        };
+        let same = quic::peer_fingerprint(&conn) == Some(me);
+        conn.close(0u32.into(), b"");
+        let _ = tokio::time::timeout(Duration::from_millis(200), net.endpoint.wait_idle()).await;
+        anyhow::ensure!(same, "un autre poste répond");
+        Ok(())
+    })
+}
 
 /// Adresse de l'interface qui mène à Internet. Aucun paquet n'est envoyé.
 fn local_ip() -> Option<Ipv4Addr> {
@@ -51,19 +112,25 @@ fn short(e: impl std::fmt::Display) -> String {
     e.to_string().chars().filter(|c| !c.is_control()).take(120).collect()
 }
 
-fn is_public(ip: Ipv4Addr) -> bool {
+/// 100.64.0.0/10 et 192.0.0.0/24 : adresses internes d'un opérateur, partagées entre ses clients.
+fn is_shared(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
-    // 100.64.0.0/10 et 192.0.0.0/24 : adresses internes d'un opérateur, partagées entre ses clients.
-    let shared = (a == 100 && (64..128).contains(&b)) || (a, b, c) == (192, 0, 0);
-    !(a == 0 || a >= 224 || shared || ip.is_private() || ip.is_loopback() || ip.is_link_local())
+    (a == 100 && (64..128).contains(&b)) || (a, b, c) == (192, 0, 0)
+}
+
+pub fn is_public(ip: Ipv4Addr) -> bool {
+    let a = ip.octets()[0];
+    !(a == 0 || a >= 224 || is_shared(ip) || ip.is_private() || ip.is_loopback() || ip.is_link_local())
 }
 
 struct Mapping {
-    /// `None` : ce poste a sa propre adresse publique, il n'y a rien à ouvrir.
+    /// `None` : rien à refermer, le port n'a pas été ouvert par ce programme.
     gateway: Option<Gateway>,
     public: SocketAddrV4,
     local: Ipv4Addr,
     until: Instant,
+    /// Ce qui manque pour être sûr que l'accès fonctionne.
+    doubt: Option<String>,
 }
 
 impl Mapping {
@@ -71,6 +138,13 @@ impl Mapping {
         match self.public.port() {
             HOST_PORT => self.public.ip().to_string(),
             _ => self.public.to_string(),
+        }
+    }
+
+    fn state(&self) -> Hosting {
+        match &self.doubt {
+            None => Hosting::Open(self.address()),
+            Some(why) => Hosting::Unsure { address: self.address(), why: why.clone() },
         }
     }
 
@@ -84,13 +158,21 @@ impl Mapping {
     }
 }
 
-fn open(net: &Net, port: u16, wanted: &[u16]) -> Result<Mapping> {
+/// `asked` : port extérieur à ouvrir de préférence ; `wanted` : ports à demander à la box, dans l'ordre.
+fn open(net: &Net, port: u16, asked: u16, wanted: &[u16]) -> Result<Mapping> {
     let local = (net.local)().context("aucune connexion réseau")?;
     let until = Instant::now() + LEASE;
+    let entry = |gateway, ip, p, doubt| Mapping { gateway, public: SocketAddrV4::new(ip, p), local, until, doubt };
     if is_public(local) {
-        return Ok(Mapping { gateway: None, public: SocketAddrV4::new(local, port), local, until });
+        return Ok(entry(None, local, port, None));
     }
-    let manual = format!("Vous pouvez ouvrir vous-même le port UDP {port} vers {local} dans les réglages de la box.");
+    let to = if port == asked { local.to_string() } else { format!("{local}, port {port}") };
+    // Port ouvert à la main, peut-être : l'essayer, et ne jamais affirmer qu'il est fermé.
+    let by_hand = |ip| {
+        let open = (net.reach)(SocketAddrV4::new(ip, asked));
+        let why = format!("Vérification impossible d'ici. Cette adresse fonctionne si le port UDP {asked} est ouvert vers {to} dans la box.");
+        entry(None, ip, asked, (!open).then_some(why))
+    };
     let find = || {
         let mut o = SearchOptions::default();
         // Interface imposée : un réseau virtuel (WSL, VirtualBox) ne doit pas recevoir la recherche.
@@ -106,91 +188,139 @@ fn open(net: &Net, port: u16, wanted: &[u16]) -> Result<Mapping> {
         Ok(g) => g,
         Err(e) => {
             log::info!("recherche de la box : {}", short(e));
-            bail!("La box n'a pas répondu : l'ouverture automatique (UPnP) y est absente ou désactivée. {manual}");
+            return (net.public)(local).map(by_hand).with_context(|| {
+                format!(
+                    "Ni la box ni Internet n'ont répondu : vérifiez la connexion. Si le port UDP {asked} est ouvert vers \
+                     {to} dans la box, l'accès fonctionne avec son adresse Internet."
+                )
+            });
         }
     };
-    let ip = match g.get_external_ip() {
-        Ok(IpAddr::V4(ip)) if is_public(ip) => ip,
-        // Derrière une adresse partagée, certaines box donnent une adresse privée, d'autres aucune.
+    let external = match g.get_external_ip() {
+        Ok(IpAddr::V4(ip)) if !ip.is_unspecified() => Some(ip),
         r => {
             log::info!("adresse extérieure de la box : {}", r.map_or_else(short, short));
-            bail!(
-                "La box n'a pas d'adresse Internet à elle : elle est hors ligne, son opérateur partage une adresse \
-                 entre plusieurs clients, ou une autre box se trouve devant. Sauf panne, passez par un VPN ou vifdesk-relay."
-            );
+            None
         }
     };
-    let mut lease = LEASE.as_secs() as u32;
-    let mut wanted = wanted.iter();
-    let mut next = wanted.next();
-    while let Some(&p) = next {
-        match g.add_port(UDP, p, (local, port).into(), lease, "Vifdesk") {
-            Ok(()) => return Ok(Mapping { gateway: Some(g), public: SocketAddrV4::new(ip, p), local, until }),
+    if external.is_some_and(is_shared) {
+        bail!(
+            "L'opérateur partage une même adresse Internet entre plusieurs clients : aucun port ne peut être ouvert. \
+             Passez par un VPN ou vifdesk-relay, ou demandez une adresse IPv4 dédiée à l'opérateur."
+        );
+    }
+    let sure = external.filter(|ip| is_public(*ip));
+    let ip = sure.or_else(|| (net.public)(local)).context("La box a répondu, mais elle n'a pas accès à Internet.")?;
+    for &p in wanted {
+        let add = |lease| g.add_port(UDP, p, (local, port).into(), lease, "Vifdesk");
+        let r = match add(LEASE.as_secs() as u32) {
             // Certaines box n'acceptent que les ouvertures sans limite de durée.
-            Err(AddPortError::OnlyPermanentLeasesSupported | AddPortError::RequestError(RequestError::ErrorCode(..)))
-                if lease > 0 =>
-            {
-                lease = 0
-            }
-            Err(AddPortError::PortInUse) => next = wanted.next(),
-            Err(e) => {
-                log::info!("ouverture du port {p} : {}", short(e));
-                bail!("La box refuse d'ouvrir le port. {manual}");
-            }
+            Err(AddPortError::OnlyPermanentLeasesSupported | AddPortError::RequestError(RequestError::ErrorCode(..))) => add(0),
+            r => r,
+        };
+        let Err(e) = r else {
+            // La box donne une adresse qui n'est pas celle d'Internet : quelque chose se trouve devant elle.
+            let doubt = (sure.is_none() && !(net.reach)(SocketAddrV4::new(ip, p))).then(|| {
+                let front = external.map_or_else(|| "un autre appareil".into(), |e| format!("un autre appareil, qui l'appelle {e}"));
+                format!(
+                    "Port ouvert sur la box, mais elle se trouve derrière {front}. Cette adresse fonctionne si le port UDP {p} \
+                     y est aussi ouvert. Si c'est l'opérateur (box 4G ou 5G), passez par un VPN ou vifdesk-relay."
+                )
+            });
+            return Ok(entry(Some(g), ip, p, doubt));
+        };
+        log::info!("ouverture du port {p} : {}", short(&e));
+        match e {
+            // Peut-être par une règle posée à la main vers ce poste : ne pas y toucher.
+            AddPortError::PortInUse if (net.reach)(SocketAddrV4::new(ip, p)) => return Ok(entry(None, ip, p, None)),
+            // La box ne répond plus : inutile d'insister.
+            AddPortError::RequestError(r) if !matches!(r, RequestError::ErrorCode(..)) => break,
+            // Port réservé ou hors de la plage du client : un autre peut convenir.
+            _ => {}
         }
     }
-    bail!("Les ports essayés sont déjà pris sur la box par un autre appareil. {manual}")
+    Ok(by_hand(ip))
 }
 
 type Report = Box<dyn Fn(Hosting) + Send>;
 
-/// Ports extérieurs à essayer. Le second dépend du poste : son adresse reste la même d'un jour à l'autre
-/// quand plusieurs postes partagent une box.
+/// Ports extérieurs à essayer. Les suivants dépendent du poste : son adresse reste la même d'un jour à
+/// l'autre quand plusieurs postes partagent une box. Il y en a dans chaque quart de la plage, car un
+/// opérateur peut n'en laisser qu'un à son client.
 fn candidates(port: u16, id: u32) -> Vec<u16> {
-    vec![port, 49152 + (id % 16000) as u16, 49152 + (id / 16000 % 16000) as u16]
+    let pick = |from: u16, count: u32| from + (id % count) as u16;
+    vec![port, pick(49152, 16000), pick(33000, 14000), pick(20000, 12000), pick(10000, 6000)]
 }
 
-fn run(net: &Net, stop: &Receiver<()>, port: u16, mut wanted: Vec<u16>, report: Report) {
+enum Order {
+    /// Vérifier tout de suite.
+    Check,
+    /// Quelqu'un vient d'entrer depuis Internet.
+    Reached,
+}
+
+fn run(net: &Net, orders: &Receiver<Order>, port: u16, mut wanted: Vec<u16>, report: Report) {
     report(Hosting::Opening);
+    if orders.try_recv().is_err_and(|e| e == TryRecvError::Disconnected) {
+        return;
+    }
+    let asked = wanted[0];
     let mut last = Hosting::Opening;
     let mut active: Option<Mapping> = None;
-    let mut retry = FIRST_RETRY;
-    while stop.try_recv() == Err(TryRecvError::Empty) {
-        let result = open(net, port, &wanted);
-        let mut wait = RENEW;
-        let state = match (result, &active) {
-            (Ok(m), _) => {
-                retry = FIRST_RETRY;
+    // Adresses par lesquelles quelqu'un est déjà entré.
+    let mut proven = None;
+    'run: loop {
+        let result = open(net, port, asked, &wanted);
+        let held = |m: &Mapping| m.until > Instant::now() && (net.local)() == Some(m.local);
+        let state = match (result, active.take()) {
+            // Une ouverture faite par la box tient jusqu'à son terme, même si la box se tait un moment.
+            (Ok(Mapping { gateway: None, .. }), Some(a)) if a.gateway.is_some() && held(&a) => {
+                let s = a.state();
+                active = Some(a);
+                s
+            }
+            (Err(_), Some(a)) if held(&a) => {
+                let s = a.state();
+                active = Some(a);
+                s
+            }
+            (Ok(mut m), _) => {
                 // Au renouvellement, garder le port déjà communiqué.
                 let p = m.public.port();
                 wanted.sort_by_key(|w| *w != p);
-                let s = Hosting::Open(m.address());
-                active = Some(m);
-                s
-            }
-            (Err(e), a) => {
-                wait = retry;
-                retry = (retry * 2).min(RENEW);
-                match a {
-                    // Renouvellement manqué : l'ouverture précédente tient encore.
-                    Some(m) if m.until > Instant::now() && (net.local)() == Some(m.local) => last.clone(),
-                    _ => {
-                        active = None;
-                        Hosting::Failed(format!("{e:#}"))
-                    }
+                if proven == Some((m.local, m.public)) {
+                    m.doubt = None;
                 }
+                active.insert(m).state()
+            }
+            (Err(e), _) => Hosting::Failed(format!("{e:#}")),
+        };
+        let renewed = active.as_ref().is_some_and(|m| m.doubt.is_none() && m.until > Instant::now() + LEASE - RENEW);
+        let mut tell = |s: Hosting| {
+            if s != last {
+                log::info!("accès par Internet : {s:?}");
+                report(s.clone());
+                last = s;
             }
         };
-        if state != last {
-            log::info!("accès par Internet : {state:?}");
-            report(state.clone());
-            last = state;
-        }
-        let (end, local) = (Instant::now() + wait, (net.local)());
+        tell(state);
+        let (end, local) = (Instant::now() + if renewed { RENEW } else { RETRY }, (net.local)());
         while Instant::now() < end && (net.local)() == local {
             let left = end.saturating_duration_since(Instant::now());
-            if stop.recv_timeout(left.min(WATCH)) != Err(RecvTimeoutError::Timeout) {
-                break;
+            match orders.recv_timeout(left.min(WATCH)) {
+                Ok(Order::Check) => {
+                    tell(Hosting::Opening);
+                    break;
+                }
+                Ok(Order::Reached) => {
+                    if let Some(m) = &mut active {
+                        proven = Some((m.local, m.public));
+                        m.doubt = None;
+                        tell(m.state());
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break 'run,
             }
         }
     }
@@ -201,20 +331,23 @@ fn run(net: &Net, stop: &Receiver<()>, port: u16, mut wanted: Vec<u16>, report: 
 
 /// Hébergement en cours. L'abandonner demande la fermeture du port, sans attendre.
 pub struct Handle {
-    stop: Option<Sender<()>>,
+    orders: Option<Sender<Order>>,
+    /// Interrompt un essai en cours.
+    quit: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Handle {
-    /// `port` : port local ; `wanted` : port extérieur souhaité.
-    pub fn start(port: u16, wanted: u16, id: u32, report: impl Fn(Hosting) + Send + 'static) -> Self {
-        Self::on(NET, port, candidates(wanted, id), Box::new(report))
+    /// `port` : port local ; `wanted` : port extérieur souhaité ; `me` : empreinte du certificat de ce poste.
+    pub fn start(port: u16, wanted: u16, id: u32, me: [u8; 32], report: impl Fn(Hosting) + Send + 'static) -> Self {
+        let quit = Arc::<AtomicBool>::default();
+        Self::on(Net::real(me, quit.clone()), quit, port, candidates(wanted, id), Box::new(report))
     }
 
-    fn on(net: Net, port: u16, wanted: Vec<u16>, report: Report) -> Self {
+    fn on(net: Net, quit: Arc<AtomicBool>, port: u16, wanted: Vec<u16>, report: Report) -> Self {
         // Chacun son tour : la fermeture demandée juste avant ne doit pas annuler une nouvelle ouverture.
         static TURN: Mutex<()> = Mutex::new(());
-        let (stop, rx) = channel();
+        let (orders, rx) = channel();
         let work = move || {
             let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
             run(&net, &rx, port, wanted, report);
@@ -223,16 +356,41 @@ impl Handle {
         if let Err(e) = &thread {
             log::error!("hébergement impossible : {e}");
         }
-        Self { stop: Some(stop), thread: thread.ok() }
+        Self { orders: Some(orders), quit, thread: thread.ok() }
+    }
+
+    fn order(&self, o: Order) {
+        let _ = self.orders.as_ref().map(|t| t.send(o));
+    }
+
+    /// Vérifie l'accès sans attendre le prochain essai.
+    pub fn check(&self) {
+        self.order(Order::Check);
+    }
+
+    /// À appeler quand une connexion est arrivée d'Internet : la box laisse donc entrer.
+    pub fn reached(&self) {
+        self.order(Order::Reached);
     }
 
     /// Ferme le port et attend la réponse de la box, dans la limite donnée.
     pub fn close(mut self, limit: Duration) {
-        self.stop = None;
+        self.stop();
         let end = Instant::now() + limit;
         while self.thread.as_ref().is_some_and(|t| !t.is_finished()) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn stop(&mut self) {
+        self.quit.store(true, Ordering::Relaxed);
+        self.orders = None;
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -324,12 +482,28 @@ mod tests {
         Router { search, ports }
     }
 
-    fn host(r: &Router, port: u16) -> (Handle, Hosting) {
+    /// `public` : adresse vue d'Internet ; `open` : ports par lesquels ce poste arrive à se joindre.
+    fn start(search: SocketAddr, port: u16, public: Option<&str>, open: &'static [u16]) -> (Handle, Receiver<Hosting>) {
         let (tx, rx) = channel();
-        let net = Net { search: r.search, local: || Some(Ipv4Addr::LOCALHOST) };
-        let h = Handle::on(net, port, candidates(HOST_PORT, 123_456_789), Box::new(move |s| drop(tx.send(s))));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), Hosting::Opening);
-        let s = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let public = public.map(|p| p.parse().unwrap());
+        let net = Net {
+            search,
+            local: || Some(Ipv4Addr::LOCALHOST),
+            public: Box::new(move |_| public),
+            reach: Box::new(|at| open.contains(&at.port())),
+        };
+        let h = Handle::on(net, Arc::default(), port, candidates(HOST_PORT, 123_456_789), Box::new(move |s| drop(tx.send(s))));
+        assert_eq!(next(&rx), Hosting::Opening);
+        (h, rx)
+    }
+
+    fn next(rx: &Receiver<Hosting>) -> Hosting {
+        rx.recv_timeout(Duration::from_secs(20)).unwrap()
+    }
+
+    fn host(r: &Router, port: u16) -> (Handle, Hosting) {
+        let (h, rx) = start(r.search, port, None, &[]);
+        let s = next(&rx);
         (h, s)
     }
 
@@ -356,14 +530,91 @@ mod tests {
         assert_eq!(r.ports.lock().unwrap().keys().collect::<Vec<_>>(), [&HOST_PORT]);
     }
 
+    /// Une règle posée à la main vers ce poste est reconnue, et jamais effacée.
+    #[test]
+    fn port_ouvert_a_la_main_sur_une_box_upnp() {
+        let r = router("82.65.1.2", false);
+        r.ports.lock().unwrap().insert(HOST_PORT, ("127.0.0.1:47110".into(), 0));
+        let (h, rx) = start(r.search, 5000, None, &[HOST_PORT]);
+        assert_eq!(next(&rx), Hosting::Open("82.65.1.2".into()));
+        h.close(Duration::from_secs(5));
+        assert_eq!(r.ports.lock().unwrap().keys().collect::<Vec<_>>(), [&HOST_PORT]);
+    }
+
+    /// Sans UPnP, l'application ne prétend jamais que la box est fermée.
+    #[test]
+    fn port_ouvert_a_la_main_sans_upnp() {
+        // Cette box reçoit la recherche et n'y répond pas.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = silent.local_addr().unwrap();
+        let (a, rx) = start(at, HOST_PORT, Some("82.65.1.2"), &[HOST_PORT]);
+        assert_eq!(next(&rx), Hosting::Open("82.65.1.2".into()));
+        drop(a);
+        let (b, rx) = start(at, HOST_PORT, Some("82.65.1.2"), &[]);
+        let Hosting::Unsure { address, why } = next(&rx) else { panic!() };
+        assert_eq!(address, "82.65.1.2");
+        assert!(why.contains("47110") && why.contains("127.0.0.1"), "{why}");
+        // Une entrée depuis Internet lève le doute, et il ne revient pas à la vérification suivante.
+        b.reached();
+        assert_eq!(next(&rx), Hosting::Open("82.65.1.2".into()));
+        b.check();
+        assert_eq!(next(&rx), Hosting::Opening);
+        assert_eq!(next(&rx), Hosting::Open("82.65.1.2".into()));
+    }
+
+    #[test]
+    fn box_derriere_une_autre_box() {
+        let r = router("192.168.1.20", false);
+        let (h, rx) = start(r.search, 5000, Some("82.65.1.2"), &[]);
+        let Hosting::Unsure { address, why } = next(&rx) else { panic!() };
+        assert_eq!(address, "82.65.1.2");
+        assert!(why.contains("192.168.1.20"), "{why}");
+        assert!(r.ports.lock().unwrap().contains_key(&HOST_PORT));
+        h.close(Duration::from_secs(5));
+        assert!(r.ports.lock().unwrap().is_empty());
+        let (_h, rx) = start(r.search, 5000, Some("82.65.1.2"), &[HOST_PORT]);
+        assert_eq!(next(&rx), Hosting::Open("82.65.1.2".into()));
+    }
+
     #[test]
     fn adresse_partagee_par_l_operateur() {
-        for external in ["100.72.3.4", ""] {
-            let r = router(external, false);
-            let (_h, s) = host(&r, 5000);
-            assert!(matches!(s, Hosting::Failed(m) if m.contains("opérateur")));
-            assert!(r.ports.lock().unwrap().is_empty());
-        }
+        let r = router("100.72.3.4", false);
+        let (_h, s) = host(&r, 5000);
+        assert!(matches!(s, Hosting::Failed(m) if m.contains("opérateur")));
+        assert!(r.ports.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn box_sans_internet() {
+        let r = router("", false);
+        let (_h, s) = host(&r, 5000);
+        assert!(matches!(s, Hosting::Failed(m) if m.contains("accès à Internet")));
+        assert!(r.ports.lock().unwrap().is_empty());
+    }
+
+    /// L'essai reconnaît ce poste, et lui seul.
+    #[test]
+    fn essai_par_l_adresse_internet() {
+        let me = quic::Identity::generate().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let host = rt.block_on(async { quic::bind(0, Some(&me)) }).unwrap();
+        let port = host.endpoint.local_addr().unwrap().port();
+        rt.spawn(async move {
+            while let Some(c) = host.endpoint.accept().await {
+                tokio::spawn(async move { c.await.unwrap().closed().await });
+            }
+        });
+        let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let go = AtomicBool::new(false);
+        comes_back(at, me.fingerprint(), &go).unwrap();
+        assert!(comes_back(at, [0; 32], &go).is_err());
+        let closed = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(comes_back(SocketAddrV4::new(Ipv4Addr::LOCALHOST, closed), me.fingerprint(), &go).is_err());
+        // Un arrêt n'attend pas la fin de l'essai, ici vers une prise qui ne répond jamais.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, silent.local_addr().unwrap().port());
+        let t = Instant::now();
+        assert!(comes_back(at, me.fingerprint(), &AtomicBool::new(true)).is_err() && t.elapsed() < REACH / 2);
     }
 
     #[test]

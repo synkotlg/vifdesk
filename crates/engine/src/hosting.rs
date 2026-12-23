@@ -29,6 +29,10 @@ const WATCH: Duration = Duration::from_secs(60);
 const SEARCH: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// Durée de l'essai par l'adresse Internet, qui ne quitte pas la box.
 const REACH: Duration = Duration::from_secs(2);
+/// Tant que le pare-feu de ce poste bloque : la personne est peut-être en train de l'autoriser.
+const UNBAR: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 3000 });
+const BARRED: &str = "Le pare-feu Windows de ce PC n'autorise pas Vifdesk : personne ne peut entrer. Ouvrez « Autoriser une \
+     application via le Pare-feu Windows », puis cochez vifdesk en Privé et en Public.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Hosting {
@@ -49,6 +53,8 @@ struct Net {
     public: Box<dyn Fn(Ipv4Addr) -> Option<Ipv4Addr> + Send>,
     /// Vrai si une connexion à cette adresse arrive bien ici.
     reach: Box<dyn Fn(SocketAddrV4) -> bool + Send>,
+    /// Vrai si ce poste refuse lui-même les connexions vers ce port local.
+    barred: Box<dyn Fn(u16) -> bool + Send>,
 }
 
 impl Net {
@@ -71,6 +77,7 @@ impl Net {
                 log::info!("essai par {at} : {}", r.as_ref().map_or_else(|e| format!("{e:#}"), |_| "ouvert".into()));
                 r.is_ok()
             }),
+            barred: Box::new(vifdesk_platform::firewall_blocks),
         }
     }
 }
@@ -131,6 +138,8 @@ struct Mapping {
     until: Instant,
     /// Ce qui manque pour être sûr que l'accès fonctionne.
     doubt: Option<String>,
+    /// Le pare-feu de ce poste bloque, quoi que fasse la box.
+    barred: bool,
 }
 
 impl Mapping {
@@ -143,6 +152,7 @@ impl Mapping {
 
     fn state(&self) -> Hosting {
         match &self.doubt {
+            _ if self.barred => Hosting::Unsure { address: self.address(), why: BARRED.into() },
             None => Hosting::Open(self.address()),
             Some(why) => Hosting::Unsure { address: self.address(), why: why.clone() },
         }
@@ -162,7 +172,7 @@ impl Mapping {
 fn open(net: &Net, port: u16, asked: u16, wanted: &[u16]) -> Result<Mapping> {
     let local = (net.local)().context("aucune connexion réseau")?;
     let until = Instant::now() + LEASE;
-    let entry = |gateway, ip, p, doubt| Mapping { gateway, public: SocketAddrV4::new(ip, p), local, until, doubt };
+    let entry = |gateway, ip, p, doubt| Mapping { gateway, public: SocketAddrV4::new(ip, p), local, until, doubt, barred: false };
     if is_public(local) {
         return Ok(entry(None, local, port, None));
     }
@@ -272,17 +282,15 @@ fn run(net: &Net, orders: &Receiver<Order>, port: u16, mut wanted: Vec<u16>, rep
     'run: loop {
         let result = open(net, port, asked, &wanted);
         let held = |m: &Mapping| m.until > Instant::now() && (net.local)() == Some(m.local);
-        let state = match (result, active.take()) {
+        let failed = match (result, active.take()) {
             // Une ouverture faite par la box tient jusqu'à son terme, même si la box se tait un moment.
             (Ok(Mapping { gateway: None, .. }), Some(a)) if a.gateway.is_some() && held(&a) => {
-                let s = a.state();
                 active = Some(a);
-                s
+                None
             }
             (Err(_), Some(a)) if held(&a) => {
-                let s = a.state();
                 active = Some(a);
-                s
+                None
             }
             (Ok(mut m), _) => {
                 // Au renouvellement, garder le port déjà communiqué.
@@ -291,11 +299,16 @@ fn run(net: &Net, orders: &Receiver<Order>, port: u16, mut wanted: Vec<u16>, rep
                 if proven == Some((m.local, m.public)) {
                     m.doubt = None;
                 }
-                active.insert(m).state()
+                active = Some(m);
+                None
             }
-            (Err(e), _) => Hosting::Failed(format!("{e:#}")),
+            (Err(e), _) => Some(Hosting::Failed(format!("{e:#}"))),
         };
-        let renewed = active.as_ref().is_some_and(|m| m.doubt.is_none() && m.until > Instant::now() + LEASE - RENEW);
+        if let Some(m) = &mut active {
+            m.barred = proven != Some((m.local, m.public)) && (net.barred)(port);
+        }
+        let state = failed.or_else(|| active.as_ref().map(Mapping::state)).unwrap_or(Hosting::Opening);
+        let renewed = active.as_ref().is_some_and(|m| m.doubt.is_none() && !m.barred && m.until > Instant::now() + LEASE - RENEW);
         let mut tell = |s: Hosting| {
             if s != last {
                 log::info!("accès par Internet : {s:?}");
@@ -307,7 +320,8 @@ fn run(net: &Net, orders: &Receiver<Order>, port: u16, mut wanted: Vec<u16>, rep
         let (end, local) = (Instant::now() + if renewed { RENEW } else { RETRY }, (net.local)());
         while Instant::now() < end && (net.local)() == local {
             let left = end.saturating_duration_since(Instant::now());
-            match orders.recv_timeout(left.min(WATCH)) {
+            let barred = active.as_ref().is_some_and(|m| m.barred);
+            match orders.recv_timeout(left.min(if barred { UNBAR } else { WATCH })) {
                 Ok(Order::Check) => {
                     tell(Hosting::Opening);
                     break;
@@ -315,10 +329,11 @@ fn run(net: &Net, orders: &Receiver<Order>, port: u16, mut wanted: Vec<u16>, rep
                 Ok(Order::Reached) => {
                     if let Some(m) = &mut active {
                         proven = Some((m.local, m.public));
-                        m.doubt = None;
+                        (m.doubt, m.barred) = (None, false);
                         tell(m.state());
                     }
                 }
+                Err(RecvTimeoutError::Timeout) if barred && !(net.barred)(port) => break,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break 'run,
             }
@@ -491,6 +506,7 @@ mod tests {
             local: || Some(Ipv4Addr::LOCALHOST),
             public: Box::new(move |_| public),
             reach: Box::new(|at| open.contains(&at.port())),
+            barred: Box::new(|_| false),
         };
         let h = Handle::on(net, Arc::default(), port, candidates(HOST_PORT, 123_456_789), Box::new(move |s| drop(tx.send(s))));
         assert_eq!(next(&rx), Hosting::Opening);
@@ -560,6 +576,36 @@ mod tests {
         b.check();
         assert_eq!(next(&rx), Hosting::Opening);
         assert_eq!(next(&rx), Hosting::Open("82.65.1.2".into()));
+    }
+
+    /// La box a tout accepté, mais ce poste refuse les connexions : ne pas annoncer un accès ouvert.
+    #[test]
+    fn pare_feu_du_poste() {
+        let r = router("82.65.1.2", false);
+        let blocks = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = channel();
+        let b = blocks.clone();
+        let net = Net {
+            search: r.search,
+            local: || Some(Ipv4Addr::LOCALHOST),
+            public: Box::new(|_| None),
+            reach: Box::new(|_| false),
+            barred: Box::new(move |port| port == 5000 && b.load(Ordering::Relaxed)),
+        };
+        let h = Handle::on(net, Arc::default(), 5000, vec![HOST_PORT], Box::new(move |s| drop(tx.send(s))));
+        assert_eq!(next(&rx), Hosting::Opening);
+        let Hosting::Unsure { address, why } = next(&rx) else { panic!() };
+        assert!(address == "82.65.1.2" && why.contains("pare-feu"), "{why}");
+        // L'autorisation est remarquée sans rien demander.
+        blocks.store(false, Ordering::Relaxed);
+        assert_eq!(next(&rx), Hosting::Open("82.65.1.2".into()));
+        // Quelqu'un qui entre a toujours raison contre les réglages lus.
+        blocks.store(true, Ordering::Relaxed);
+        h.reached();
+        h.check();
+        assert_eq!(next(&rx), Hosting::Opening);
+        assert_eq!(next(&rx), Hosting::Open("82.65.1.2".into()));
+        h.close(Duration::from_secs(5));
     }
 
     #[test]

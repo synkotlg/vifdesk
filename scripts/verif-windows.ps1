@@ -163,6 +163,32 @@ $env:VIFDESK_GDI = $null
 $r = & "$bin/examples/sonde.exe" adresse 2>$null
 "    $(if ($r) { $r } else { 'non trouvée' })"
 
+# Pare-feu : la réponse doit suivre les règles posées pour ce programme, copié là où il n'en a aucune.
+"`n== pare-feu"
+$copie = New-Item -ItemType Directory -Force "$tmp/pare-feu"
+Copy-Item "$bin/examples/sonde.exe" $copie
+$avant = Get-NetFirewallProfile | Select-Object Name, Enabled
+"    au départ : $(($avant | ForEach-Object { "$($_.Name) $($_.Enabled)" }) -join ', ')"
+function PareFeu { (& "$copie/sonde.exe" parefeu 2>&1 | Out-String).Trim() }
+try {
+    Set-NetFirewallProfile -All -Enabled True
+    $r = PareFeu
+    Verifier ($r -match ': true$') "sans règle : $r"
+    $regle = @{ Program = "$copie\sonde.exe"; Direction = 'Inbound'; Protocol = 'UDP'; Profile = 'Any' }
+    New-NetFirewallRule -DisplayName 'vifdesk-essai-oui' @regle -Action Allow | Out-Null
+    $r = PareFeu
+    Verifier ($r -match ': false$') "programme autorisé : $r"
+    New-NetFirewallRule -DisplayName 'vifdesk-essai-non' @regle -Action Block | Out-Null
+    $r = PareFeu
+    Verifier ($r -match ': true$') "programme refusé : $r"
+    Set-NetFirewallProfile -All -Enabled False
+    $r = PareFeu
+    Verifier ($r -match ': false$') "pare-feu éteint : $r"
+} finally {
+    Remove-NetFirewallRule -DisplayName 'vifdesk-essai-*' -ErrorAction SilentlyContinue
+    $avant | ForEach-Object { Set-NetFirewallProfile -Name $_.Name -Enabled $_.Enabled }
+}
+
 # Images par seconde et âge de l'image à travers une liaison simulée, avec et sans les réglages de
 # `platform::Boost`. Indicatif : la machine n'a pas de carte graphique.
 "`n== fluidité"
@@ -230,6 +256,30 @@ if ($env:MESA) {
     Start-Sleep 1
     Get-Content "$out/accueil.log", "$out/visionneuse.log" | ForEach-Object { "    $_" }
     Verifier ((Get-Content -Raw "$out/accueil.log") -match 'capture de') "la visionneuse a ouvert une session"
+
+    # Remplacement de l'ancienne version : la seconde fenêtre, même réduite, prend le relais de la première.
+    "`n== relais entre deux fenêtres"
+    $env:VIFDESK_DIR = "$tmp/appli"
+    $un = Start-Process "$logiciel/vifdesk.exe" -PassThru -RedirectStandardError "$out/relais-1.log"
+    Start-Sleep 4
+    $deux = Start-Process "$logiciel/vifdesk.exe" -PassThru -RedirectStandardError "$out/relais-2.log"
+    Start-Sleep 4
+    Photo 'relais-avant'
+    $deux.Refresh()
+    $w = Add-Type -Name Fenetre -Namespace Essai -PassThru -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);'
+    [void]$w::ShowWindow($deux.MainWindowHandle, 6)
+    [void]$un.CloseMainWindow()
+    Start-Sleep 3
+    Verifier $un.HasExited "première fenêtre fermée"
+    $env:VIFDESK_DIR = "$tmp/client"
+    '' | & "$bin/examples/sonde.exe" client 127.0.0.1 essai-local 1 2>$null | ForEach-Object { "    $_" }
+    [void]$w::ShowWindow($deux.MainWindowHandle, 9)
+    Start-Sleep 1
+    Photo 'relais-apres'
+    foreach ($p in $deux, $un) { if (-not $p.HasExited) { $p.Kill() } }
+    Start-Sleep 1
+    Get-Content "$out/relais-2.log" | ForEach-Object { "    $_" }
+    Verifier ((Get-Content -Raw "$out/relais-2.log") -match 'capture de') "la seconde fenêtre a pris le relais"
 }
 
 if ($echecs) { throw "$($echecs.Count) vérification(s) en échec" }

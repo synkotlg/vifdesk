@@ -3,6 +3,7 @@
 //!   sonde hote <mot de passe> [port] [serveur] [clé]
 //!   sonde client <cible> <mot de passe> [secondes] [serveur] [clé] < actions
 //!   sonde adresse                dit si un serveur STUN public donne l'adresse Internet, sans l'afficher
+//!   sonde parefeu                dit si le pare-feu Windows refuse les connexions vers ce programme
 //!
 //! Actions lues sur l'entrée standard, une par ligne :
 //!   move X Y (0..65535) | down | up | wheel DY | key CODE_HEXA | wait MS | shot FICHIER.ppm
@@ -43,6 +44,10 @@ fn main() -> Result<()> {
             std::future::pending::<()>().await;
             Ok(())
         }),
+        "parefeu" => {
+            println!("bloqué : {}", vifdesk_engine::platform::firewall_blocks(47110));
+            Ok(())
+        }
         "adresse" => {
             let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
             s.connect("192.0.2.1:9")?;

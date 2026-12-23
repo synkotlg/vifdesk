@@ -36,6 +36,9 @@ Outils : `xvfb openbox xterm xdotool xclip imagemagick`.
    souris. Dessin : actions `pen X Y X Y`, `erase X Y X Y` et `clear` de `sonde`, puis `shot`.
 7. Arrêter chaque processus lancé par son numéro, jamais par son nom.
 
+Changement de version : ouvrir deux accueils avec le même `VIFDESK_DIR`, fermer le premier, puis vérifier par une vraie
+connexion que le second répond.
+
 Comparer toujours au résultat obtenu avant le changement, sur la même machine.
 Internet simulé : deux espaces réseau derrière deux NAT (`iptables MASQUERADE`), `vifdesk-relay` au milieu ;
 `--random-fully` empêche la liaison directe et force le relais.

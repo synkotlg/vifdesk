@@ -67,6 +67,10 @@ pour mesurer ce qu'il apporte.
   montrer leur réponse brute ; essayer avec `miniupnpd`, pas seulement avec la fausse box des tests.
 - État de la box : ne jamais afficher « fermé » sans preuve. Un silence de l'UPnP ou un essai manqué par
   l'adresse Internet (beaucoup de box refusent ce détour) donnent `Hosting::Unsure`, pas `Failed`.
+- « Accès ouvert » engage : la box qui accepte ne suffit pas. `platform::firewall_blocks` lit les règles du pare-feu
+  Windows, attachées au chemin du programme. Une connexion venue d'Internet lève tous les doutes.
+- Deux Vifdesk ouverts (changement de version) : un seul partage. L'autre attend le verrou `host.lock` et prend le
+  relais (`Home::wait_turn`), sinon il montrerait une adresse où plus personne ne répond.
 - Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.
 - Toute modification du format des messages impose d'augmenter `VERSION` dans `proto.rs`.
 

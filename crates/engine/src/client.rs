@@ -71,7 +71,10 @@ pub async fn dial(target: &Target, relay: &RelayConfig) -> Result<Link> {
         Target::Addr(a) => {
             let addr = rendezvous::resolve(a, HOST_PORT).await?;
             let c = tokio::time::timeout(Duration::from_secs(8), net.connect(addr)?).await;
-            let c = c.map_err(|_| anyhow!("aucune réponse de {addr} : vérifier l'adresse et le pare-feu"))?;
+            let c = c.map_err(|_| anyhow!(
+                "aucune réponse de {addr}. Sur l'autre poste, Vifdesk doit être ouvert et afficher cette même adresse, port compris. \
+                 Si les deux postes sont derrière la même box, utiliser son identifiant à 9 chiffres."
+            ))?;
             (c?, Via::Direct)
         }
         Target::Id(id) => by_id(&net, *id, relay).await?,

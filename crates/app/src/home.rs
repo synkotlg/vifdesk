@@ -20,6 +20,8 @@ pub struct Home {
     rt: tokio::runtime::Runtime,
     /// `None` : un autre processus Vifdesk partage déjà ce poste.
     lock: Option<std::fs::File>,
+    /// Le verrou arrive ici dès que l'autre processus se termine.
+    freed: Option<Receiver<std::fs::File>>,
     host: Option<Host>,
     temporary: String,
     tx: Sender<HostEvent>,
@@ -51,6 +53,7 @@ impl Home {
             cfg,
             rt: vifdesk_engine::runtime()?,
             lock,
+            freed: None,
             host: None,
             temporary: auth::random_password(),
             tx,
@@ -64,6 +67,22 @@ impl Home {
             settings: None,
             logo: None,
         })
+    }
+
+    /// Attend la fin du processus qui partage ce poste, pour prendre le relais. Sans cela, l'accueil
+    /// montrerait une adresse où plus personne ne répond.
+    fn wait_turn(&mut self) {
+        let Some(waker) = self.waker.clone() else { return };
+        let (tx, rx) = channel();
+        self.freed = Some(rx);
+        let cfg = self.cfg.clone();
+        std::thread::spawn(move || match crate::lock_file(&cfg).and_then(|f| f.lock().map(|()| f)) {
+            Ok(f) => {
+                let _ = tx.send(f);
+                waker.wake();
+            }
+            Err(e) => log::warn!("relais du partage impossible : {e}"),
+        });
     }
 
     fn secrets(&self) -> Vec<Secret> {
@@ -119,7 +138,7 @@ impl Home {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| theme::copy_button(ui, &id, "Copier l'identifiant"));
         });
         if self.lock.is_none() {
-            theme::status(ui, theme::ACCENT, "Déjà partagé en arrière-plan par un autre processus Vifdesk.");
+            theme::status(ui, theme::ACCENT, "Un autre Vifdesk ouvert partage déjà ce poste. Cette fenêtre prendra le relais dès qu'il sera fermé.");
             self.internet = self.cfg.noted_hosting();
             self.hosting(ui);
             return;
@@ -358,7 +377,20 @@ impl View for Home {
         let image = egui::ColorImage::from_rgba_unmultiplied([96, 96], &icon_rgba(96));
         self.logo = Some(ctx.load_texture("logo", image, egui::TextureOptions::LINEAR));
         self.waker = Some(waker);
+        if self.lock.is_none() {
+            self.wait_turn();
+        }
         self.share();
+    }
+
+    fn woken(&mut self) {
+        if let Some(f) = self.freed.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            (self.lock, self.freed) = (Some(f), None);
+            if let Ok(c) = Config::load() {
+                self.cfg = c;
+            }
+            self.share();
+        }
     }
 
     fn event(&mut self, ev: &WindowEvent, _: &Window) -> bool {

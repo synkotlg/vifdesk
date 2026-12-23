@@ -11,9 +11,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use vifdesk_core::proto::{CursorShape, MouseButton};
-use windows::core::BOOL;
+use windows::core::{BOOL, BSTR};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::NetworkManagement::WindowsFirewall::{
+    INetFwMgr, NetFwMgr, NET_FW_IP_PROTOCOL_UDP, NET_FW_IP_VERSION_V4,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
@@ -23,6 +27,7 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -68,6 +73,30 @@ pub fn boost(on: bool) {
             timeEndPeriod(1);
         }
         let _ = SetPriorityClass(me, if on { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS });
+    }
+}
+
+/// Lit seulement les règles, ce que tout utilisateur a le droit de faire.
+pub fn firewall_allows(port: u16) -> Result<bool> {
+    let exe = BSTR::from(std::env::current_exe()?.to_str().context("chemin du programme illisible")?);
+    let ask = || {
+        let (mut allowed, mut restricted) = (VARIANT::default(), VARIANT::default());
+        // SAFETY: COM est prêt sur ce thread, et chaque valeur vit pendant l'appel.
+        unsafe {
+            let fw: INetFwMgr = CoCreateInstance(&NetFwMgr, None, CLSCTX_INPROC_SERVER)?;
+            let any = BSTR::new();
+            fw.IsPortAllowed(&exe, NET_FW_IP_VERSION_V4, port.into(), &any, NET_FW_IP_PROTOCOL_UDP, &mut allowed, &mut restricted)?;
+        }
+        Ok(bool::try_from(&allowed)?)
+    };
+    // SAFETY: chaque ouverture réussie de COM est suivie d'une fermeture, après la fin de `ask`.
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let r = ask();
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        r
     }
 }
 

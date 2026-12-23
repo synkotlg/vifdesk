@@ -138,9 +138,13 @@ fn read_line() -> Option<String> {
     Some(l.trim_end_matches(['\r', '\n']).to_owned()).filter(|l| !l.is_empty())
 }
 
+pub fn lock_file(cfg: &Config) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(cfg.path().with_file_name("host.lock"))
+}
+
 /// Un seul processus partage le poste à la fois. Le verrou disparaît avec le processus.
 pub fn single_instance(cfg: &Config) -> Result<Option<std::fs::File>> {
-    let f = std::fs::File::create(cfg.path().with_file_name("host.lock"))?;
+    let f = lock_file(cfg)?;
     match f.try_lock() {
         Ok(()) => Ok(Some(f)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),

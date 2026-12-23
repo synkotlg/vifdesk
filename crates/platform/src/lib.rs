@@ -39,6 +39,18 @@ pub fn init() {
     imp::init();
 }
 
+/// Vrai si le pare-feu de ce poste est réglé pour refuser les connexions entrantes vers ce programme.
+/// Faux dans le doute : seul le pare-feu Windows sait répondre.
+pub fn firewall_blocks(port: u16) -> bool {
+    #[cfg(windows)]
+    return imp::firewall_allows(port).inspect_err(|e| log::warn!("pare-feu : {e:#}")).is_ok_and(|ok| !ok);
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        false
+    }
+}
+
 /// Maintient l'écran allumé tant que la valeur existe : un écran en veille ne produit plus d'image.
 pub struct KeepAwake(());
 

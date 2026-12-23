@@ -41,6 +41,8 @@ pub struct WindowSpec {
 
 pub trait View {
     fn start(&mut self, ctx: &egui::Context, waker: Waker);
+    /// Après [`Waker::wake`], même fenêtre réduite, quand rien n'est dessiné.
+    fn woken(&mut self) {}
     /// Événement brut. `true` : traité, l'interface ne le verra pas.
     fn event(&mut self, _ev: &WindowEvent, _win: &Window) -> bool {
         false
@@ -181,7 +183,10 @@ impl<V: View> ApplicationHandler<Ev> for Shell<V> {
     fn user_event(&mut self, _: &ActiveEventLoop, ev: Ev) {
         let Some(g) = &self.gfx else { return };
         match ev {
-            Ev::Wake => g.win.request_redraw(),
+            Ev::Wake => {
+                self.view.woken();
+                g.win.request_redraw();
+            }
             Ev::RepaintAfter(d) if d.is_zero() => g.win.request_redraw(),
             Ev::RepaintAfter(d) => {
                 if let Some(at) = Instant::now().checked_add(d) {

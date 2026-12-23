@@ -27,6 +27,9 @@ Dans une petite fenêtre, la barre ne garde que ses icônes ; laisser la souris 
 se voit des deux côtés et ne gêne pas les clics. Recliquer sur l'outil rend la souris. Le dessin disparaît
 aussi à la fin de la session.
 
+**Changer de version** : si l'ancienne est encore ouverte, la nouvelle attend et prend le relais dès qu'on la ferme.
+Un fichier placé ailleurs ou renommé est un nouveau programme pour le pare-feu Windows, qui redemande l'autorisation.
+
 Les deux postes doivent avoir la même version de Vifdesk ; sinon, un message le signale.
 
 ## Accès par Internet

@@ -86,7 +86,8 @@ médian de l'image à l'arrivée. Trois contenus : vidéo, page qui défile, fen
 
 Avec un envoi de 1 Mb/s, un grand mouvement reste saccadé : environ 3 images par seconde.
 
-Sous Windows Server 2025 virtualisé, sans carte graphique, la frappe met 33 ms à revenir à l'écran. Aucune
+Sous Windows Server 2025 virtualisé, sans carte graphique, en 1024x768 : 57 images/s en vidéo et 55 pour une
+fenêtre déplacée en local, 56 et 53 sur la fibre simulée. La frappe met environ 24 ms à revenir à l'écran. Aucune
 mesure n'a encore été faite sur un PC Windows ordinaire, et Vifdesk n'a pas été comparé directement à AnyDesk.
 
 ## Sécurité

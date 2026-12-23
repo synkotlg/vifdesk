@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use vifdesk_core::proto::{CursorShape, MouseButton};
-use windows::core::{IUnknown, Interface, BOOL};
+use windows::core::{Interface, BOOL};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::NetworkManagement::WindowsFirewall::*;
@@ -27,7 +27,7 @@ use windows::Win32::System::Power::{
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Ole::IEnumVARIANT;
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VT_UNKNOWN};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -121,7 +121,13 @@ unsafe fn firewall_state() -> Result<(Vec<Profile>, Vec<Rule>)> {
             if n == 0 {
                 break;
             }
-            let Ok(r) = IUnknown::try_from(&v[0]).and_then(|u| u.cast::<INetFwRule>()) else { continue };
+            // Une règle illisible fait échouer la lecture : l'ignorer donnerait une fausse alerte.
+            let v = &v[0].Anonymous.Anonymous;
+            let r: INetFwRule = match v.vt {
+                VT_DISPATCH => (*v.Anonymous.pdispVal).as_ref().context("règle vide")?.cast()?,
+                VT_UNKNOWN => (*v.Anonymous.punkVal).as_ref().context("règle vide")?.cast()?,
+                t => bail!("règle de type inattendu : {}", t.0),
+            };
             if r.Direction()? != NET_FW_RULE_DIR_IN || !r.Enabled()?.as_bool() {
                 continue;
             }
@@ -135,6 +141,9 @@ unsafe fn firewall_state() -> Result<(Vec<Profile>, Vec<Rule>)> {
                 allow: r.Action()? == NET_FW_ACTION_ALLOW,
             });
         }
+        // Windows en a toujours : n'en voir aucune, c'est ne pas avoir su les lire.
+        ensure!(!rules.is_empty(), "aucune règle lisible");
+        log::debug!("pare-feu : {} règles, réseaux {profiles:?}", rules.len());
         Ok((profiles, rules))
     }
 }

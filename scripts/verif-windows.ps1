@@ -189,6 +189,17 @@ try {
     New-NetFirewallRule -DisplayName 'vifdesk-essai-oui' @regle -Action Allow | Out-Null
     $r = PareFeu
     Verifier ($r -match ': false$') "programme autorisé : $r"
+    if ($r -notmatch ': false$') {
+        (New-Object -ComObject HNetCfg.FwPolicy2).Rules | Where-Object Name -eq 'vifdesk-essai-oui' |
+            Format-List Name, ApplicationName, serviceName, LocalAppPackageId, Protocol, LocalPorts, Profiles, Enabled, Direction, Action | Out-String
+        $env:RUST_LOG = 'debug'; PareFeu; $env:RUST_LOG = $null
+    }
+    # Le cas courant : autorisé en réseau privé, alors que celui-ci est public.
+    Set-NetFirewallRule -DisplayName 'vifdesk-essai-oui' -Profile Private
+    $prive = (Get-NetConnectionProfile).NetworkCategory -contains 'Private'
+    $r = PareFeu
+    Verifier ($r -match ": $((-not $prive).ToString().ToLower())$") "autorisé en privé seulement : $r"
+    Set-NetFirewallRule -DisplayName 'vifdesk-essai-oui' -Profile Any
     New-NetFirewallRule -DisplayName 'vifdesk-essai-non' @regle -Action Block | Out-Null
     $r = PareFeu
     Verifier ($r -match ': true$') "programme refusé : $r"

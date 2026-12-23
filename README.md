@@ -67,7 +67,7 @@ Mesures, hôte et client sur la même machine virtuelle Linux (4 coeurs à 2,1 G
 
 | Situation | Résultat | Processeur de l'hôte (% d'un coeur) |
 |---|---|---|
-| Écran immobile, session ouverte | aucun envoi | 0 % |
+| Écran immobile, session ouverte | aucun envoi | 0,1 % |
 | Frappe au clavier jusqu'à l'image décodée | 2 ms (médiane) | |
 | Terminal qui défile en continu | 55 images/s, 1,1 Mb/s | 20 à 26 % |
 | Vidéo 1700x900 à 60 images/s | 54 images/s, 7,8 Mb/s | 90 à 108 % |

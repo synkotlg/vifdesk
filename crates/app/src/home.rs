@@ -1,7 +1,7 @@
 //! Fenêtre d'accueil : partager ce poste, se connecter à un autre.
 
-use crate::shell::{View, Waker};
-use crate::theme;
+use crate::shell::{icon_rgba, View, Waker};
+use crate::theme::{self, icon};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -31,6 +31,7 @@ pub struct Home {
     target: String,
     error: String,
     settings: Option<SettingsForm>,
+    logo: Option<egui::TextureHandle>,
 }
 
 #[derive(Default)]
@@ -61,6 +62,7 @@ impl Home {
             target: String::new(),
             error: String::new(),
             settings: None,
+            logo: None,
         })
     }
 
@@ -104,83 +106,81 @@ impl Home {
     }
 
     fn this_desk(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Ce poste");
         let id = self.cfg.id.to_string();
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(&id).size(30.0).color(theme::ACCENT).strong());
-            if ui.button("Copier").clicked() {
-                ui.ctx().copy_text(id.clone());
-            }
+            ui.heading("Ce poste");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(theme::muted(if self.sessions.is_empty() { "Personne ne le contrôle" } else { "Contrôlé en ce moment" }));
+            });
+        });
+        ui.label(theme::muted("Identifiant"));
+        ui.horizontal(|ui| {
+            ui.label(theme::strong(&id, 34.0).color(theme::ACCENT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| theme::copy_button(ui, &id, "Copier l'identifiant"));
         });
         if self.lock.is_none() {
-            ui.label("Déjà partagé en arrière-plan par un autre processus Vifdesk.");
+            theme::status(ui, theme::ACCENT, "Déjà partagé en arrière-plan par un autre processus Vifdesk.");
             self.internet = self.cfg.noted_hosting();
             self.hosting(ui);
             return;
         }
-        ui.label(theme::muted("Mot de passe temporaire, valable jusqu'à la fermeture"));
+        ui.label(theme::muted("Mot de passe, valable jusqu'à la fermeture"));
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(&self.temporary).monospace().size(20.0));
-            if ui.button("Copier").clicked() {
-                ui.ctx().copy_text(self.temporary.clone());
-            }
-            if ui.button("Changer").clicked() {
-                self.temporary = auth::random_password();
-                if let Some(h) = &self.host {
-                    h.set_secrets(self.secrets());
-                }
-            }
-        });
-        let (color, text) = match (&self.relay, self.cfg.relay.is_empty()) {
-            (_, true) => (theme::MUTED, "Joignable sur le réseau local".to_owned()),
-            (Some((true, _)), _) => (theme::ACCENT, format!("Joignable par Internet via {}", self.cfg.relay)),
-            (Some((false, why)), _) => (theme::DANGER, format!("Serveur de mise en relation : {why}")),
-            (None, _) => (theme::MUTED, "Connexion au serveur de mise en relation".to_owned()),
-        };
-        ui.colored_label(color, text);
-        self.hosting(ui);
-        ui.add_space(6.0);
-        ui.separator();
-        if self.sessions.is_empty() {
-            ui.label(theme::muted("Personne ne contrôle ce poste."));
-        }
-        for (id, who) in &self.sessions {
-            ui.horizontal(|ui| {
-                ui.colored_label(theme::ACCENT, format!("{who} contrôle ce poste"));
-                if ui.button("Déconnecter").clicked() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::icon_button(ui, icon::REFRESH, "Changer de mot de passe").clicked() {
+                    self.temporary = auth::random_password();
                     if let Some(h) = &self.host {
-                        h.disconnect(*id);
+                        h.set_secrets(self.secrets());
                     }
                 }
+                theme::copy_button(ui, &self.temporary, "Copier le mot de passe");
             });
+        });
+        self.hosting(ui);
+        if self.cfg.relay.is_empty() {
+            return;
+        }
+        match &self.relay {
+            Some((true, _)) => theme::status(ui, theme::ACCENT, &format!("Joignable par identifiant via {}", self.cfg.relay)),
+            Some((false, why)) => theme::status(ui, theme::DANGER, &format!("Serveur de mise en relation : {why}")),
+            None => theme::status(ui, theme::MUTED, "Connexion au serveur de mise en relation"),
         }
     }
 
     /// Accès par Internet hébergé par ce poste.
     fn hosting(&mut self, ui: &mut egui::Ui) {
-        let mut on = self.cfg.internet;
-        if ui.checkbox(&mut on, "Héberger l'accès par Internet").changed() && self.save(|c| c.internet = on) {
+        ui.separator();
+        let on = self.cfg.internet;
+        let mut flip = false;
+        ui.horizontal(|ui| {
+            ui.label(theme::strong("Héberger l'accès par Internet", 14.5));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                flip = theme::switch(ui, on, "Héberger l'accès par Internet");
+            });
+        });
+        if flip && self.save(|c| c.internet = !on) {
             self.internet = None;
             self.cfg.note_hosting(None);
             if let Some(h) = &self.host {
-                h.set_internet(on);
+                h.set_internet(!on);
             }
         }
         if !self.cfg.internet {
-            ui.label(theme::muted("Ouvre un port sur la box ; mot de passe exigé."));
+            theme::status(ui, theme::MUTED, "Joignable sur le réseau local. L'activer ouvre un port sur la box, protégé par le mot de passe.");
             return;
         }
         let show = |ui: &mut egui::Ui, address: &str, color| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(address).monospace().size(18.0).color(color));
-                if ui.button("Copier").clicked() {
-                    ui.ctx().copy_text(address.to_owned());
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::copy_button(ui, address, "Copier l'adresse Internet");
+                });
             });
         };
         match &self.internet {
             None | Some(Hosting::Opening) => {
-                ui.label(theme::muted("Vérification de la box"));
+                theme::status(ui, theme::MUTED, "Vérification de la box");
                 if self.lock.is_none() {
                     // L'état vient d'un autre processus : le relire jusqu'à la réponse de la box.
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
@@ -188,52 +188,59 @@ impl Home {
             }
             Some(Hosting::Open(address)) => {
                 show(ui, address, theme::ACCENT);
-                ui.label(theme::muted("Accès ouvert. Adresse à saisir sur l'autre poste, depuis l'extérieur."));
+                theme::status(ui, theme::ACCENT, "Accès ouvert. Adresse à saisir sur l'autre poste, depuis l'extérieur.");
             }
             Some(Hosting::Unsure { address, why }) => {
                 show(ui, address, theme::TEXT);
-                ui.label(theme::muted(why));
+                theme::status(ui, theme::MUTED, why);
             }
-            Some(Hosting::Failed(why)) => drop(ui.colored_label(theme::DANGER, why)),
+            Some(Hosting::Failed(why)) => theme::status(ui, theme::DANGER, why),
         }
         if let (Some(Hosting::Unsure { .. } | Hosting::Failed(_)), Some(h)) = (&self.internet, &self.host) {
-            if ui.button("Vérifier à nouveau").clicked() {
+            if theme::button(ui, icon::REFRESH, "Vérifier à nouveau").clicked() {
                 h.check_internet();
             }
         }
     }
 
     fn other_desk(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Contrôler un autre poste");
+        // Même hauteur de ligne que le titre voisin.
+        ui.horizontal(|ui| ui.heading("Contrôler un autre poste"));
         let mut go = None;
-        ui.horizontal(|ui| {
-            let field = egui::TextEdit::singleline(&mut self.target).hint_text("Identifiant ou adresse");
-            let field = ui.add(field.desired_width(ui.available_width() - 118.0).margin(egui::vec2(10.0, 8.0)));
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.add(theme::primary("Connecter")).clicked() || enter {
+        ui.label(theme::muted("Identifiant à 9 chiffres, ou adresse"));
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let click = theme::primary(ui, icon::ARROW, "Connecter").clicked();
+            let edit = egui::TextEdit::singleline(&mut self.target).hint_text("123 456 789");
+            let field = theme::field(ui, icon::MONITOR, ui.available_width(), edit);
+            if click || field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 go = Some(self.target.clone());
             }
         });
         if !self.error.is_empty() {
-            ui.colored_label(theme::DANGER, &self.error);
+            theme::status(ui, theme::DANGER, &self.error);
         }
         ui.add_space(6.0);
-        let mut forget: Option<Recent> = None;
         if self.cfg.recent.is_empty() {
-            ui.label(theme::muted("Les postes déjà contrôlés apparaîtront ici."));
+            ui.add_space((ui.available_height() / 2.0 - 60.0).max(0.0));
+            ui.vertical_centered(|ui| {
+                ui.label(theme::glyph(icon::MONITOR, 34.0, theme::LINE));
+                ui.label(theme::muted("Les postes déjà contrôlés apparaîtront ici."));
+            });
+        } else {
+            ui.label(theme::muted("Postes récents"));
         }
+        let mut forget: Option<Recent> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             for r in &self.cfg.recent {
-                ui.horizontal(|ui| {
-                    let text = format!("{}   {}", r.name, r.target);
-                    let w = ui.available_width() - 84.0;
-                    if ui.add_sized([w, 34.0], egui::Button::new(text).truncate()).clicked() {
-                        go = Some(r.target.clone());
-                    }
-                    if ui.button("Oublier").clicked() {
-                        forget = Some(r.clone());
-                    }
-                });
+                let line = theme::row(ui, icon::MONITOR, &r.name, &r.target, 48.0);
+                let place = egui::Rect::from_center_size(egui::pos2(line.rect.right() - 25.0, line.rect.center().y), egui::vec2(34.0, 34.0));
+                let mut side = ui.new_child(egui::UiBuilder::new().id_salt(&r.target).max_rect(place));
+                if theme::icon_button(&mut side, icon::CLOSE, "Oublier ce poste").clicked() {
+                    forget = Some(r.clone());
+                } else if line.clicked() {
+                    go = Some(r.target.clone());
+                }
             }
         });
         if let Some(r) = forget {
@@ -241,6 +248,28 @@ impl Home {
         }
         if let Some(t) = go {
             self.connect(&t);
+        }
+    }
+
+    /// Un contrôle en cours passe avant tout le reste, et se coupe d'un clic.
+    fn controlled(&self, ui: &mut egui::Ui) {
+        for (id, who) in &self.sessions {
+            let frame = theme::card().fill(theme::CHOSEN).stroke(egui::Stroke::new(1.0, theme::ACCENT));
+            frame.inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::glyph(icon::HAND, 18.0, theme::ACCENT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::danger(ui, icon::CLOSE, "Déconnecter", true).clicked() {
+                            if let Some(h) = &self.host {
+                                h.disconnect(*id);
+                            }
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(theme::strong(format!("{who} contrôle ce poste"), 14.5)).truncate());
+                        });
+                    });
+                });
+            });
         }
     }
 
@@ -260,56 +289,64 @@ impl Home {
     fn settings(&mut self, ui: &mut egui::Ui) {
         let Some(mut f) = self.settings.take() else { return };
         let mut open = true;
-        egui::Window::new("Réglages").open(&mut open).collapsible(false).resizable(false).default_width(400.0).show(
-            ui.ctx(),
-            |ui| {
-                ui.strong("Accès permanent");
-                ui.label(theme::muted("Pour prendre le contrôle sans personne devant ce poste."));
-                ui.horizontal(|ui| {
-                    let hint = if self.cfg.has_password() { "Défini. Nouveau mot de passe" } else { "Nouveau mot de passe" };
-                    ui.add(egui::TextEdit::singleline(&mut f.password).password(true).hint_text(hint));
-                    if ui.button("Définir").clicked() {
-                        if f.password.chars().count() < auth::MIN_PASSWORD {
-                            f.message = format!("{} caractères au minimum.", auth::MIN_PASSWORD);
-                        } else {
-                            let p = std::mem::take(&mut f.password);
-                            if self.save(|c| c.set_password(Some(&p))) {
-                                f.message = "Mot de passe permanent défini.".into();
-                            }
+        let shown = egui::Modal::new(egui::Id::unique("reglages")).frame(theme::card()).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.horizontal(|ui| {
+                ui.heading("Réglages");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    open = !theme::icon_button(ui, icon::CLOSE, "Fermer les réglages").clicked();
+                });
+            });
+            ui.separator();
+            theme::section(ui, icon::KEY, "Accès permanent", "Pour prendre le contrôle sans personne devant ce poste.");
+            let hint = if self.cfg.has_password() { "Défini. Nouveau mot de passe" } else { "Nouveau mot de passe" };
+            theme::field(ui, "", f32::INFINITY, egui::TextEdit::singleline(&mut f.password).password(true).hint_text(hint));
+            ui.horizontal(|ui| {
+                if theme::button(ui, icon::CHECK, "Définir").clicked() {
+                    if f.password.chars().count() < auth::MIN_PASSWORD {
+                        f.message = format!("{} caractères au minimum.", auth::MIN_PASSWORD);
+                    } else {
+                        let p = std::mem::take(&mut f.password);
+                        if self.save(|c| c.set_password(Some(&p))) {
+                            f.message = "Mot de passe permanent défini.".into();
                         }
                     }
-                    if self.cfg.has_password() && ui.button("Supprimer").clicked() && self.save(|c| c.set_password(None)) {
-                        f.message = "Accès permanent supprimé.".into();
-                    }
-                });
-                if let Some(h) = &self.host {
-                    if !f.message.is_empty() {
-                        h.set_secrets(self.secrets());
-                    }
                 }
-                ui.add_space(8.0);
-                ui.strong("Serveur de mise en relation");
-                ui.label(theme::muted("Facultatif : votre serveur vifdesk-relay, quand la box ne permet pas l'hébergement."));
-                egui::Grid::new("relais").num_columns(2).show(ui, |ui| {
-                    ui.label("Serveur");
-                    ui.add(egui::TextEdit::singleline(&mut f.relay).hint_text("exemple.fr").desired_width(260.0));
-                    ui.end_row();
-                    ui.label("Clé");
-                    ui.add(egui::TextEdit::singleline(&mut f.relay_key).password(true).desired_width(260.0));
-                    ui.end_row();
-                });
-                if ui.button("Enregistrer").clicked() {
-                    let (r, k) = (f.relay.trim().to_owned(), f.relay_key.trim().to_owned());
-                    if self.save(|c| (c.relay, c.relay_key) = (r, k)) {
-                        f.message = "Serveur enregistré.".into();
-                        self.share();
-                    }
+                if self.cfg.has_password()
+                    && theme::danger(ui, icon::TRASH, "Supprimer", true).clicked()
+                    && self.save(|c| c.set_password(None))
+                {
+                    f.message = "Accès permanent supprimé.".into();
                 }
+            });
+            if let Some(h) = &self.host {
                 if !f.message.is_empty() {
-                    ui.colored_label(theme::ACCENT, &f.message);
+                    h.set_secrets(self.secrets());
                 }
-            },
-        );
+            }
+            ui.separator();
+            theme::section(
+                ui,
+                icon::SERVER,
+                "Serveur de mise en relation",
+                "Facultatif : votre serveur vifdesk-relay, quand la box ne permet pas l'hébergement.",
+            );
+            theme::field(ui, icon::GLOBE, f32::INFINITY, egui::TextEdit::singleline(&mut f.relay).hint_text("Adresse, par exemple exemple.fr"));
+            let key = egui::TextEdit::singleline(&mut f.relay_key).password(true).hint_text("Clé du serveur");
+            theme::field(ui, icon::KEY, f32::INFINITY, key);
+            if theme::button(ui, icon::CHECK, "Enregistrer").clicked() {
+                let (r, k) = (f.relay.trim().to_owned(), f.relay_key.trim().to_owned());
+                if self.save(|c| (c.relay, c.relay_key) = (r, k)) {
+                    f.message = "Serveur enregistré.".into();
+                    self.share();
+                }
+            }
+            if !f.message.is_empty() {
+                theme::status(ui, theme::ACCENT, &f.message);
+            }
+        });
+        // Un clic à côté ne ferme pas : une saisie en cours serait perdue.
+        open &= !shown.response.ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if open {
             self.settings = Some(f);
         }
@@ -317,7 +354,9 @@ impl Home {
 }
 
 impl View for Home {
-    fn start(&mut self, _: &egui::Context, waker: Waker) {
+    fn start(&mut self, ctx: &egui::Context, waker: Waker) {
+        let image = egui::ColorImage::from_rgba_unmultiplied([96, 96], &icon_rgba(96));
+        self.logo = Some(ctx.load_texture("logo", image, egui::TextureOptions::LINEAR));
         self.waker = Some(waker);
         self.share();
     }
@@ -350,9 +389,12 @@ impl View for Home {
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(20)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Vifdesk").size(20.0).strong());
+                if let Some(logo) = &self.logo {
+                    ui.image((logo.id(), egui::vec2(28.0, 28.0)));
+                }
+                ui.label(theme::strong("Vifdesk", 20.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Réglages").clicked() {
+                    if theme::button(ui, icon::SETTINGS, "Réglages").clicked() {
                         self.settings = Some(SettingsForm {
                             relay: self.cfg.relay.clone(),
                             relay_key: self.cfg.relay_key.clone(),
@@ -361,17 +403,22 @@ impl View for Home {
                     }
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+            self.controlled(ui);
+            ui.spacing_mut().item_spacing.x = 16.0;
             ui.columns(2, |c| {
+                // Marges et bord de la carte.
                 let h = c[0].available_height() - 42.0;
                 for (i, ui) in c.iter_mut().enumerate() {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     theme::card().show(ui, |ui| {
                         ui.set_min_height(h);
+                        ui.set_max_height(h);
                         ui.set_width(ui.available_width());
                         // Sans cela, les colonnes d'egui étirent les mots pour remplir chaque ligne.
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             if i == 0 {
-                                self.this_desk(ui);
+                                egui::ScrollArea::vertical().show(ui, |ui| self.this_desk(ui));
                             } else {
                                 self.other_desk(ui);
                             }

@@ -26,7 +26,11 @@ Outils : `xvfb openbox xterm xdotool xclip imagemagick`.
    Les résultats varient d'un essai à l'autre : en faire deux avant de conclure. `RUST_LOG=vifdesk_engine=debug`
    sur l'hôte détaille chaque image.
 5. Interface réelle : `vifdesk` sur `:11`, `vifdesk view 127.0.0.1` sur un second écran virtuel, piloté par
-   `xdotool`, contrôlé par `import -window root vue.png`.
+   `xdotool`, contrôlé par `import -window root vue.png`. À regarder après un changement visuel : accueil vide, avec
+   postes récents, adresse ouverte et incertaine, session en cours, réglages ; visionneuse à 1280 et 620 points de
+   large, mot de passe refusé, crayon, gomme, message de priorité avec et sans les mesures. `WINIT_X11_SCALE_FACTOR=2`
+   simule un écran à 200 %. Sous openbox, `xdotool getwindowgeometry` donne une position décalée du cadre : utiliser
+   `xdotool mousemove --window ID X Y`.
 6. Priorité à la personne sur place : `xdotool` passe par XTEST, comme l'hôte, et ne compte donc pas comme une
    personne. Lancer l'hôte dans `Xephyr :12` affiché sur `:11` ; `DISPLAY=:11 xdotool` y agit alors comme une vraie
    souris. Dessin : actions `pen X Y X Y`, `erase X Y X Y` et `clear` de `sonde`, puis `shot`.

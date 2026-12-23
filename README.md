@@ -21,6 +21,8 @@ bascule en plein écran ; sous Windows, `Alt+Tab` et la touche Windows partent a
 **La personne sur place passe en premier.** Dès qu'elle bouge sa souris ou touche son clavier, l'autre perd
 la main, et la retrouve 3 secondes après son dernier geste. Un message le lui indique.
 
+Dans une petite fenêtre, la barre ne garde que ses icônes ; laisser la souris dessus affiche leur nom.
+
 **Dessiner sur l'écran distant** : « Crayon », « Gomme » et « Tout effacer » dans la barre d'outils. Le dessin
 se voit des deux côtés et ne gêne pas les clics. Recliquer sur l'outil rend la souris. Le dessin disparaît
 aussi à la fin de la session.
@@ -125,4 +127,5 @@ Rust 1.95 ou plus récent, et NASM pour un encodage vidéo rapide.
 Sous Debian ou Ubuntu : `apt install build-essential nasm`. L'exécutable est dans `target/release`.
 Pour produire la version Windows depuis Linux, voir `.claude/skills/version-windows/SKILL.md`.
 
-Licence MIT.
+Licence MIT. Les polices Figtree et JetBrains Mono (SIL Open Font License) et les icônes Lucide (ISC) sont incluses
+dans l'exécutable ; `vifdesk licences` affiche leurs licences.

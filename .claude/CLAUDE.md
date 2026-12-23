@@ -21,6 +21,9 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   Internet du poste, demandée à l'extérieur seulement quand la box ne la donne pas.
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
+  `theme.rs` : couleurs, polices, icônes et composants. `home.rs` et `viewer.rs` n'utilisent que ces composants,
+  sans couleur ni taille de bouton en dur.
+- `scripts/polices.sh` : refait les polices réduites de `crates/app/assets/polices` (voir son `LISEZMOI.md`).
 
 ## Commandes
 
@@ -57,6 +60,9 @@ pour mesurer ce qu'il apporte.
   compte par le système, et `Host` attend ses threads d'injection avant de disparaître.
 - egui suit le thème du système : garder `set_theme(Dark)`, sinon le texte devient illisible sur un
   Windows en thème clair (invisible sous Linux).
+- Icônes : seulement celles du module `icon` de `theme.rs`. Un caractère absent des polices réduites s'affiche en carré
+  vide ; le test `caracteres_presents` les vérifie. Toute icône sans nom à côté doit avoir une bulle d'aide.
+- Pas d'animation continue dans l'interface : elle redessinerait la fenêtre au repos (0 % de processeur attendu).
 - UPnP : les box répondent de façons très diverses (adresse vide, durée refusée, port déjà pris). Ne jamais
   montrer leur réponse brute ; essayer avec `miniupnpd`, pas seulement avec la fausse box des tests.
 - État de la box : ne jamais afficher « fermé » sans preuve. Un silence de l'UPnP ou un essai manqué par

@@ -2,7 +2,8 @@
 
 use crate::quad::{Placement, Quad};
 use crate::shell::{View, Waker};
-use crate::{keys, theme};
+use crate::theme::{self, icon};
+use crate::keys;
 use anyhow::Result;
 use egui_glow::glow;
 use std::collections::{BTreeSet, VecDeque};
@@ -77,7 +78,8 @@ struct Rates {
     since: Instant,
     frames: u64,
     bytes: u64,
-    text: String,
+    /// Valeurs affichées et leurs unités.
+    shown: [(String, &'static str); 4],
 }
 
 pub struct Viewer {
@@ -175,7 +177,7 @@ impl Viewer {
             bar_until: Instant::now(),
             bar_shown: false,
             show_stats: false,
-            rates: Rates { since: Instant::now(), frames: 0, bytes: 0, text: String::new() },
+            rates: Rates { since: Instant::now(), frames: 0, bytes: 0, shown: Default::default() },
             quit: false,
         })
     }
@@ -242,6 +244,10 @@ impl Viewer {
                     self.bar_until = Instant::now() + Duration::from_secs(4);
                 }
                 Msg::Refused { why, ask_password } => {
+                    if ask_password {
+                        // Le prochain essai s'ajouterait au mot de passe refusé.
+                        self.password.clear();
+                    }
                     self.phase = if ask_password { Phase::Ask { why } } else { Phase::Closed(why) };
                 }
                 Msg::Event(Event::Displays { list, current }) => {
@@ -339,38 +345,48 @@ impl Viewer {
         let mut connect = false;
         let title = self.target.to_string();
         egui::Area::new(egui::Id::unique("dialogue")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
-            theme::card().show(ui, |ui| {
+            theme::floating(theme::LINE).inner_margin(28).show(ui, |ui| {
                 ui.set_width(340.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::glyph(icon::MONITOR, 22.0, theme::ACCENT));
+                    ui.add(egui::Label::new(theme::strong(&title, 18.0)).truncate());
+                });
+                ui.add_space(4.0);
                 match &self.phase {
                     Phase::Connecting => {
-                        ui.heading(format!("Connexion à {title}"));
                         ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(theme::muted("Recherche du chemin le plus rapide"));
+                            ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
+                            ui.label(theme::muted("Connexion : recherche du chemin le plus rapide"));
                         });
                     }
                     Phase::Ask { why } => {
-                        ui.heading(title);
-                        if !why.is_empty() {
-                            ui.colored_label(theme::DANGER, why);
-                        }
                         ui.label(theme::muted("Mot de passe affiché sur le poste distant, ou son mot de passe permanent"));
-                        let field = egui::TextEdit::singleline(&mut self.password).password(true);
-                        let field = ui.add(field.desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0)));
+                        let edit = egui::TextEdit::singleline(&mut self.password).password(true).hint_text("Mot de passe");
+                        let field = theme::field(ui, icon::KEY, f32::INFINITY, edit);
                         if !field.has_focus() && !field.lost_focus() {
                             field.request_focus();
                         }
-                        ui.checkbox(&mut self.remember, "Mémoriser l'accès sur ce poste");
-                        let go = ui.add_enabled(!self.password.is_empty(), theme::primary("Se connecter")).clicked();
+                        if !why.is_empty() {
+                            theme::status(ui, theme::DANGER, why);
+                        }
+                        ui.horizontal(|ui| {
+                            if theme::switch(ui, self.remember, "Mémoriser l'accès sur ce poste") {
+                                self.remember = !self.remember;
+                            }
+                            ui.label("Mémoriser l'accès sur ce poste");
+                        });
+                        ui.add_space(4.0);
+                        let ready = !self.password.is_empty();
+                        let go = ui.add_enabled_ui(ready, |ui| theme::primary(ui, icon::ARROW, "Se connecter").clicked()).inner;
                         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        connect = (go || enter) && !self.password.is_empty();
+                        connect = (go || enter) && ready;
                     }
                     Phase::Closed(why) => {
-                        ui.heading(title);
                         ui.label(why);
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            connect = ui.add(theme::primary("Se reconnecter")).clicked();
-                            self.quit |= ui.button("Fermer").clicked();
+                            connect = theme::primary(ui, icon::REFRESH, "Se reconnecter").clicked();
+                            self.quit |= theme::button(ui, icon::CLOSE, "Fermer").clicked();
                         });
                     }
                     Phase::Live => {}
@@ -415,63 +431,66 @@ impl Viewer {
             ui.ctx().request_repaint_after(self.bar_until - now);
         }
         let Some(s) = self.session.clone() else { return };
-        // Dans une petite fenêtre, la barre se passe de ce qui n'est pas un bouton.
-        let narrow = ui.ctx().content_rect().width() < 1080.0;
+        // Dans une petite fenêtre, il ne reste que les icônes ; leur nom apparaît sous la souris.
+        let wide = ui.ctx().content_rect().width() >= 1080.0;
         let shown = egui::Area::new(egui::Id::unique("barre")).anchor(egui::Align2::CENTER_TOP, [0.0, 8.0]).show(ui.ctx(), |ui| {
-            let frame = theme::card().inner_margin(egui::Margin::symmetric(14, 8)).stroke(egui::Stroke::new(1.0, theme::LINE));
-            frame.show(ui, |ui| {
+            theme::floating(theme::LINE).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if !narrow {
-                        ui.strong(&s.host_name);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if wide {
+                        ui.add_space(6.0);
+                        ui.label(theme::strong(&s.host_name, 14.5));
                         ui.label(theme::muted(if s.via == Via::Direct { "direct" } else { "via relais" }));
-                        ui.separator();
+                        gap(ui);
                     }
                     if self.displays.len() > 1 {
-                        for i in 0..self.displays.len() {
-                            let d = &self.displays[i];
-                            let tip = format!("{} ({} x {})", d.name, d.width, d.height);
-                            if ui.selectable_label(i == self.display, format!("Écran {}", i + 1)).on_hover_text(tip).clicked() {
-                                s.send(ClientMsg::SelectDisplay(i as u8));
-                            }
+                        let named = |(i, d): (usize, &DisplayInfo)| {
+                            (i, format!("Écran {}", i + 1), format!("{} ({} x {})", d.name, d.width, d.height))
+                        };
+                        let all: Vec<_> = self.displays.iter().enumerate().map(named).collect();
+                        if let Some(i) = theme::segments(ui, self.display, &all) {
+                            s.send(ClientMsg::SelectDisplay(i as u8));
                         }
-                        ui.separator();
                     }
-                    for (q, name, tip) in [
+                    let all = [
                         (Quality::Auto, "Auto", "S'adapte à la liaison"),
                         (Quality::Speed, "Fluide", "Moins de données : pour les liaisons lentes"),
                         (Quality::Sharp, "Net", "Qualité maximale : pour le réseau local"),
-                    ] {
-                        if ui.selectable_label(self.settings.quality == q, name).on_hover_text(tip).clicked() {
-                            self.settings.quality = q;
-                            s.send(ClientMsg::Settings(self.settings));
-                        }
+                    ];
+                    if let Some(q) = theme::segments(ui, self.settings.quality, &all.map(|(q, n, t)| (q, n.into(), t.into()))) {
+                        self.settings.quality = q;
+                        s.send(ClientMsg::Settings(self.settings));
                     }
-                    ui.separator();
-                    for (tool, name, tip) in [
-                        (Tool::Pen, "Crayon", "Dessine sur l'écran distant ; recliquer rend la souris"),
-                        (Tool::Eraser, "Gomme", "Efface le dessin sous la souris ; recliquer rend la souris"),
+                    gap(ui);
+                    for (tool, glyph, name, tip) in [
+                        (Tool::Pen, icon::PENCIL, "Crayon", "Dessine sur l'écran distant ; recliquer rend la souris"),
+                        (Tool::Eraser, icon::ERASER, "Gomme", "Efface le dessin sous la souris ; recliquer rend la souris"),
                     ] {
                         let on = self.tool == Some(tool);
-                        if ui.selectable_label(on, name).on_hover_text(tip).clicked() {
+                        if theme::tool(ui, glyph, name, wide, on, tip).clicked() {
                             self.pick((!on).then_some(tool));
                         }
                     }
-                    if ui.button("Tout effacer").on_hover_text("Retire tout le dessin").clicked() {
+                    if theme::tool(ui, icon::TRASH, "Tout effacer", wide, false, "Retire tout le dessin").clicked() {
                         self.echo.clear();
                         s.send(ClientMsg::ClearDrawing);
                     }
-                    ui.separator();
-                    if ui.button(if narrow { "Tâches" } else { "Gestionnaire des tâches" }).on_hover_text("Ouvre le gestionnaire des tâches distant (Ctrl+Maj+Échap)").clicked() {
+                    gap(ui);
+                    let tip = "Ouvre le gestionnaire des tâches distant (Ctrl+Maj+Échap)";
+                    if theme::tool(ui, icon::TASKS, "Gestionnaire des tâches", false, false, tip).clicked() {
                         for (scancode, down) in [(0x1D, true), (0x2A, true), (1, true), (1, false), (0x2A, false), (0x1D, false)] {
                             s.send(ClientMsg::Key { scancode, down });
                         }
                     }
-                    ui.toggle_value(&mut self.show_stats, "Mesures");
-                    let full = if self.fullscreen { "Fenêtre" } else { "Plein écran" };
-                    if ui.button(full).on_hover_text("Ctrl+Alt+Entrée").clicked() {
+                    if theme::tool(ui, icon::GAUGE, "Mesures", false, self.show_stats, "Images par seconde, débit et délai").clicked() {
+                        self.show_stats = !self.show_stats;
+                    }
+                    let (glyph, name) =
+                        if self.fullscreen { (icon::MINIMIZE, "Fenêtre") } else { (icon::MAXIMIZE, "Plein écran") };
+                    if theme::tool(ui, glyph, name, false, false, "Ctrl+Alt+Entrée").clicked() {
                         self.keys.toggle_fullscreen.store(true, Ordering::Relaxed);
                     }
-                    self.quit |= ui.button("Quitter").clicked();
+                    self.quit |= theme::danger(ui, icon::LEAVE, "Quitter", wide).on_hover_text("Met fin au contrôle").clicked();
                 });
             });
         });
@@ -489,17 +508,25 @@ impl Viewer {
                 since: Instant::now(),
                 frames: now.frames,
                 bytes: now.bytes,
-                text: format!(
-                    "{w} x {h}   {:.0} images/s   {:.2} Mb/s   aller-retour {:.1} ms",
-                    n as f64 / dt.as_secs_f64(),
-                    b as f64 * 8e-6 / dt.as_secs_f64(),
-                    s.rtt().as_secs_f64() * 1000.0
-                ),
+                shown: [
+                    (format!("{w} x {h}"), "écran"),
+                    (format!("{:.0}", n as f64 / dt.as_secs_f64()), "images/s"),
+                    (format!("{:.2}", b as f64 * 8e-6 / dt.as_secs_f64()), "Mb/s"),
+                    (format!("{:.1}", s.rtt().as_secs_f64() * 1000.0), "ms aller-retour"),
+                ],
             };
         }
         ui.ctx().request_repaint_after(Duration::from_millis(750));
         egui::Area::new(egui::Id::unique("mesures")).anchor(egui::Align2::LEFT_BOTTOM, [10.0, -10.0]).show(ui.ctx(), |ui| {
-            theme::card().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| ui.monospace(&self.rates.text));
+            theme::floating(theme::LINE).inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (value, unit) in &self.rates.shown {
+                        ui.label(egui::RichText::new(value).monospace().size(14.0).color(theme::ACCENT));
+                        ui.label(theme::muted(*unit));
+                        ui.add_space(6.0);
+                    }
+                });
+            });
         });
     }
 
@@ -523,6 +550,23 @@ impl Viewer {
             None => win.set_cursor_visible(self.shape.is_none()),
         }
     }
+}
+
+/// Sépare deux groupes de la barre.
+fn gap(ui: &mut egui::Ui) {
+    ui.add_space(3.0);
+    ui.add(egui::Separator::default().vertical().shrink(5.0));
+    ui.add_space(3.0);
+}
+
+/// Message posé sur l'image distante.
+fn notice(ui: &mut egui::Ui, glyph: &str, color: egui::Color32, text: &str) {
+    theme::floating(color).inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(theme::glyph(glyph, 18.0, color));
+            ui.label(text);
+        });
+    });
 }
 
 fn button(b: winit::event::MouseButton) -> Option<MouseButton> {
@@ -673,10 +717,12 @@ impl View for Viewer {
             p.circle_stroke(at, 7.0, egui::Stroke::new(3.0, theme::BG));
             p.circle_stroke(at, 7.0, egui::Stroke::new(1.5, theme::ACCENT));
         }
+        // Au-dessus des mesures quand elles sont affichées.
+        let low = if self.show_stats { -70.0 } else { -24.0 };
         if self.local {
-            egui::Area::new(egui::Id::unique("main")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -24.0]).show(ui.ctx(), |ui| {
-                let frame = theme::card().inner_margin(egui::Margin::symmetric(14, 10)).stroke(egui::Stroke::new(1.0, theme::ACCENT));
-                frame.show(ui, |ui| ui.label("La personne sur place a la main. Vous la retrouvez 3 s après son dernier geste."));
+            egui::Area::new(egui::Id::unique("main")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, low]).show(ui.ctx(), |ui| {
+                let text = "La personne sur place a la main. Vous la retrouvez 3 s après son dernier geste.";
+                notice(ui, icon::HAND, theme::ACCENT, text);
             });
         }
         if let Some((text, t)) = &self.notice {
@@ -685,8 +731,8 @@ impl View for Viewer {
                 self.notice = None;
             } else {
                 ui.ctx().request_repaint_after(left);
-                egui::Area::new(egui::Id::unique("avis")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, if self.local { -84.0 } else { -24.0 }]).show(ui.ctx(), |ui| {
-                    theme::card().stroke(egui::Stroke::new(1.0, theme::DANGER)).show(ui, |ui| ui.label(text));
+                egui::Area::new(egui::Id::unique("avis")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, if self.local { low - 60.0 } else { low }]).show(ui.ctx(), |ui| {
+                    notice(ui, icon::WARNING, theme::DANGER, text);
                 });
             }
         }

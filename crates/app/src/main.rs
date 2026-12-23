@@ -28,7 +28,14 @@ Vifdesk : contrôle de poste à distance
   vifdesk autostart on|off   partage ce poste à chaque ouverture de session
   vifdesk internet on|off    héberge l'accès par Internet en ouvrant un port sur la box
   vifdesk internet           affiche l'adresse à saisir depuis l'extérieur
-  vifdesk id                 affiche l'identifiant de ce poste";
+  vifdesk id                 affiche l'identifiant de ce poste
+  vifdesk licences           affiche les licences des polices et des icônes incluses";
+
+const LICENCES: [(&str, &str); 3] = [
+    ("Figtree (textes)", include_str!("../assets/polices/LICENCE-Figtree.txt")),
+    ("JetBrains Mono (mots de passe et adresses)", include_str!("../assets/polices/LICENCE-JetBrainsMono.txt")),
+    ("Lucide (icônes)", include_str!("../assets/polices/LICENCE-Lucide.txt")),
+];
 
 fn main() {
     platform::attach_console();
@@ -58,7 +65,7 @@ fn main() {
 fn run(args: &[&str]) -> Result<()> {
     match args {
         [] => shell::run(
-            shell::WindowSpec { title: "Vifdesk".into(), size: (820.0, 480.0), min: (720.0, 420.0) },
+            shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 530.0), min: (760.0, 460.0) },
             home::Home::new()?,
         ),
         ["view", target @ ..] if !target.is_empty() => {
@@ -90,6 +97,12 @@ fn run(args: &[&str]) -> Result<()> {
         ["internet"] => internet(),
         ["id"] => {
             println!("{}", Config::load()?.id);
+            Ok(())
+        }
+        ["licences"] => {
+            for (name, text) in LICENCES {
+                println!("== {name}\n\n{}\n", text.trim());
+            }
             Ok(())
         }
         ["-h" | "--help" | "help"] => {

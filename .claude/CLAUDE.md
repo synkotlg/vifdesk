@@ -70,6 +70,9 @@ pour mesurer ce qu'il apporte.
 - « Accès ouvert » engage : la box qui accepte ne suffit pas. `platform::firewall_blocks` lit les règles du pare-feu
   Windows, attachées au chemin du programme et au type de réseau ; dans le doute, aucune alerte.
   `IsPortAllowed` est à éviter : il dit « autorisé » pour un programme sans règle. Une connexion venue d'Internet lève tous les doutes.
+- Règle posée à la main sur la box : elle vise le port 47110 et une adresse locale. `listen` (host.rs) attend donc que le
+  partage précédent rende le port avant d'en prendre un autre, et `hosting` dit si le port est pris ou si l'adresse a changé
+  (notée dans `box.txt`, corrigée seulement quand quelqu'un est vraiment entré).
 - Deux Vifdesk ouverts (changement de version) : un seul partage. L'autre attend le verrou `host.lock` et prend le
   relais (`Home::wait_turn`), sinon il montrerait une adresse où plus personne ne répond.
 - Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.

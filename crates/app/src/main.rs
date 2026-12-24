@@ -29,6 +29,7 @@ Vifdesk : contrôle de poste à distance
   vifdesk internet on|off    héberge l'accès par Internet en ouvrant un port sur la box
   vifdesk internet           affiche l'adresse à saisir depuis l'extérieur
   vifdesk id                 affiche l'identifiant de ce poste
+  vifdesk version            affiche la version de ce programme
   vifdesk licences           affiche les licences des polices et des icônes incluses";
 
 const LICENCES: [(&str, &str); 3] = [
@@ -60,6 +61,12 @@ fn main() {
         }
         std::process::exit(1);
     }
+}
+
+/// Numéro, puis révision du code quand elle est connue : deux postes à comparer d'un coup d'œil.
+pub fn version() -> String {
+    let code = option_env!("GITHUB_SHA").and_then(|s| s.get(..7)).unwrap_or("compilation locale");
+    format!("{} ({code})", env!("CARGO_PKG_VERSION"))
 }
 
 fn run(args: &[&str]) -> Result<()> {
@@ -97,6 +104,10 @@ fn run(args: &[&str]) -> Result<()> {
         ["internet"] => internet(),
         ["id"] => {
             println!("{}", Config::load()?.id);
+            Ok(())
+        }
+        ["version"] => {
+            println!("{}", version());
             Ok(())
         }
         ["licences"] => {

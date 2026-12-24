@@ -37,6 +37,7 @@ fn main() -> Result<()> {
                     relay: arg(3),
                     relay_key: arg(4),
                     internet: false,
+                    memo: None,
                 },
                 |e| println!("evenement {e:?}"),
             )?;

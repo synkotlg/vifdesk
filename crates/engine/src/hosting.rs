@@ -10,8 +10,10 @@ use anyhow::{bail, Context, Result};
 use igd_next::{search_gateway, AddPortError, Gateway, PortMappingProtocol::UDP, RequestError, SearchOptions};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -31,6 +33,8 @@ const SEARCH: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 const REACH: Duration = Duration::from_secs(2);
 /// Tant que le pare-feu de ce poste bloque : la personne est peut-être en train de l'autoriser.
 const UNBAR: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 3000 });
+/// Étapes gardées pour le diagnostic.
+const STEPS: usize = 14;
 const BARRED: &str = "Le pare-feu Windows de ce PC n'autorise pas Vifdesk : personne ne peut entrer. Ouvrez « Autoriser une \
      application via le Pare-feu Windows », puis cochez vifdesk en Privé et en Public.";
 
@@ -55,10 +59,52 @@ struct Net {
     reach: Box<dyn Fn(SocketAddrV4) -> bool + Send>,
     /// Vrai si ce poste refuse lui-même les connexions vers ce port local.
     barred: Box<dyn Fn(u16) -> bool + Send>,
+    /// Dernières étapes, avec leur heure.
+    steps: Steps,
+    /// Fichier où est notée l'adresse de ce poste que vise la règle de la box.
+    memo: Option<PathBuf>,
+}
+
+type Steps = Arc<Mutex<VecDeque<(Instant, String)>>>;
+
+fn say(steps: &Steps, what: String) {
+    log::info!("{what}");
+    let mut s = steps.lock().unwrap_or_else(|e| e.into_inner());
+    if s.len() == STEPS {
+        s.pop_front();
+    }
+    s.push_back((Instant::now(), what));
 }
 
 impl Net {
-    fn real(me: [u8; 32], quit: Arc<AtomicBool>) -> Self {
+    fn say(&self, what: String) {
+        say(&self.steps, what);
+    }
+
+    /// Adresse de ce poste quand la règle de la box a été posée, si elle a changé depuis. `works` : la règle
+    /// mène bien ici, c'est donc la bonne. Une autre adresse Internet veut dire une autre box.
+    fn moved_from(&self, public: Ipv4Addr, local: Ipv4Addr, works: bool) -> Option<Ipv4Addr> {
+        let path = self.memo.as_ref()?;
+        let noted = std::fs::read_to_string(path).ok().and_then(|t| {
+            let (p, l) = t.trim().split_once(' ')?;
+            Some((p.parse::<Ipv4Addr>().ok()?, l.parse::<Ipv4Addr>().ok()?))
+        });
+        match noted {
+            Some((p, l)) if p == public && !works => Some(l).filter(|l| *l != local),
+            n => {
+                if n != Some((public, local)) {
+                    if let Err(e) = std::fs::write(path, format!("{public} {local}")) {
+                        log::warn!("{} : {e}", path.display());
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn real(me: [u8; 32], quit: Arc<AtomicBool>, memo: Option<PathBuf>) -> Self {
+        let steps = Steps::default();
+        let trace = steps.clone();
         let known = Cell::new(None);
         Self {
             search: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)), 1900),
@@ -74,10 +120,12 @@ impl Net {
             }),
             reach: Box::new(move |at| {
                 let r = comes_back(at, me, &quit);
-                log::info!("essai par {at} : {}", r.as_ref().map_or_else(|e| format!("{e:#}"), |_| "ouvert".into()));
+                say(&trace, format!("essai par {at} : {}", r.as_ref().map_or_else(|e| format!("{e:#}"), |_| "ouvert".into())));
                 r.is_ok()
             }),
             barred: Box::new(vifdesk_platform::firewall_blocks),
+            steps,
+            memo,
         }
     }
 }
@@ -176,11 +224,26 @@ fn open(net: &Net, port: u16, asked: u16, wanted: &[u16]) -> Result<Mapping> {
     if is_public(local) {
         return Ok(entry(None, local, port, None));
     }
-    let to = if port == asked { local.to_string() } else { format!("{local}, port {port}") };
     // Port ouvert à la main, peut-être : l'essayer, et ne jamais affirmer qu'il est fermé.
     let by_hand = |ip| {
         let open = (net.reach)(SocketAddrV4::new(ip, asked));
-        let why = format!("Vérification impossible d'ici. Cette adresse fonctionne si le port UDP {asked} est ouvert vers {to} dans la box.");
+        let former = net.moved_from(ip, local, open);
+        let why = if port != asked {
+            format!(
+                "Un autre programme de ce PC occupe le port {asked}, sans doute un second Vifdesk : personne ne peut entrer \
+                 par la règle de la box. Fermez-le, puis relancez Vifdesk."
+            )
+        } else if let Some(f) = former {
+            format!(
+                "Ce PC a changé d'adresse sur la box : {f} avant, {local} maintenant. Dans la box, la règle du port UDP {asked} \
+                 doit mener à {local}."
+            )
+        } else {
+            format!(
+                "La box n'ouvre pas le port elle-même, tout dépend de votre règle. Elle doit être exactement : UDP, port {asked}, \
+                 vers {local}. Cette dernière adresse a pu changer depuis que la règle existe : comparez."
+            )
+        };
         entry(None, ip, asked, (!open).then_some(why))
     };
     let find = || {
@@ -197,11 +260,11 @@ fn open(net: &Net, port: u16, asked: u16, wanted: &[u16]) -> Result<Mapping> {
     let g = match find().or_else(|_| find()) {
         Ok(g) => g,
         Err(e) => {
-            log::info!("recherche de la box : {}", short(e));
+            net.say(format!("recherche de la box : {}", short(e)));
             return (net.public)(local).map(by_hand).with_context(|| {
                 format!(
                     "Ni la box ni Internet n'ont répondu : vérifiez la connexion. Si le port UDP {asked} est ouvert vers \
-                     {to} dans la box, l'accès fonctionne avec son adresse Internet."
+                     {local} dans la box, l'accès fonctionne avec son adresse Internet."
                 )
             });
         }
@@ -209,7 +272,7 @@ fn open(net: &Net, port: u16, asked: u16, wanted: &[u16]) -> Result<Mapping> {
     let external = match g.get_external_ip() {
         Ok(IpAddr::V4(ip)) if !ip.is_unspecified() => Some(ip),
         r => {
-            log::info!("adresse extérieure de la box : {}", r.map_or_else(short, short));
+            net.say(format!("adresse extérieure de la box : {}", r.map_or_else(short, short)));
             None
         }
     };
@@ -239,7 +302,7 @@ fn open(net: &Net, port: u16, asked: u16, wanted: &[u16]) -> Result<Mapping> {
             });
             return Ok(entry(Some(g), ip, p, doubt));
         };
-        log::info!("ouverture du port {p} : {}", short(&e));
+        net.say(format!("ouverture du port {p} : {}", short(&e)));
         match e {
             // Peut-être par une règle posée à la main vers ce poste : ne pas y toucher.
             AddPortError::PortInUse if (net.reach)(SocketAddrV4::new(ip, p)) => return Ok(entry(None, ip, p, None)),
@@ -311,7 +374,10 @@ fn run(net: &Net, orders: &Receiver<Order>, port: u16, mut wanted: Vec<u16>, rep
         let renewed = active.as_ref().is_some_and(|m| m.doubt.is_none() && !m.barred && m.until > Instant::now() + LEASE - RENEW);
         let mut tell = |s: Hosting| {
             if s != last {
-                log::info!("accès par Internet : {s:?}");
+                net.say(match &s {
+                    Hosting::Opening => "vérification".into(),
+                    s => format!("accès par Internet, depuis {} : {s:?}", (net.local)().map_or("aucun réseau".into(), |l| l.to_string())),
+                });
                 report(s.clone());
                 last = s;
             }
@@ -329,6 +395,9 @@ fn run(net: &Net, orders: &Receiver<Order>, port: u16, mut wanted: Vec<u16>, rep
                 Ok(Order::Reached) => {
                     if let Some(m) = &mut active {
                         proven = Some((m.local, m.public));
+                        if m.gateway.is_none() {
+                            net.moved_from(*m.public.ip(), m.local, true);
+                        }
                         (m.doubt, m.barred) = (None, false);
                         tell(m.state());
                     }
@@ -349,20 +418,30 @@ pub struct Handle {
     orders: Option<Sender<Order>>,
     /// Interrompt un essai en cours.
     quit: Arc<AtomicBool>,
+    steps: Steps,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Handle {
     /// `port` : port local ; `wanted` : port extérieur souhaité ; `me` : empreinte du certificat de ce poste.
-    pub fn start(port: u16, wanted: u16, id: u32, me: [u8; 32], report: impl Fn(Hosting) + Send + 'static) -> Self {
+    /// `memo` : fichier où noter l'adresse de ce poste que vise la règle de la box.
+    pub fn start(
+        port: u16,
+        wanted: u16,
+        id: u32,
+        me: [u8; 32],
+        memo: Option<PathBuf>,
+        report: impl Fn(Hosting) + Send + 'static,
+    ) -> Self {
         let quit = Arc::<AtomicBool>::default();
-        Self::on(Net::real(me, quit.clone()), quit, port, candidates(wanted, id), Box::new(report))
+        Self::on(Net::real(me, quit.clone(), memo), quit, port, candidates(wanted, id), Box::new(report))
     }
 
     fn on(net: Net, quit: Arc<AtomicBool>, port: u16, wanted: Vec<u16>, report: Report) -> Self {
         // Chacun son tour : la fermeture demandée juste avant ne doit pas annuler une nouvelle ouverture.
         static TURN: Mutex<()> = Mutex::new(());
         let (orders, rx) = channel();
+        let steps = net.steps.clone();
         let work = move || {
             let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
             run(&net, &rx, port, wanted, report);
@@ -371,11 +450,17 @@ impl Handle {
         if let Err(e) = &thread {
             log::error!("hébergement impossible : {e}");
         }
-        Self { orders: Some(orders), quit, thread: thread.ok() }
+        Self { orders: Some(orders), quit, steps, thread: thread.ok() }
     }
 
     fn order(&self, o: Order) {
         let _ = self.orders.as_ref().map(|t| t.send(o));
+    }
+
+    /// Dernières étapes, de la plus ancienne à la plus récente.
+    pub fn steps(&self) -> Vec<String> {
+        let s = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+        s.iter().map(|(at, what)| format!("il y a {} s : {what}", at.elapsed().as_secs())).collect()
     }
 
     /// Vérifie l'accès sans attendre le prochain essai.
@@ -507,6 +592,8 @@ mod tests {
             public: Box::new(move |_| public),
             reach: Box::new(|at| open.contains(&at.port())),
             barred: Box::new(|_| false),
+            steps: Steps::default(),
+            memo: None,
         };
         let h = Handle::on(net, Arc::default(), port, candidates(HOST_PORT, 123_456_789), Box::new(move |s| drop(tx.send(s))));
         assert_eq!(next(&rx), Hosting::Opening);
@@ -591,6 +678,8 @@ mod tests {
             public: Box::new(|_| None),
             reach: Box::new(|_| false),
             barred: Box::new(move |port| port == 5000 && b.load(Ordering::Relaxed)),
+            steps: Steps::default(),
+            memo: None,
         };
         let h = Handle::on(net, Arc::default(), 5000, vec![HOST_PORT], Box::new(move |s| drop(tx.send(s))));
         assert_eq!(next(&rx), Hosting::Opening);
@@ -606,6 +695,42 @@ mod tests {
         assert_eq!(next(&rx), Hosting::Opening);
         assert_eq!(next(&rx), Hosting::Open("82.65.1.2".into()));
         h.close(Duration::from_secs(5));
+    }
+
+    /// Sans UPnP, chaque raison connue d'échouer est dite, avec les valeurs à mettre dans la box.
+    #[test]
+    fn regle_de_la_box_qui_ne_mene_plus_ici() {
+        let dir = std::env::temp_dir().join(format!("vifdesk-memo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let memo = dir.join("box.txt");
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = silent.local_addr().unwrap();
+        let net = |works: bool| Net {
+            search: at,
+            local: || Some(Ipv4Addr::LOCALHOST),
+            public: Box::new(|_| Some(Ipv4Addr::new(82, 65, 1, 2))),
+            reach: Box::new(move |_| works),
+            barred: Box::new(|_| false),
+            steps: Steps::default(),
+            memo: Some(memo.clone()),
+        };
+        let go = |port| open(&net(false), port, HOST_PORT, &[HOST_PORT]).unwrap().doubt.unwrap();
+        let why = go(HOST_PORT);
+        assert!(why.contains("UDP, port 47110, vers 127.0.0.1"), "{why}");
+        assert_eq!(std::fs::read_to_string(&memo).unwrap(), "82.65.1.2 127.0.0.1");
+        // L'ancienne adresse reste notée tant que rien ne prouve que la règle a été corrigée.
+        std::fs::write(&memo, "82.65.1.2 192.168.1.20").unwrap();
+        let why = go(HOST_PORT);
+        assert!(why.contains("192.168.1.20 avant, 127.0.0.1 maintenant"), "{why}");
+        assert!(go(5000).contains("occupe le port 47110"));
+        let (box_ip, here) = (Ipv4Addr::new(82, 65, 1, 2), Ipv4Addr::LOCALHOST);
+        assert!(net(false).moved_from(box_ip, here, false).is_some());
+        assert!(net(false).moved_from(box_ip, here, true).is_none());
+        assert!(net(false).moved_from(box_ip, here, false).is_none());
+        // Une autre box n'a pas les mêmes règles.
+        std::fs::write(&memo, "82.65.9.9 192.168.1.20").unwrap();
+        assert!(net(false).moved_from(box_ip, here, false).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -13,7 +13,7 @@ Les deux ne sont pas compatibles entre eux.
 3. Sur l'autre, saisir l'identifiant puis le mot de passe.
 
 Sur un même réseau local, rien d'autre n'est nécessaire. Windows demande une fois l'autorisation du
-pare-feu : l'accepter pour les réseaux privés.
+pare-feu : l'accepter en Privé et en Public, car Windows classe souvent une box parmi les réseaux publics.
 
 Pendant le contrôle, amener la souris en haut de la fenêtre affiche la barre d'outils. `Ctrl+Alt+Entrée`
 bascule en plein écran ; sous Windows, `Alt+Tab` et la touche Windows partent alors vers le poste distant.
@@ -44,6 +44,11 @@ Les deux postes doivent avoir la même version de Vifdesk ; sinon, un message le
   d'entrer par là. Beaucoup de box refusent cet essai depuis l'intérieur ; il dit alors qu'il ne peut pas
   vérifier, et confirme à la première connexion venue d'Internet. Essayer depuis l'extérieur, par exemple
   avec le partage de connexion d'un téléphone, pas depuis la même box.
+
+  « Aucune réponse » alors que cela marchait : l'adresse du poste sur la box a souvent changé (Wi-Fi au lieu du
+  câble, box redémarrée) et la règle mène ailleurs. Vifdesk affiche les valeurs à mettre dans la règle, et
+  prévient quand l'adresse change. Pour l'éviter, réserver une adresse fixe (« bail DHCP statique ») dans la box.
+  « Copier le diagnostic » donne de quoi se faire aider, sans aucun mot de passe.
 
   Pour connaître cette adresse quand la box ne la donne pas, Vifdesk interroge un serveur public (STUN de
   Cloudflare, sinon de Google), qui ne voit que l'adresse Internet du poste. Cela n'arrive que si la case est cochée.

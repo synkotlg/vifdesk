@@ -25,5 +25,8 @@ client dans une fenêtre témoin, en capture DXGI puis GDI, et compare l'image r
 indépendante. Il vérifie aussi la priorité à la personne sur place, le dessin, et mesure la fluidité avec et
 sans `platform::Boost`. Captures et journaux sont dans l'artefact `preuves`.
 
+`vifdesk version`, les Réglages et « Copier le diagnostic » donnent la révision du code : la demander avant de
+chercher une panne signalée par un utilisateur.
+
 Les serveurs de GitHub n'ont pas de carte graphique : l'accueil et la visionneuse y sont essayés avec l'OpenGL
 logiciel de Mesa. Regarder les captures `accueil.png` et `visionneuse.png`, le script ne juge pas leur contenu.

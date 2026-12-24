@@ -216,7 +216,17 @@ impl Home {
             Some(Hosting::Failed(why)) => theme::status(ui, theme::DANGER, why),
         }
         if let (Some(Hosting::Unsure { .. } | Hosting::Failed(_)), Some(h)) = (&self.internet, &self.host) {
-            if theme::button(ui, icon::REFRESH, "Vérifier à nouveau").clicked() {
+            let mut again = false;
+            ui.horizontal(|ui| {
+                again = theme::button(ui, icon::REFRESH, "Vérifier à nouveau").clicked();
+                if theme::button(ui, icon::COPY, "Copier le diagnostic").on_hover_text("À coller dans un message d'aide. Aucun mot de passe.").clicked() {
+                    ui.ctx().copy_text(format!("Vifdesk {}, {}\n{}", crate::version(), std::env::consts::OS, h.diagnostic()));
+                }
+            });
+            // Le port était pris au lancement : il est peut-être libre maintenant.
+            if again && h.port() != self.cfg.port {
+                self.share();
+            } else if again {
                 h.check_internet();
             }
         }
@@ -363,6 +373,8 @@ impl Home {
             if !f.message.is_empty() {
                 theme::status(ui, theme::ACCENT, &f.message);
             }
+            ui.add_space(4.0);
+            ui.label(theme::muted(format!("Version {}", crate::version())));
         });
         // Un clic à côté ne ferme pas : une saisie en cours serait perdue.
         open &= !shown.response.ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -473,5 +485,6 @@ pub fn options(cfg: &Config, secrets: Vec<Secret>) -> HostOptions {
         relay: cfg.relay.clone(),
         relay_key: cfg.relay_key.clone(),
         internet: cfg.internet,
+        memo: Some(cfg.path().with_file_name("box.txt")),
     }
 }

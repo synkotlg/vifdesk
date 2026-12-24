@@ -100,7 +100,7 @@ fn main() -> Result<()> {
                 let mut shown: Vec<Instant> = Vec::new();
                 while t.elapsed().as_secs_f64() < secs {
                     match rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(Event::Closed(w)) => anyhow::bail!("fermé : {w}"),
+                        Ok(Event::Closed { why: w, .. }) => anyhow::bail!("fermé : {w}"),
                         Ok(Event::Frame) => {
                             let (stamp, age) = stamp(&s);
                             if last.replace(stamp) != Some(stamp) && age < 60_000 {
@@ -166,7 +166,7 @@ fn wait_frame(rx: &std::sync::mpsc::Receiver<Event>, max: Duration) -> Result<bo
     loop {
         match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
             Ok(Event::Frame) => return Ok(true),
-            Ok(Event::Closed(w)) => anyhow::bail!("fermé : {w}"),
+            Ok(Event::Closed { why: w, .. }) => anyhow::bail!("fermé : {w}"),
             Ok(Event::Notice(n)) => println!("avis : {n}"),
             Ok(Event::Offer(o)) => println!("copiés sur l'hôte : {o:?}"),
             Ok(Event::LocalControl(on)) => println!("main {}", if on { "prise sur place" } else { "rendue" }),
@@ -221,7 +221,7 @@ fn act(s: &Session, rx: &std::sync::mpsc::Receiver<Event>, line: &str) -> Result
                             break;
                         }
                     },
-                    Event::Closed(why) => println!("fermé : {why}"),
+                    Event::Closed { why, .. } => println!("fermé : {why}"),
                     _ => {}
                 }
             }

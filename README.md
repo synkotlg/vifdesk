@@ -1,6 +1,6 @@
 # Vifdesk
 
-Voir et contrôler un autre ordinateur : écran, souris, clavier et presse-papiers. Écrit en Rust, pour
+Voir et contrôler un autre ordinateur : écran, souris, clavier, presse-papiers et fichiers. Écrit en Rust, pour
 Windows et Linux (X11). Un seul exécutable, sans compte.
 
 Vifdesk vise le même usage qu'AnyDesk, avec son propre code, son propre protocole et sa propre interface.
@@ -26,6 +26,18 @@ Dans une petite fenêtre, la barre ne garde que ses icônes ; laisser la souris 
 **Dessiner sur l'écran distant** : « Crayon », « Gomme » et « Tout effacer » dans la barre d'outils. Le dessin
 se voit des deux côtés et ne gêne pas les clics. Recliquer sur l'outil rend la souris. Le dessin disparaît
 aussi à la fin de la session.
+
+**Envoyer des fichiers ou des dossiers**, sans limite de taille :
+
+- les copier (`Ctrl+C`) sur son poste, puis `Ctrl+V` dans le dossier voulu de l'écran distant ;
+- ou les faire glisser dans la fenêtre de contrôle ;
+- ou cliquer sur « Fichiers » dans la barre d'outils.
+
+Dans l'autre sens, copier les fichiers sur l'écran distant : « Récupérer sur ce poste » apparaît en bas à droite.
+
+Les fichiers arrivent dans Téléchargements et sont prêts à être collés. Rien n'est jamais écrasé : un nom déjà pris
+devient « nom (2) ». Si la liaison coupe, Vifdesk se reconnecte seul et l'envoi reprend où il en était. Fermé
+entre-temps, il reprend aussi quand on renvoie les mêmes fichiers dans les 7 jours. L'écran reste fluide pendant l'envoi.
 
 **Changer de version** : si l'ancienne est encore ouverte, la nouvelle attend et prend le relais dès qu'on la ferme.
 Un fichier placé ailleurs ou renommé est un nouveau programme pour le pare-feu Windows, qui redemande l'autorisation.
@@ -125,11 +137,26 @@ Sous Windows Server 2025 virtualisé, sans carte graphique, en 1024x768 : 57 ima
 fenêtre déplacée en local, 56 et 53 sur la fibre simulée (mesuré avant les secours et la demi-définition). La frappe met environ 24 ms à revenir à l'écran. Aucune
 mesure n'a encore été faite sur un PC Windows ordinaire, et Vifdesk n'a pas été comparé directement à AnyDesk.
 
+Envoi de fichiers, déjà compressés (le cas le plus défavorable) :
+
+| Liaison | Débit | Part de la liaison |
+|---|---|---|
+| Même machine, en mémoire | 429 Mo/s | |
+| 500 Mb/s | 57 Mo/s, soit 1 Go en 18 s | 91 % |
+| 100 Mb/s | 11,6 Mo/s, soit 1 Go en 1 min 26 | 93 % |
+| Wi-Fi 60 Mb/s | 7,2 Mo/s | 96 % |
+| Wi-Fi faible, 25 Mb/s | 2,5 Mo/s | 80 % |
+
+En pratique, c'est l'envoi de la connexion Internet, ou un disque lent, qui fixe la vitesse. Pendant un transfert sur
+la fibre simulée, une vidéo garde 57 images par seconde ou plus ; son délai passe de 36 à 57 ms en récupération.
+
 ## Sécurité
 
 - Chiffrement TLS 1.3 de bout en bout (QUIC), y compris à travers le serveur.
 - Le mot de passe n'est jamais envoyé : il est vérifié par SPAKE2, lié à la connexion chiffrée. Un
   intermédiaire est détecté. Les essais sont limités par adresse.
+- Qui contrôle le poste peut y envoyer des fichiers, et récupérer ceux qui y sont copiés. Les noms reçus sont vérifiés :
+  rien ne s'écrit hors de Téléchargements.
 - Un bouton « Déconnecter » reste visible sur le poste contrôlé tant que l'accueil est ouvert.
 - `vifdesk host` et le démarrage automatique partagent le poste sans rien afficher : à réserver à ses
   propres machines.
@@ -142,7 +169,8 @@ Ce code n'a pas fait l'objet d'un audit de sécurité externe.
   contrôlables. Pour piloter une application lancée en administrateur, lancer aussi Vifdesk en administrateur.
 - L'affichage demande OpenGL 3.1, présent sur tout PC doté de son pilote graphique. Sans lui (machine
   virtuelle, bureau à distance), `vifdesk host` reste utilisable pour être contrôlé.
-- Pas de son, de transfert de fichiers, de macOS ni de Wayland.
+- Pas de son, de macOS ni de Wayland.
+- Une image copiée (sans fichier) ne passe pas par le presse-papiers.
 - IPv4 et UDP seulement : un réseau qui bloque l'UDP empêche la connexion.
 
 ## Compiler

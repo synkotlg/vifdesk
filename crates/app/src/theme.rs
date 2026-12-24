@@ -44,6 +44,10 @@ pub mod icon {
     pub const LEAVE: &str = "\u{e10e}";
     pub const KEY: &str = "\u{e4a3}";
     pub const SERVER: &str = "\u{e153}";
+    pub const FILES: &str = "\u{e0cf}";
+    pub const UPLOAD: &str = "\u{e19e}";
+    pub const DOWNLOAD: &str = "\u{e0b2}";
+    pub const FOLDER: &str = "\u{e247}";
 }
 
 fn bold() -> FontFamily {
@@ -316,6 +320,21 @@ pub fn scroll() -> egui::ScrollArea {
     egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
 }
 
+/// Majuscule au début d'une raison venue du moteur, écrite pour suivre un deux-points.
+pub fn sentence(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+/// Barre d'avancement, de 0 à 1.
+pub fn progress(ui: &mut Ui, done: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    let round = CornerRadius::same(3);
+    ui.painter().rect_filled(rect, round, RAISED);
+    let width = (rect.width() * done.clamp(0.0, 1.0)).max(6.0);
+    ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(width, 6.0)), round, ACCENT);
+}
+
 /// Ligne cliquable d'une liste : icône, nom, détail. `room` : place laissée à droite pour un bouton.
 pub fn row(ui: &mut Ui, icon: &str, name: &str, detail: &str, room: f32) -> Response {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
@@ -353,7 +372,7 @@ mod tests {
         for i in [
             icon::COPY, icon::REFRESH, icon::SETTINGS, icon::PENCIL, icon::ERASER, icon::TRASH, icon::MONITOR, icon::MAXIMIZE,
             icon::MINIMIZE, icon::CLOSE, icon::GAUGE, icon::TASKS, icon::WARNING, icon::HAND, icon::ARROW, icon::CHECK,
-            icon::GLOBE, icon::LEAVE, icon::KEY, icon::SERVER,
+            icon::GLOBE, icon::LEAVE, icon::KEY, icon::SERVER, icon::FILES, icon::UPLOAD, icon::DOWNLOAD, icon::FOLDER,
         ] {
             assert!(has(icons(), i), "{i:?}");
         }

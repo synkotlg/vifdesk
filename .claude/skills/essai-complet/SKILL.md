@@ -36,7 +36,12 @@ Outils : `xvfb openbox xterm xdotool xclip imagemagick`.
 6. Priorité à la personne sur place : `xdotool` passe par XTEST, comme l'hôte, et ne compte donc pas comme une
    personne. Lancer l'hôte dans `Xephyr :12` affiché sur `:11` ; `DISPLAY=:11 xdotool` y agit alors comme une vraie
    souris. Dessin : actions `pen X Y X Y`, `erase X Y X Y` et `clear` de `sonde`, puis `shot`.
-7. Arrêter chaque processus lancé par son numéro, jamais par son nom.
+7. Fichiers : actions `envoie A|B`, `recupere 1`, et `envoie+` ou `recupere+` sans attendre la fin, avec `VIFDESK_RECUS` des
+   deux côtés ; comparer par `cmp`. Copie chez l'hôte : `xclip -selection clipboard -t text/uri-list -i`. Mesurer le débit
+   dans `/dev/shm`, sur `10 3 0.3 500 100 500` et `3 30 2 25 100 25` (le dernier nombre est le débit d'envoi du client).
+   Dans les vraies fenêtres : Ctrl+V, « Récupérer », annulation (plus rien chez l'hôte), `lien` arrêté puis relancé en plein envoi
+   (reconnexion seule, reprise au même point), et une vidéo (`mire`) pendant un envoi et une récupération.
+8. Arrêter chaque processus lancé par son numéro, jamais par son nom.
 
 Changement de version : ouvrir deux accueils avec le même `VIFDESK_DIR`, fermer le premier, puis vérifier par une vraie
 connexion que le second répond.

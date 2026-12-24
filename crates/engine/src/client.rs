@@ -227,8 +227,8 @@ pub enum Event {
     Offer(Option<Offer>),
     /// Avancée d'un échange lancé par [`Session::push`] ou [`Session::pull`].
     Transfer { id: u32, step: Step },
-    /// Fin de session, avec la raison à montrer.
-    Closed(String),
+    /// Fin de session, avec la raison à montrer. `lost` : la liaison a coupé, personne n'y a mis fin.
+    Closed { why: String, lost: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,7 +335,6 @@ pub struct Session {
     tx: mpsc::UnboundedSender<ClientMsg>,
     screen: Arc<Mutex<Screen>>,
     transfers: Arc<Transfers>,
-    next: AtomicU32,
     /// Derniers fichiers copiés sur ce poste, tant que rien d'autre n'a été copié d'un côté ou de l'autre.
     copied: Arc<Mutex<Option<Vec<PathBuf>>>>,
     rt: tokio::runtime::Handle,
@@ -354,7 +353,9 @@ impl Session {
     }
 
     fn transfer(&self, what: What) -> u32 {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        // Unique dans le programme : une session relancée ne doit pas reprendre le numéro d'un échange interrompu.
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (tx, stop) = oneshot::channel();
         self.transfers.stops.lock().unwrap().insert(id, tx);
         self.rt.spawn(self.transfers.clone().run(id, what, stop));
@@ -438,7 +439,6 @@ impl Link {
             tx: out,
             screen,
             transfers,
-            next: AtomicU32::new(1),
             copied,
             rt: tokio::runtime::Handle::current(),
             _net: self._net,
@@ -531,7 +531,9 @@ async fn run(
         r = reader => r,
     };
     use vifdesk_core::quinn::ConnectionError as E;
-    let why = match conn.close_reason() {
+    let reason = conn.close_reason();
+    let lost = matches!(reason, Some(E::TimedOut | E::Reset));
+    let why = match reason {
         Some(E::ApplicationClosed(c)) if !c.reason.is_empty() => String::from_utf8_lossy(&c.reason).into_owned(),
         Some(E::ApplicationClosed(_)) => "session terminée par le poste distant".into(),
         Some(E::TimedOut) => "le poste distant ne répond plus".into(),
@@ -542,7 +544,7 @@ async fn run(
     conn.close(0u32.into(), b"");
     drop(packets);
     let _ = tokio::task::spawn_blocking(move || decoder.join()).await;
-    events(Event::Closed(why));
+    events(Event::Closed { why, lost });
 }
 
 fn decode_loop(

@@ -8,15 +8,15 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use vifdesk_core::proto::{self, FileAck, FileEntry, FileList, Offer, MAX_CONTROL_MSG};
 use vifdesk_platform::files::free_space;
 
@@ -367,6 +367,7 @@ async fn store(
     let cut = "échange interrompu";
     let entries = get::<FileList>(rx, MAX_CONTROL_MSG).await.context(cut)?.map_err(told)?;
     let plan = Arc::new(Plan::new(entries, dir?)?);
+    let turn = Turn::take(plan.parked()?).await?;
     let (stage, from) = {
         let plan = plan.clone();
         tokio::task::spawn_blocking(move || Stage::open(&plan)).await??
@@ -402,7 +403,11 @@ async fn store(
         Ok(())
     };
     let net = async {
-        net.await.inspect_err(|e| {
+        let r = tokio::select! {
+            r = net => r,
+            () = turn.taken.notified() => Err(anyhow!("repris par une autre connexion")),
+        };
+        r.inspect_err(|e| {
             // Annulé par l'autre poste, et non coupé : rien à garder.
             if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::ConnectionReset) {
                 discard.store(true, Ordering::Release);
@@ -430,6 +435,45 @@ async fn store(
             Err(e) => e,
             Ok(()) => anyhow!(cut),
         }),
+    }
+}
+
+/// Réceptions en cours, par place réservée à leurs restes.
+static ACTIVE: Mutex<Option<HashMap<PathBuf, Arc<Notify>>>> = Mutex::new(None);
+
+/// Droit de recevoir une liste. Après une coupure, ce poste peut mettre plus de temps que l'autre à s'en apercevoir :
+/// le même envoi, relancé, prend alors la suite de celui qui attend encore.
+struct Turn {
+    key: PathBuf,
+    taken: Arc<Notify>,
+}
+
+impl Turn {
+    async fn take(key: PathBuf) -> Result<Self> {
+        for _ in 0..100 {
+            {
+                let mut active = ACTIVE.lock().unwrap();
+                let active = active.get_or_insert_default();
+                match active.get(&key) {
+                    Some(other) => other.notify_one(),
+                    None => {
+                        let taken = Arc::new(Notify::new());
+                        active.insert(key.clone(), taken.clone());
+                        return Ok(Self { key, taken });
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        bail!("ces fichiers sont déjà en cours de réception")
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some(active) = ACTIVE.lock().unwrap().as_mut() {
+            active.remove(&self.key);
+        }
     }
 }
 
@@ -757,6 +801,35 @@ mod tests {
         let (_, got, seen) = swap(vec![all[1].clone()], &to.0, None).await;
         assert_eq!(seen[0], 0);
         assert!(fs::read(&got.unwrap().paths[0]).unwrap() == b[1..]);
+    }
+
+    /// L'envoi est relancé alors que ce poste croit encore le premier en cours.
+    #[tokio::test]
+    async fn relance_avant_la_fin_de_la_coupure() {
+        let (from, to) = (Dir::new("de"), Dir::new("vers"));
+        let data = noise(3_000_000);
+        fs::write(from.0.join("a.bin"), &data).unwrap();
+        let all = vec![from.0.join("a.bin")];
+        let (a, b) = tokio::io::duplex(64 << 10);
+        let ((_ar, mut aw), (mut br, mut bw)) = (tokio::io::split(a), tokio::io::split(b));
+        let first = {
+            let to = to.0.clone();
+            tokio::spawn(async move { receive(&mut bw, &mut br, Ok(to), Default::default(), |_| {}).await })
+        };
+        // Le premier envoi se tait après quatre blocs.
+        let tree = walk(&all).unwrap();
+        put::<FileList>(&mut aw, &Ok(tree.entries)).await.unwrap();
+        for b in data[..4 * CHUNK].chunks(CHUNK) {
+            aw.write_all(&(CHUNK as u32).to_le_bytes()).await.unwrap();
+            aw.write_all(b).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (sent, got, seen) = swap(all, &to.0, None).await;
+        assert!(sent.is_ok() && got.is_ok());
+        assert_eq!(seen[0], 4 * CHUNK as u64);
+        assert_eq!(first.await.unwrap().unwrap_err().to_string(), "repris par une autre connexion");
+        assert_eq!(names(&to.0), ["a.bin"]);
+        assert!(fs::read(to.0.join("a.bin")).unwrap() == data);
     }
 
     #[tokio::test]

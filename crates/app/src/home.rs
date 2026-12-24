@@ -4,6 +4,7 @@ use crate::shell::{icon_rgba, View, Waker};
 use crate::theme::{self, icon};
 use anyhow::Result;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
 use vifdesk_engine::client::Target;
@@ -29,6 +30,8 @@ pub struct Home {
     rx: Receiver<HostEvent>,
     waker: Option<Waker>,
     sessions: BTreeMap<u32, String>,
+    /// Derniers fichiers reçus d'un invité : ce qui l'annonce, et l'un d'eux.
+    received: Option<(String, PathBuf)>,
     relay: Option<(bool, String)>,
     internet: Option<Hosting>,
     invite: Option<Invite>,
@@ -67,6 +70,7 @@ impl Home {
             rx,
             waker: None,
             sessions: BTreeMap::new(),
+            received: None,
             relay: None,
             internet: None,
             invite: None,
@@ -373,6 +377,28 @@ impl Home {
         }
     }
 
+    fn received(&mut self, ui: &mut egui::Ui) {
+        let Some((text, first)) = &self.received else { return };
+        let mut close = false;
+        theme::card().inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::glyph(icon::DOWNLOAD, 18.0, theme::ACCENT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = theme::icon_button(ui, icon::CLOSE, "Fermer").clicked();
+                    if theme::button(ui, icon::FOLDER, "Ouvrir le dossier").clicked() {
+                        platform::files::reveal(first);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(theme::strong(text, 14.5)).truncate());
+                    });
+                });
+            });
+        });
+        if close {
+            self.received = None;
+        }
+    }
+
     fn save(&mut self, f: impl FnOnce(&mut Config)) -> bool {
         match Config::update(f) {
             Ok(c) => {
@@ -502,6 +528,11 @@ impl View for Home {
                     // Un contrôle à distance ne doit jamais passer inaperçu.
                     win.request_user_attention(Some(winit::window::UserAttentionType::Informational));
                 }
+                HostEvent::Received { session, count, first } => {
+                    let who = self.sessions.get(&session).map_or("l'autre poste", String::as_str);
+                    let what = if count > 1 { format!("{count} fichiers reçus") } else { "1 fichier reçu".into() };
+                    self.received = Some((format!("{what} de {who}, dans Téléchargements"), first));
+                }
                 HostEvent::SessionEnded { session } => drop(self.sessions.remove(&session)),
             }
         }
@@ -523,6 +554,7 @@ impl View for Home {
             });
             ui.add_space(6.0);
             self.controlled(ui);
+            self.received(ui);
             ui.spacing_mut().item_spacing.x = 16.0;
             ui.columns(2, |c| {
                 // Marges et bord de la carte.

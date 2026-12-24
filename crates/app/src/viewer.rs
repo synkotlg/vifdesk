@@ -4,16 +4,18 @@ use crate::quad::{Placement, Quad};
 use crate::shell::{View, Waker};
 use crate::theme::{self, icon};
 use crate::keys;
+use crate::transfers::Transfers;
 use anyhow::Result;
 use egui_glow::glow;
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vifdesk_engine::client::{self, Event, RelayConfig, Session, Target, Via};
 use vifdesk_engine::config::Config;
-use vifdesk_engine::core::auth::{Credential, LoginError};
+use vifdesk_engine::core::auth::{Credential, LoginError, Secret};
 use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DeskId, DisplayInfo, MouseButton, Quality, Settings, Tool, PEN_COLOR};
 use vifdesk_engine::platform::{self, keygrab};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
@@ -21,6 +23,8 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Cursor, CustomCursor, Fullscreen, Window};
 
 enum Msg {
+    /// Fichiers choisis dans la liste du système.
+    Picked(Result<Vec<PathBuf>>),
     Connected(Box<Session>),
     /// Code que l'autre poste doit recevoir pour laisser entrer celui-ci.
     GiveCode(String),
@@ -36,11 +40,19 @@ enum Phase {
     Closed(String),
 }
 
+const KEY_V: u16 = 0x2F;
+
 /// Point de passage unique des touches, qu'elles viennent de la fenêtre ou de l'interception système.
 #[derive(Default)]
 struct Keys {
     session: Mutex<Option<Arc<Session>>>,
     held: Mutex<BTreeSet<u16>>,
+    /// Fichiers copiés sur ce poste, à envoyer à la suite d'un Ctrl+V.
+    paste: Mutex<Option<Vec<PathBuf>>>,
+    /// Le V de ce Ctrl+V est encore enfoncé : l'hôte ne doit pas le voir.
+    pasting: AtomicBool,
+    /// Touches et clics envoyés, hors Ctrl, Maj et Alt.
+    gestures: AtomicU64,
     toggle_fullscreen: AtomicBool,
     waker: Mutex<Option<Waker>>,
 }
@@ -66,11 +78,45 @@ impl Keys {
             }
             return;
         }
+        if scancode == KEY_V {
+            if self.pasting.load(Ordering::Relaxed) {
+                self.pasting.store(down, Ordering::Relaxed);
+                return;
+            }
+            // Des fichiers copiés ici n'existent pas encore là-bas : les envoyer d'abord, ils seront collés ensuite.
+            let copied = if down && any(0x1D, 0xE01D) && !any(0x38, 0xE038) { s.take_copied() } else { None };
+            if copied.is_some() {
+                self.pasting.store(true, Ordering::Relaxed);
+                *self.paste.lock().unwrap() = copied;
+                if let Some(w) = &*self.waker.lock().unwrap() {
+                    w.wake();
+                }
+                return;
+            }
+        }
+        if down && !matches!(scancode, 0x1D | 0xE01D | 0x2A | 0x36 | 0x38 | 0xE038) {
+            self.gestures.fetch_add(1, Ordering::Relaxed);
+        }
         s.send(ClientMsg::Key { scancode, down });
+    }
+
+    /// Colle à distance les fichiers qui viennent d'arriver.
+    fn paste(&self) {
+        let session = self.session.lock().unwrap();
+        let Some(s) = &*session else { return };
+        let held = self.held.lock().unwrap();
+        let ctrl = held.contains(&0x1D) || held.contains(&0xE01D);
+        for (scancode, down) in [(0x1D, true), (KEY_V, true), (KEY_V, false), (0x1D, false)] {
+            // Ctrl déjà tenu par la personne : il doit le rester.
+            if scancode == KEY_V || !ctrl {
+                s.send(ClientMsg::Key { scancode, down });
+            }
+        }
     }
 
     fn release_all(&self) {
         self.held.lock().unwrap().clear();
+        self.pasting.store(false, Ordering::Relaxed);
         if let Some(s) = &*self.session.lock().unwrap() {
             s.send(ClientMsg::ReleaseAll);
         }
@@ -94,6 +140,10 @@ pub struct Viewer {
     phase: Phase,
     password: String,
     remember: bool,
+    /// Accès accepté par l'hôte, pour se reconnecter sans rien demander.
+    secret: Option<Secret>,
+    /// Depuis quand la liaison est coupée, pendant les nouvelles tentatives.
+    lost: Option<Instant>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     waker: Option<Waker>,
@@ -117,6 +167,12 @@ pub struct Viewer {
     /// Dernier point du trait en cours.
     stroke: Option<(u16, u16)>,
     echo: VecDeque<Echo>,
+    transfers: Transfers,
+    /// Des fichiers tenus par la souris survolent la fenêtre.
+    hover: bool,
+    /// Fichiers déposés, annoncés un par un par le système.
+    dropped: Vec<PathBuf>,
+    picking: bool,
     /// La personne sur place a la main.
     local: bool,
     notice: Option<(String, Instant)>,
@@ -138,6 +194,10 @@ struct Echo {
 /// Marge ajoutée à l'aller-retour avant de retirer un segment : l'image l'a alors remplacé.
 const ECHO: Duration = Duration::from_millis(200);
 
+/// Après une coupure, temps entre deux tentatives, et temps au bout duquel il faut un clic.
+const RETRY: Duration = Duration::from_secs(3);
+const GIVE_UP: Duration = Duration::from_secs(5 * 60);
+
 /// Hauteur de la bande, en haut de la fenêtre, qui fait apparaître la barre.
 const REVEAL: f64 = 3.0;
 
@@ -156,6 +216,8 @@ impl Viewer {
             phase: Phase::Connecting,
             password: String::new(),
             remember: false,
+            secret: None,
+            lost: None,
             tx,
             rx,
             waker: None,
@@ -177,6 +239,10 @@ impl Viewer {
             tool: None,
             stroke: None,
             echo: VecDeque::new(),
+            transfers: Transfers::default(),
+            hover: false,
+            dropped: Vec::new(),
+            picking: false,
             local: false,
             notice: None,
             bar_rect: egui::Rect::NOTHING,
@@ -192,11 +258,12 @@ impl Viewer {
         matches!(self.phase, Phase::Live)
     }
 
-    fn connect(&mut self, cred: Credential) {
+    fn connect(&mut self, cred: Credential, after: Duration) {
         let Some(waker) = self.waker.clone() else { return };
         self.phase = Phase::Connecting;
         let (target, relay, me, tx) = (self.target.clone(), self.relay.clone(), self.me, self.tx.clone());
         self.rt.spawn(async move {
+            tokio::time::sleep(after).await;
             let result = async {
                 let link = client::dial(&target, &relay, me, |code| {
                     let _ = tx.send(Msg::GiveCode(code));
@@ -245,7 +312,10 @@ impl Viewer {
                         log::warn!("poste récent non enregistré : {e:#}");
                     }
                     s.send(ClientMsg::Settings(self.settings));
+                    self.transfers.resume(&s);
                     *self.keys.session.lock().unwrap() = Some(s.clone());
+                    self.secret = Some(s.secret.clone());
+                    self.lost = None;
                     self.session = Some(s);
                     self.local = false;
                     self.tool = None;
@@ -258,8 +328,15 @@ impl Viewer {
                     if ask_password {
                         // Le prochain essai s'ajouterait au mot de passe refusé.
                         self.password.clear();
+                        self.secret = None;
                     }
-                    self.phase = if ask_password { Phase::Ask { why } } else { Phase::Closed(why) };
+                    match (&self.secret, self.lost) {
+                        (Some(s), Some(since)) if since.elapsed() < GIVE_UP => self.connect(Credential::Known(s.clone()), RETRY),
+                        _ => {
+                            self.lost = None;
+                            self.phase = if ask_password { Phase::Ask { why } } else { Phase::Closed(why) };
+                        }
+                    }
                 }
                 Msg::Event(Event::Displays { list, current }) => {
                     self.displays = list;
@@ -269,20 +346,69 @@ impl Viewer {
                 Msg::Event(Event::CursorPos { x, y }) => self.remote_pointer = Some((x, y)),
                 Msg::Event(Event::LocalControl(on)) => self.local = on,
                 Msg::Event(Event::Notice(t)) => self.notice = Some((t, Instant::now())),
-                Msg::Event(Event::Closed(why)) => {
+                Msg::Event(Event::Offer(o)) => {
+                    if let Some(s) = &self.session {
+                        self.transfers.offered(s, o);
+                    }
+                }
+                Msg::Event(Event::Transfer { id, step }) => {
+                    if self.transfers.advance(id, step, self.keys.gestures.load(Ordering::Relaxed)) {
+                        self.keys.paste();
+                    }
+                }
+                Msg::Picked(files) => {
+                    self.picking = false;
+                    match files {
+                        Ok(f) => self.dropped.extend(f),
+                        Err(e) => self.notice = Some((format!("Choix de fichiers impossible : {e:#}"), Instant::now())),
+                    }
+                }
+                Msg::Event(Event::Closed { why, lost }) => {
+                    self.transfers.interrupt();
                     *self.keys.session.lock().unwrap() = None;
                     self.session = None;
                     self.phase = Phase::Closed(if why.is_empty() { "Session terminée.".into() } else { why });
+                    if let (Some(s), true) = (&self.secret, lost) {
+                        self.lost = Some(Instant::now());
+                        self.connect(Credential::Known(s.clone()), Duration::ZERO);
+                    }
                 }
                 Msg::Event(Event::Frame) => {}
             }
         }
     }
 
+    /// Envoie ce qui a été déposé, choisi ou collé.
+    fn send_files(&mut self) {
+        let Some(s) = &self.session else { return };
+        self.transfers.push(s, std::mem::take(&mut self.dropped), None);
+        if let Some(files) = self.keys.paste.lock().unwrap().take() {
+            self.transfers.push(s, files, Some(self.keys.gestures.load(Ordering::Relaxed)));
+        }
+    }
+
+    fn pick_files(&mut self) {
+        let (Some(waker), false) = (self.waker.clone(), self.picking) else { return };
+        self.picking = true;
+        self.keys.release_all();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Picked(platform::files::pick()));
+            waker.wake();
+        });
+    }
+
     fn over_bar(&self, win: &Window) -> bool {
         let k = win.scale_factor();
         let p = egui::pos2((self.pointer.0 / k) as f32, (self.pointer.1 / k) as f32);
         self.bar_shown && self.bar_rect.expand(6.0).contains(p)
+    }
+
+    /// Vrai si le pointeur est sur la barre ou sur les échanges de fichiers : ses clics ne vont pas à l'hôte.
+    fn over_ui(&self, win: &Window) -> bool {
+        let k = win.scale_factor();
+        let p = egui::pos2((self.pointer.0 / k) as f32, (self.pointer.1 / k) as f32);
+        self.over_bar(win) || self.transfers.rect.contains(p)
     }
 
     fn update_grab(&self) {
@@ -367,8 +493,18 @@ impl Viewer {
                     Phase::Connecting => {
                         ui.horizontal(|ui| {
                             ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
-                            ui.label(theme::muted("Connexion : recherche du chemin le plus rapide"));
+                            ui.label(theme::muted(match self.lost {
+                                Some(_) => "Liaison coupée. Nouvelles tentatives en cours",
+                                None => "Connexion : recherche du chemin le plus rapide",
+                            }));
                         });
+                        if self.lost.is_some() {
+                            if self.transfers.interrupted() {
+                                ui.label(theme::muted("L'échange de fichiers reprendra là où il s'est arrêté."));
+                            }
+                            ui.add_space(4.0);
+                            self.quit |= theme::button(ui, icon::CLOSE, "Fermer").clicked();
+                        }
                     }
                     Phase::Knocking { code } => {
                         ui.label("Donnez ce code à la personne devant l'autre PC :");
@@ -406,7 +542,10 @@ impl Viewer {
                         connect = (go || enter) && ready;
                     }
                     Phase::Closed(why) => {
-                        ui.label(why);
+                        ui.label(theme::sentence(why));
+                        if self.transfers.interrupted() {
+                            ui.label(theme::muted("L'échange de fichiers reprendra là où il s'est arrêté."));
+                        }
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             connect = theme::primary(ui, icon::REFRESH, "Se reconnecter").clicked();
@@ -421,18 +560,21 @@ impl Viewer {
             if self.password.is_empty() {
                 self.begin();
             } else {
-                self.connect(Credential::Password(self.password.clone()));
+                self.connect(Credential::Password(self.password.clone()), Duration::ZERO);
             }
         }
     }
 
     /// Utilise l'accès mémorisé s'il existe, sinon demande le mot de passe.
     fn begin(&mut self) {
+        if let Some(s) = &self.secret {
+            return self.connect(Credential::Known(s.clone()), Duration::ZERO);
+        }
         let known = Config::load().ok().and_then(|c| c.recent(&self.target.to_string())?.secret());
         match known {
             Some(s) => {
                 self.remember = true;
-                self.connect(Credential::Known(s));
+                self.connect(Credential::Known(s), Duration::ZERO);
             }
             None => self.phase = Phase::Ask { why: String::new() },
         }
@@ -500,6 +642,10 @@ impl Viewer {
                         s.send(ClientMsg::ClearDrawing);
                     }
                     gap(ui);
+                    let tip = format!("Envoie des fichiers à {}. Les glisser dans la fenêtre marche aussi, comme les copier ici puis Ctrl+V.", s.host_name);
+                    if theme::tool(ui, icon::UPLOAD, "Fichiers", wide, false, &tip).clicked() {
+                        self.pick_files();
+                    }
                     let tip = "Ouvre le gestionnaire des tâches distant (Ctrl+Maj+Échap)";
                     if theme::tool(ui, icon::TASKS, "Gestionnaire des tâches", false, false, tip).clicked() {
                         for (scancode, down) in [(0x1D, true), (0x2A, true), (1, true), (1, false), (0x2A, false), (0x1D, false)] {
@@ -555,7 +701,7 @@ impl Viewer {
     }
 
     fn sync_cursor(&self, win: &Window) {
-        if !self.live() || self.over_bar(win) {
+        if !self.live() || self.over_ui(win) {
             win.set_cursor_visible(true);
             win.set_cursor(winit::window::CursorIcon::Default);
             return;
@@ -588,6 +734,10 @@ fn notice(ui: &mut egui::Ui, glyph: &str, color: egui::Color32, text: &str) {
     theme::floating(color).inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(theme::glyph(glyph, 18.0, color));
+            // Mis en lignes d'après la fenêtre : la zone flottante, elle, garderait la largeur du message précédent.
+            let width = (ui.ctx().content_rect().width() - 100.0).max(120.0);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let text = ui.painter().layout(text.into(), font, ui.visuals().text_color(), width);
             ui.label(text);
         });
     });
@@ -612,6 +762,11 @@ impl View for Viewer {
         self.begin();
     }
 
+    /// Fenêtre réduite, rien n'est dessiné, mais les échanges de fichiers et la reconnexion continuent.
+    fn woken(&mut self) {
+        self.drain();
+    }
+
     fn event(&mut self, ev: &WindowEvent, win: &Window) -> bool {
         if let WindowEvent::Focused(f) = ev {
             self.focused = *f;
@@ -631,10 +786,18 @@ impl View for Viewer {
             return false;
         }
         match ev {
+            WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled | WindowEvent::DroppedFile(_) => {
+                self.hover = matches!(ev, WindowEvent::HoveredFile(_));
+                if let WindowEvent::DroppedFile(p) = ev {
+                    self.dropped.push(p.clone());
+                }
+                win.request_redraw();
+                true
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                let was = self.over_bar(win);
+                let was = self.over_ui(win);
                 self.pointer = (position.x, position.y);
-                let is = self.over_bar(win);
+                let is = self.over_ui(win);
                 if let Some(tool) = self.tool {
                     if self.stroke.is_some() {
                         self.draw_to_pointer(tool, false);
@@ -668,7 +831,7 @@ impl View for Viewer {
             WindowEvent::MouseInput { state, button: b, .. } => {
                 let Some(b) = button(*b) else { return true };
                 let down = *state == ElementState::Pressed;
-                if down && self.over_bar(win) {
+                if down && self.over_ui(win) {
                     return false;
                 }
                 if let Some(tool) = self.tool {
@@ -688,12 +851,13 @@ impl View for Viewer {
                 self.buttons.retain(|o| *o != b);
                 if down {
                     self.buttons.push(b);
+                    self.keys.gestures.fetch_add(1, Ordering::Relaxed);
                 }
                 self.send(ClientMsg::MouseButton { button: b, down });
                 true
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.over_bar(win) {
+                if self.over_ui(win) {
                     return false;
                 }
                 let (x, y) = match delta {
@@ -727,7 +891,16 @@ impl View for Viewer {
             }
             return self.dialog(ui);
         }
+        self.send_files();
         self.bar(ui, win);
+        if let Some(s) = self.session.clone() {
+            self.transfers.ui(ui, &s, self.bar_shown);
+            if self.hover {
+                egui::Area::new(egui::Id::unique("depot")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+                    notice(ui, icon::UPLOAD, theme::ACCENT, &format!("Déposer pour envoyer à {}", s.host_name));
+                });
+            }
+        }
         if self.show_stats {
             self.stats(ui);
         }
@@ -741,8 +914,12 @@ impl View for Viewer {
             p.circle_stroke(at, 7.0, egui::Stroke::new(3.0, theme::BG));
             p.circle_stroke(at, 7.0, egui::Stroke::new(1.5, theme::ACCENT));
         }
-        // Au-dessus des mesures quand elles sont affichées.
-        let low = if self.show_stats { -70.0 } else { -24.0 };
+        // Au-dessus des mesures et des échanges de fichiers quand ils sont affichés.
+        let mut low: f32 = if self.show_stats { -70.0 } else { -24.0 };
+        if self.transfers.rect.is_positive() {
+            let height = ui.ctx().content_rect().height();
+            low = low.min(self.transfers.rect.top() - height - 10.0).max(-0.75 * height);
+        }
         if self.local {
             egui::Area::new(egui::Id::unique("main")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, low]).show(ui.ctx(), |ui| {
                 let text = "La personne sur place a la main. Vous la retrouvez 3 s après son dernier geste.";

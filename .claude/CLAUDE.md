@@ -1,6 +1,6 @@
 # Vifdesk
 
-Contrôle à distance (écran, souris, clavier, presse-papiers) en Rust, pour Windows et Linux X11.
+Contrôle à distance (écran, souris, clavier, presse-papiers, fichiers) en Rust, pour Windows et Linux X11.
 Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk.
 
 ## Règles du projet
@@ -17,12 +17,15 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `rescue.rs` : morceaux de secours (Reed-Solomon) envoyés en datagrammes, pour les images et les commandes du client.
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
   `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
+  `files.rs` : dossier de réception, choix de fichiers, espace libre. `clipboard.rs` : texte ou fichiers copiés.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
   `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut. `stun.rs` : adresse
   Internet du poste, demandée à l'extérieur seulement quand la box ne la donne pas ou pour une invitation.
   `door.rs` : codes d'invitation, connexion directe sans rien ouvrir sur la box (les deux postes s'écrivent en même temps).
+  `files.rs` : envoi et réception de fichiers, reprise après coupure. `clip.rs` : surveillance du presse-papiers.
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
+  `transfers.rs` : cartes des échanges de fichiers dans la visionneuse.
   `theme.rs` : couleurs, polices, icônes et composants. `home.rs` et `viewer.rs` n'utilisent que ces composants,
   sans couleur ni taille de bouton en dur.
 - `scripts/polices.sh` : refait les polices réduites de `crates/app/assets/polices` (voir son `LISEZMOI.md`).
@@ -37,6 +40,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - Essai réel sans interface et Windows : voir `.claude/skills/`.
 
 `VIFDESK_DIR` change le dossier de réglages (indispensable pour lancer deux postes sur une machine).
+`VIFDESK_RECUS` change le dossier où arrivent les fichiers.
 `VIFDESK_GDI=1` force la capture GDI sous Windows. `VIFDESK_SANS_PRIORITE=1` y désactive `platform::Boost`,
 pour mesurer ce qu'il apporte.
 
@@ -54,6 +58,15 @@ pour mesurer ce qu'il apporte.
   jamais par un nouvel encodeur : chaque nouveau flux coûte une image complète.
 - Secours : un seul flux protégé par sens (`rescue::Tx` et `Rx`), car les datagrammes ne disent pas le leur. Un petit message
   part 4 ms avant son secours, sinon les deux sont dans le même paquet et se perdent ensemble.
+- Contrôle de congestion : ne juger une réduction inutile que si le débit a baissé avec elle. Sur le seul trajet, un départ
+  trop rapide passait pour un allongement étranger, et l'image prenait 50 ms de retard pendant une récupération.
+- Fichiers : un flux QUIC par échange, moins prioritaire que l'image, et un seul à la fois, sinon leurs fenêtres prennent
+  toute la mémoire de la connexion et l'image attend. Mesurer l'image pendant un transfert dans les deux sens.
+- Fichiers reçus : écrits dans « Vifdesk en cours », rangés à la fin, sans jamais écraser. Une coupure garde le dossier
+  sous un nom tiré de la liste ; une annulation l'efface. `Turn` donne la main au même envoi relancé, car l'hôte peut
+  s'apercevoir de la coupure après le client.
+- Débit de fichiers : mesurer dans `/dev/shm`. Un disque lent fait croire à une régression du réseau.
+- `arboard` ne vide pas le presse-papiers de Windows avant d'y mettre des fichiers : garder `set_files`.
 - `Rate::ceiling` retient le débit qui a saturé la liaison. Sans lui, le débit remonte jusqu'à la saturer de nouveau
   toutes les quelques secondes, avec un arrêt visible à chaque fois.
 - Liaison saturée : l'encodeur garde une seconde le souvenir de l'attente (`Encoder::wait`). Sans lui,
@@ -95,5 +108,5 @@ pour mesurer ce qu'il apporte.
 ## Limites assumées
 
 Un programme du poste contrôlé qui simule des clics (AutoHotkey) compte comme la personne sur place.
-IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de son ni de transfert de fichiers. Sous
+IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de son ni d'image dans le presse-papiers. Sous
 Windows, l'écran UAC et l'écran de connexion demanderaient un service système.

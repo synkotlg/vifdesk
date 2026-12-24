@@ -6,6 +6,7 @@ mod keys;
 mod quad;
 mod shell;
 mod theme;
+mod transfers;
 mod viewer;
 
 use anyhow::{bail, ensure, Context, Result};

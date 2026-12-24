@@ -6,8 +6,9 @@
 //! l'allongement du trajet, c'est-à-dire une file d'attente qui se forme ; les pertes ne comptent que si
 //! elles sont nombreuses.
 //!
-//! Un trajet qui s'allonge peut aussi venir du Wi-Fi ou du trafic d'un autre. On vérifie donc qu'une
-//! réduction raccourcit le trajet ; sinon elle est annulée, et cet allongement devient toléré.
+//! Un trajet qui s'allonge peut aussi venir du Wi-Fi ou du trafic d'un autre. On vérifie donc l'effet de
+//! chaque réduction : si le trajet reste aussi long et que le débit baisse, elle n'a servi à rien. Elle est
+//! alors annulée, et cet allongement devient toléré. Si le débit ne baisse pas, la file était bien la nôtre.
 
 use quinn::congestion::{Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
@@ -48,7 +49,24 @@ struct Round {
 struct Trial {
     window: u64,
     trip: Duration,
+    /// Octets reçus par seconde avant la réduction.
+    rate: f64,
     ratio: f64,
+}
+
+/// Tours chargés en cours d'observation.
+#[derive(Clone)]
+struct Watch {
+    shortest: Duration,
+    rounds: u8,
+    acked: u64,
+    since: Instant,
+}
+
+impl Watch {
+    fn new(since: Instant) -> Self {
+        Self { shortest: Duration::MAX, rounds: 0, acked: 0, since }
+    }
 }
 
 #[derive(Clone)]
@@ -62,8 +80,7 @@ struct Calm {
     base_since: Instant,
     round_since: Instant,
     round: Round,
-    /// Plus court trajet des derniers tours chargés, et leur nombre.
-    recent: (Duration, u8),
+    recent: Watch,
     trial: Option<Trial>,
     /// Allongement reconnu comme étranger à notre envoi.
     slack: Duration,
@@ -81,7 +98,7 @@ impl Calm {
             base_since: now,
             round_since: now,
             round: Round::default(),
-            recent: (Duration::MAX, 0),
+            recent: Watch::new(now),
             trial: None,
             slack: Duration::ZERO,
             seen: (0.0, 0.0),
@@ -97,33 +114,36 @@ impl Calm {
     }
 
     /// Ajuste la fenêtre après un tour chargé, d'après son plus court trajet.
-    fn judge(&mut self, trip: Duration, base: Duration) {
+    fn judge(&mut self, now: Instant, trip: Duration, base: Duration) {
         let wanted = base + Duration::from_millis(12).max(base / 4).max(self.slack);
         if self.start && trip > wanted {
             self.start = false;
         }
-        self.recent = (self.recent.0.min(trip), self.recent.1 + 1);
-        let (best, rounds) = self.recent;
+        self.recent.shortest = self.recent.shortest.min(trip);
+        self.recent.rounds += 1;
+        let (best, rounds) = (self.recent.shortest, self.recent.rounds);
+        let rate = self.recent.acked as f64 / (now - self.recent.since).as_secs_f64().max(1e-6);
         if let Some(t) = &self.trial {
             if rounds >= ROUNDS {
-                // Une file d'attente à nous aurait raccourci d'autant que la fenêtre.
-                if best > t.trip.mul_f64((1.0 + t.ratio) / 2.0) {
+                // Une file d'attente à nous aurait raccourci d'autant que la fenêtre, sans perte de débit.
+                let half = (1.0 + t.ratio) / 2.0;
+                if best > t.trip.mul_f64(half) && rate < t.rate * (1.0 + half) / 2.0 {
                     self.window = t.window;
                     self.slack = best.saturating_sub(base).min(MAX_SLACK);
                 }
                 self.trial = None;
-                self.recent = (Duration::MAX, 0);
+                self.recent = Watch::new(now);
             }
         } else if best <= wanted {
             self.window += if self.start { self.window } else { (self.window / 10).max(2 * self.mtu) };
             if rounds >= ROUNDS {
-                self.recent = (Duration::MAX, 0);
+                self.recent = Watch::new(now);
             }
         } else if rounds >= ROUNDS {
             let ratio = (wanted.as_secs_f64() / best.as_secs_f64()).max(0.6);
-            self.trial = Some(Trial { window: self.window, trip: best, ratio });
+            self.trial = Some(Trial { window: self.window, trip: best, rate, ratio });
             self.window = (self.window as f64 * ratio) as u64;
-            self.recent = (Duration::MAX, 0);
+            self.recent = Watch::new(now);
         }
     }
 
@@ -136,6 +156,7 @@ impl Calm {
         let refresh = now - self.base_since > MEMORY;
         self.seen = (self.seen.0 * 0.85 + r.acked as f64, self.seen.1 * 0.85 + r.lost as f64);
         let loss = self.seen.1 / (self.seen.0 + self.seen.1).max(1.0);
+        self.recent.acked += r.acked;
         // La fenêtre ne se juge que si elle sert vraiment.
         let used = (r.acked + r.lost) * 2 >= self.window;
         if r.lost > 2 * self.mtu && loss > LOSS_LIMIT {
@@ -145,9 +166,9 @@ impl Calm {
             self.seen = (0.0, 0.0);
             self.start = false;
             self.trial = None;
-            self.recent = (Duration::MAX, 0);
+            self.recent = Watch::new(now);
         } else if let (Some(s), Some(base), true) = (r.shortest, self.shortest(), used && r.packets >= 8) {
-            self.judge(s, base);
+            self.judge(now, s, base);
         }
         if refresh {
             // Une file d'attente permanente finirait par passer pour le trajet normal : on la vide un instant.
@@ -214,14 +235,20 @@ mod tests {
     use super::*;
 
     /// Fait passer `rounds` tours sur une liaison de `mbps` et `base` ms, avec une part de pertes
-    /// régulières et une gigue de 0 à `jitter` ms.
+    /// régulières et une gigue de 0 à `jitter` ms. La box garde `BUFFER` secondes d'attente et jette le reste.
+    /// La file se remplit et se vide avec un tour de retard sur la fenêtre.
+    const BUFFER: f64 = 0.1;
+
     fn run(c: &mut Calm, now: &mut Instant, rounds: usize, [mbps, base, loss, jitter]: [f64; 4]) {
         let rate = mbps * 1e6 / 8.0;
         let (mut debt, mut seed) = (0.0, 7u64);
+        let mut before = c.window;
         for _ in 0..rounds {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let packets = (c.window / 1200).max(1);
-            let queue = (c.window as f64 / rate - base / 1000.0).max(0.0);
+            // Ce qui arrive pendant ce tour est parti pendant le précédent.
+            let packets = (before / 1200).max(1);
+            let queue = (before as f64 / rate - base / 1000.0).clamp(0.0, BUFFER);
+            before = c.window;
             let shake = jitter / 1000.0 * (seed >> 40) as f64 / (1u64 << 24) as f64;
             let trip = Duration::from_secs_f64(base / 1000.0 + queue + shake);
             *now += trip;
@@ -269,6 +296,22 @@ mod tests {
             worst = worst.max(trip);
         }
         assert!(worst < 80.0, "{worst} ms");
+    }
+
+    /// Envoi d'un gros fichier : la fenêtre vient de doubler, et le premier trajet observé date d'avant que la file
+    /// soit pleine. L'attente qui suit ne doit pas passer pour celle d'un autre.
+    #[test]
+    fn un_depart_trop_rapide_se_corrige() {
+        const LINK: [f64; 4] = [100.0, 20.0, 0.003, 4.0];
+        for window in [800_000, 1_050_000, 1_400_000] {
+            let (mut c, mut now) = start(20);
+            c.window = 450_000;
+            run(&mut c, &mut now, 1, LINK);
+            c.window = window;
+            run(&mut c, &mut now, 20, LINK);
+            // 100 Mb/s pendant 20 ms font 250 Ko.
+            assert!((250_000..600_000).contains(&c.window), "{window} : {}, {:?}", c.window, c.slack);
+        }
     }
 
     #[test]

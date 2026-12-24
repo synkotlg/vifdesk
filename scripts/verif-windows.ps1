@@ -158,6 +158,65 @@ Partage 'dxgi' $false
 Partage 'gdi' $true
 $env:VIFDESK_GDI = $null
 
+# Fichiers dans les deux sens. L'hôte et le client partagent ici le même presse-papiers ; c'est Windows lui-même
+# qui colle ce que l'hôte vient de recevoir.
+"`n== fichiers"
+$source = "$tmp/source"; $recus = "$tmp/recus"; $colle = "$tmp/colle"
+Remove-Item $source, $recus, $colle -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force "$source/Dossier été/vide", "$recus/hote", "$recus/client", $colle | Out-Null
+$source = (Resolve-Path $source).Path; $colle = (Resolve-Path $colle).Path
+$alea = New-Object byte[] 64MB; (New-Object Random 1).NextBytes($alea)
+$g = [IO.File]::Create("$source/gros fichier.bin"); 1..16 | ForEach-Object { $g.Write($alea, 0, $alea.Length) }; $g.Close()
+[IO.File]::WriteAllText("$source/Dossier été/note.txt", 'bonjour')
+$empreinte = (Get-FileHash "$source/gros fichier.bin").Hash
+function Conforme($dossier) {
+    (Test-Path "$dossier/gros fichier.bin") -and (Get-FileHash "$dossier/gros fichier.bin").Hash -eq $empreinte -and
+        (Get-Content "$dossier/Dossier été/note.txt") -eq 'bonjour' -and (Test-Path "$dossier/Dossier été/vide")
+}
+function Echange($nom, $actions, $port = 47216, $duree = 0) {
+    [IO.File]::WriteAllLines("$tmp/fichiers-$nom.actions", [string[]]$actions)
+    $env:VIFDESK_DIR = "$tmp/client"; $env:VIFDESK_RECUS = "$recus/client"
+    $c = Start-Process "$bin/examples/sonde.exe" "client 127.0.0.1:$port essai-local $duree" -PassThru -NoNewWindow `
+        -RedirectStandardInput "$tmp/fichiers-$nom.actions" -RedirectStandardOutput "$out/fichiers-$nom.txt" -RedirectStandardError "$out/fichiers-$nom.log"
+    [void]$c.WaitForExit(120000)
+    if (-not $c.HasExited) { $c.Kill() }
+    Get-Content "$out/fichiers-$nom.txt", "$out/fichiers-$nom.log" | ForEach-Object { "    $_" }
+}
+$env:VIFDESK_DIR = "$tmp/hote"; $env:VIFDESK_RECUS = "$recus/hote"
+$h = Start-Process "$bin/examples/sonde.exe" "hote essai-local 47216" -PassThru -NoNewWindow `
+    -RedirectStandardOutput "$out/fichiers-hote.txt" -RedirectStandardError "$out/fichiers-hote.log"
+Start-Sleep 1
+[Windows.Forms.Clipboard]::SetText('ancien texte')
+Echange 'envoi' @('wait 500', "envoie $source\gros fichier.bin|$source\Dossier été", 'wait 500')
+Verifier (Conforme "$recus/hote") "envoi : fichiers identiques chez l'hôte"
+$liste = @([Windows.Forms.Clipboard]::GetFileDropList())
+Verifier ($liste.Count -eq 2 -and -not [Windows.Forms.Clipboard]::ContainsText()) "presse-papiers : $($liste -join ', ')"
+(New-Object -ComObject Shell.Application).NameSpace($colle).Self.InvokeVerb('paste')
+for ($i = 0; $i -lt 40 -and (Test-Path "$recus/hote/gros fichier.bin"); $i++) { Start-Sleep -Milliseconds 250 }
+Start-Sleep 1
+Verifier (Conforme $colle) "Windows colle les fichiers reçus"
+Verifier (-not (Test-Path "$recus/hote/gros fichier.bin")) "ils sont déplacés, sans seconde copie"
+$copies = New-Object Collections.Specialized.StringCollection
+[void]$copies.Add("$source\gros fichier.bin"); [void]$copies.Add("$source\Dossier été")
+[Windows.Forms.Clipboard]::SetFileDropList($copies)
+$h.Kill(); Start-Sleep 1
+$env:VIFDESK_DIR = "$tmp/hote"; $env:VIFDESK_RECUS = "$recus/hote"
+$h = Start-Process "$bin/examples/sonde.exe" "hote essai-local 47216" -PassThru -NoNewWindow `
+    -RedirectStandardOutput "$out/fichiers-hote-2.txt" -RedirectStandardError "$out/fichiers-hote-2.log"
+Start-Sleep 1
+Echange 'recup' @('wait 800', 'recupere 1', 'wait 500')
+Verifier (Conforme "$recus/client") "récupération : fichiers identiques chez le client"
+# Indicatif : la vidéo pendant une grosse récupération, à travers une fibre à 100 Mb/s.
+[Windows.Forms.Clipboard]::SetFileDropList($copies)
+$p = Start-Process "$bin/examples/lien.exe" "47217 127.0.0.1:47216 10 3 0.3 100 100 100" -PassThru -WindowStyle Hidden
+$v = Start-Process "$bin/examples/mire.exe" "960 600 60 20 video" -PassThru -WindowStyle Hidden
+Start-Sleep 1
+Echange 'video' @('wait 800', 'recupere+ 1', 'wait 2500') 47217 4
+foreach ($p in $h, $p, $v) { if (-not $p.HasExited) { $p.Kill() } }
+Get-Content "$out/fichiers-hote.log", "$out/fichiers-hote-2.log" | ForEach-Object { "    $_" }
+$env:VIFDESK_RECUS = $null
+Remove-Item $source, $recus, $colle -Recurse -Force -ErrorAction SilentlyContinue
+
 # Adresse Internet demandée à un vrai serveur public. Indicatif : dépend d'un service extérieur.
 "`n== adresse Internet"
 $r = & "$bin/examples/sonde.exe" adresse 2>$null

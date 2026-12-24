@@ -941,7 +941,15 @@ mod tests {
         for name in ["Vifdesk interrompu 0123456789abcdef", "Vifdesk en cours 01234567", "Vifdesk interrompu notes", "Vifdesk en cours 89abcdef"] {
             fs::create_dir(d.0.join(name)).unwrap();
             if !name.ends_with("89abcdef") || name.contains("interrompu") {
-                File::open(d.0.join(name)).unwrap().set_modified(old).unwrap();
+                let mut open = File::options();
+                open.read(true);
+                // Windows n'ouvre un dossier, et n'en change la date, que si on le demande explicitement.
+                #[cfg(windows)]
+                std::os::windows::fs::OpenOptionsExt::custom_flags(
+                    std::os::windows::fs::OpenOptionsExt::access_mode(&mut open, 0x100),
+                    0x0200_0000,
+                );
+                open.open(d.0.join(name)).unwrap().set_modified(old).unwrap();
             }
         }
         sweep(&d.0);

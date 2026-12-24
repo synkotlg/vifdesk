@@ -1,10 +1,10 @@
 //! Simulateur de liaison : fait passer l'UDP entre un client et un hôte avec délai, gigue, pertes et débit
 //! limité. Fonctionne partout, sans droits particuliers.
 //!
-//!   lien PORT CIBLE DELAI_MS GIGUE_MS PERTE_POURCENT DEBIT_MBPS TAMPON_MS
+//!   lien PORT CIBLE DELAI_MS GIGUE_MS PERTE_POURCENT DEBIT_MBPS TAMPON_MS [DEBIT_CLIENT_MBPS]
 //!
-//! Le délai est celui d'un sens ; un débit nul n'impose pas de limite. Le débit ne vaut que pour le sens
-//! hôte vers client, comme l'envoi d'une box. Le tampon est la file d'attente de la box, en durée.
+//! Le délai est celui d'un sens ; un débit nul n'impose pas de limite. Le débit vaut pour le sens
+//! hôte vers client, comme l'envoi d'une box ; celui de l'autre sens est facultatif. Le tampon est la file d'attente de la box, en durée.
 
 use anyhow::Result;
 use std::net::{SocketAddr, UdpSocket};
@@ -71,11 +71,11 @@ fn open(port: u16) -> Result<UdpSocket> {
 
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    anyhow::ensure!(a.len() == 7, "usage : voir l'en-tête du fichier");
+    anyhow::ensure!(matches!(a.len(), 7 | 8), "usage : voir l'en-tête du fichier");
     let f = |i: usize| a[i].parse::<f64>();
     let target: SocketAddr = a[1].parse()?;
     let down = Path { delay: f(2)?, jitter: f(3)?, loss: f(4)?, mbps: f(5)?, buffer: f(6)? };
-    let up = Path { mbps: 0.0, ..down };
+    let up = Path { mbps: if a.len() == 8 { f(7)? } else { 0.0 }, ..down };
     let (front, back) = (Arc::new(open(a[0].parse()?)?), Arc::new(open(0)?));
     let client = Arc::new(Mutex::new(None::<SocketAddr>));
     let (to_host, host_rx) = channel();

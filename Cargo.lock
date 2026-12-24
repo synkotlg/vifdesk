@@ -3553,10 +3553,12 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "tokio",
  "vifdesk-core",
  "vifdesk-platform",
+ "zstd",
 ]
 
 [[package]]

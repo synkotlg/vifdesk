@@ -15,6 +15,7 @@ mod imp;
 
 pub mod board;
 pub mod clipboard;
+pub mod files;
 // Employé sous Windows ; compilé et testé partout.
 #[cfg(any(windows, test))]
 mod firewall;

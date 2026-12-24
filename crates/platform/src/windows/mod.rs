@@ -471,6 +471,57 @@ impl ClipboardWatch {
     }
 }
 
+/// Place des fichiers dans le presse-papiers, à déplacer plutôt qu'à copier : ils viennent d'être reçus, et une seconde
+/// copie de plusieurs gigaoctets ne servirait à rien.
+pub fn set_files(paths: &[std::path::PathBuf]) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_MOVE};
+
+    /// # Safety
+    /// Le presse-papiers doit être ouvert par ce thread.
+    unsafe fn put(format: u32, data: &[u8]) -> Result<()> {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
+        let to = GlobalLock(mem) as *mut u8;
+        anyhow::ensure!(!to.is_null(), "mémoire indisponible");
+        std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+        let _ = GlobalUnlock(mem);
+        // Le système devient propriétaire de cette mémoire.
+        SetClipboardData(format, Some(HANDLE(mem.0)))?;
+        Ok(())
+    }
+
+    // Structure DROPFILES : place des noms, puis, en dernier, le choix de l'UTF-16.
+    let mut drop: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+    for p in paths {
+        drop.extend(p.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    drop.extend([0, 0]);
+
+    // Un autre programme peut tenir le presse-papiers un court instant.
+    let mut tries = 0;
+    // SAFETY: ouvert puis refermé ici ; les données copiées par `put` ont la taille de leur bloc.
+    unsafe {
+        while let Err(e) = OpenClipboard(None) {
+            tries += 1;
+            if tries == 20 {
+                return Err(e.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let r = (|| {
+            EmptyClipboard()?;
+            put(CF_HDROP.0 as u32, &drop)?;
+            let effect = RegisterClipboardFormatW(windows::core::w!("Preferred DropEffect"));
+            put(effect, &DROPEFFECT_MOVE.0.to_le_bytes())
+        })();
+        let _ = CloseClipboard();
+        r
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 
 type KeyHandler = Box<dyn Fn(u16, bool) + Send>;

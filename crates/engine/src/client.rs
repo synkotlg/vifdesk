@@ -1,20 +1,26 @@
 //! Côté poste qui prend le contrôle.
 
+use crate::clip::{Clip, Item};
+use crate::files::{self, Progress, Summary};
 use crate::{clip, discovery, door, rendezvous};
 use anyhow::{anyhow, bail, ensure, Result};
+use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinSet;
 use vifdesk_core::auth::{self, Credential, LoginError, Secret};
 use vifdesk_core::codec::{Decoder, Rect};
 use vifdesk_core::proto::{
-    self, ClientMsg, CursorShape, DeskId, DisplayInfo, HostMsg, HOST_PORT, MAX_CLIPBOARD, MAX_CONTROL_MSG, MAX_VIDEO_MSG,
+    self, ClientMsg, CursorShape, DeskId, DisplayInfo, FileAsk, HostMsg, Offer, HOST_PORT, MAX_CLIPBOARD, MAX_CONTROL_MSG, MAX_VIDEO_MSG,
 };
 use vifdesk_core::quic::{self, Bound};
 use vifdesk_core::quinn::{Connection, RecvStream, SendStream};
 use vifdesk_core::rescue;
+use vifdesk_platform::files::downloads;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -217,8 +223,105 @@ pub enum Event {
     /// La personne sur place a pris la main, ou l'a rendue.
     LocalControl(bool),
     Notice(String),
+    /// Fichiers copiés sur l'hôte, à demander par [`Session::pull`]. `None` : ils n'y sont plus.
+    Offer(Option<Offer>),
+    /// Avancée d'un échange lancé par [`Session::push`] ou [`Session::pull`].
+    Transfer { id: u32, step: Step },
     /// Fin de session, avec la raison à montrer.
     Closed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Un autre échange se termine d'abord.
+    Waiting,
+    Running(Progress),
+    Done(Summary),
+    Cancelled,
+    /// La liaison a coupé : le même échange, relancé, reprendra là où il en était.
+    Interrupted,
+    Failed(String),
+}
+
+enum What {
+    Push(Vec<PathBuf>),
+    Pull(u32),
+}
+
+/// Échanges de fichiers d'une session, l'un après l'autre : à plusieurs, ils iraient moins vite et occuperaient les
+/// tampons réservés à l'image.
+struct Transfers {
+    conn: Connection,
+    events: Events,
+    clip: Clip,
+    turn: Semaphore,
+    stops: Mutex<HashMap<u32, oneshot::Sender<()>>>,
+}
+
+impl Transfers {
+    async fn run(self: Arc<Self>, id: u32, what: What, stop: oneshot::Receiver<()>) {
+        let tell = |step| (self.events)(Event::Transfer { id, step });
+        let discard = Arc::new(AtomicBool::new(false));
+        let work = async {
+            let _turn = match self.turn.try_acquire() {
+                Ok(t) => t,
+                Err(_) => {
+                    tell(Step::Waiting);
+                    self.turn.acquire().await?
+                }
+            };
+            let (mut tx, mut rx) = self.conn.open_bi().await?;
+            let _ = tx.set_priority(files::PRIORITY);
+            let show = |p| tell(Step::Running(p));
+            let mut cancel = Cancel(&mut tx, &mut rx, true);
+            let (tx, rx) = (&mut *cancel.0, &mut *cancel.1);
+            let done = match what {
+                What::Push(paths) => {
+                    files::put(tx, &FileAsk::Push).await?;
+                    files::send(tx, rx, paths, show).await?
+                }
+                What::Pull(offer) => {
+                    files::put(tx, &FileAsk::Pull { offer }).await?;
+                    let s = files::receive(tx, rx, downloads(), discard.clone(), show).await?;
+                    files::done(tx).await?;
+                    self.clip.files(s.paths.clone()).await;
+                    s
+                }
+            };
+            cancel.2 = false;
+            let _ = cancel.0.finish();
+            Ok::<_, anyhow::Error>(done)
+        };
+        let stopped = async {
+            if stop.await.is_err() {
+                // La session se ferme : l'échange s'arrête de lui-même, comme après une coupure.
+                std::future::pending::<()>().await;
+            }
+            discard.store(true, Ordering::Release);
+        };
+        let step = tokio::select! {
+            r = work => match r {
+                Ok(s) => Step::Done(s),
+                Err(_) if self.conn.close_reason().is_some() => Step::Interrupted,
+                Err(e) => Step::Failed(format!("{e:#}")),
+            },
+            () = stopped => Step::Cancelled,
+        };
+        self.stops.lock().unwrap().remove(&id);
+        tell(step);
+    }
+}
+
+/// Un échange abandonné le dit à l'autre poste, qui efface alors ce qu'il a reçu.
+struct Cancel<'a>(&'a mut SendStream, &'a mut RecvStream, bool);
+
+impl Drop for Cancel<'_> {
+    fn drop(&mut self) {
+        if self.2 {
+            let _ = self.0.reset(1u32.into());
+            let _ = self.1.stop(1u32.into());
+        }
+    }
 }
 
 /// Session authentifiée. Se ferme quand la valeur est abandonnée.
@@ -231,10 +334,44 @@ pub struct Session {
     conn: Connection,
     tx: mpsc::UnboundedSender<ClientMsg>,
     screen: Arc<Mutex<Screen>>,
+    transfers: Arc<Transfers>,
+    next: AtomicU32,
+    /// Derniers fichiers copiés sur ce poste, tant que rien d'autre n'a été copié d'un côté ou de l'autre.
+    copied: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    rt: tokio::runtime::Handle,
     _net: Arc<Bound>,
 }
 
 impl Session {
+    /// Envoie des fichiers dans le dossier de réception de l'hôte, prêts à y être collés. Rend le numéro de l'échange.
+    pub fn push(&self, paths: Vec<PathBuf>) -> u32 {
+        self.transfer(What::Push(paths))
+    }
+
+    /// Récupère les fichiers d'une [`Offer`] dans le dossier de réception de ce poste, prêts à être collés.
+    pub fn pull(&self, offer: u32) -> u32 {
+        self.transfer(What::Pull(offer))
+    }
+
+    fn transfer(&self, what: What) -> u32 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, stop) = oneshot::channel();
+        self.transfers.stops.lock().unwrap().insert(id, tx);
+        self.rt.spawn(self.transfers.clone().run(id, what, stop));
+        id
+    }
+
+    pub fn cancel(&self, id: u32) {
+        if let Some(stop) = self.transfers.stops.lock().unwrap().remove(&id) {
+            let _ = stop.send(());
+        }
+    }
+
+    /// Fichiers copiés sur ce poste et pas encore envoyés. Ne les rend qu'une fois.
+    pub fn take_copied(&self) -> Option<Vec<PathBuf>> {
+        self.copied.lock().unwrap().take()
+    }
+
     pub fn send(&self, m: ClientMsg) {
         let _ = self.tx.send(m);
     }
@@ -269,13 +406,49 @@ impl Link {
         let dec = Decoder::new()?;
         let screen =
             Arc::new(Mutex::new(Screen { dec, dirty: Vec::new(), resized: false, stats: ScreenStats::default() }));
-        tokio::spawn(run(self.conn.clone(), tx, rx, out.clone(), out_rx, screen.clone(), events));
-        Ok(Session { host_name, secret, via: self.via, addr: self.addr, conn: self.conn, tx: out, screen, _net: self._net })
+        let copied = Arc::new(Mutex::new(None));
+        let clip = {
+            let (out, copied) = (out.downgrade(), copied.clone());
+            clip::spawn(move |i| {
+                let (files, text) = match i {
+                    Item::Files(f) => (Some(f), None),
+                    Item::Text(t) => (None, Some(t)),
+                    Item::Other => (None, None),
+                };
+                *copied.lock().unwrap() = files;
+                if let (Some(t), Some(out)) = (text, out.upgrade()) {
+                    let _ = out.send(ClientMsg::Clipboard(t));
+                }
+            })
+        };
+        let transfers = Arc::new(Transfers {
+            conn: self.conn.clone(),
+            events: events.clone(),
+            clip: clip.clone(),
+            turn: Semaphore::new(1),
+            stops: Default::default(),
+        });
+        tokio::spawn(run(self.conn.clone(), tx, rx, out.clone(), out_rx, screen.clone(), events, clip, copied.clone()));
+        Ok(Session {
+            host_name,
+            secret,
+            via: self.via,
+            addr: self.addr,
+            conn: self.conn,
+            tx: out,
+            screen,
+            transfers,
+            next: AtomicU32::new(1),
+            copied,
+            rt: tokio::runtime::Handle::current(),
+            _net: self._net,
+        })
     }
 }
 
 type Events = Arc<dyn Fn(Event) + Send + Sync>;
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     conn: Connection,
     _login: SendStream,
@@ -284,6 +457,8 @@ async fn run(
     mut out_rx: mpsc::UnboundedReceiver<ClientMsg>,
     screen: Arc<Mutex<Screen>>,
     events: Events,
+    clip: Clip,
+    copied: Arc<Mutex<Option<Vec<PathBuf>>>>,
 ) {
     let _boost = vifdesk_platform::Boost::new();
     let (packets, packets_rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -293,14 +468,6 @@ async fn run(
             .name("vifdesk-decode".into())
             .spawn(move || decode_loop(packets_rx, &screen, &events, &out))
             .expect("création de thread")
-    };
-    let clip = {
-        let out = out.downgrade();
-        clip::spawn(move |t| {
-            if let Some(out) = out.upgrade() {
-                let _ = out.send(ClientMsg::Clipboard(t));
-            }
-        })
     };
     drop(out);
     let writer = async {
@@ -341,8 +508,16 @@ async fn run(
                 HostMsg::Displays { list, current } => events(Event::Displays { list, current: current as usize }),
                 HostMsg::Cursor(s) => events(Event::Cursor(s.filter(CursorShape::is_valid))),
                 HostMsg::CursorPos { x, y } => events(Event::CursorPos { x, y }),
-                HostMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => drop(clip.send(t)),
+                HostMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => {
+                    *copied.lock().unwrap() = None;
+                    clip.text(t);
+                }
                 HostMsg::Clipboard(_) => {}
+                HostMsg::Files(o) => {
+                    *copied.lock().unwrap() = None;
+                    let shown = |n: &String| n.chars().filter(|c| !c.is_control()).take(100).collect();
+                    events(Event::Offer(o.map(|o| Offer { names: o.names.iter().take(3).map(shown).collect(), ..o })));
+                }
                 HostMsg::LocalControl(on) => events(Event::LocalControl(on)),
                 HostMsg::Notice(t) => events(Event::Notice(t.chars().filter(|c| !c.is_control()).take(300).collect())),
             }

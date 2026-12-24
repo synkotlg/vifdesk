@@ -3,7 +3,8 @@
 use crate::flow::{Credit, Effort, Flow, Path, Rate};
 use crate::hosting::{self, Hosting};
 use crate::door::{self, Door, Invite};
-use crate::{clip, discovery, listen, rendezvous};
+use crate::clip::Item;
+use crate::{clip, discovery, files, listen, rendezvous};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
@@ -15,11 +16,12 @@ use tokio::sync::mpsc;
 use vifdesk_core::auth::{self, Secret, Throttle, WrongPassword};
 use vifdesk_core::codec::{EncodeParams, Encoder, FrameRef, Half};
 use vifdesk_core::proto::{
-    self, ClientMsg, DeskId, DisplayInfo, HostMsg, Tool, Verdict, MAX_CLIPBOARD, MAX_CONTROL_MSG, MAX_POINTS, PEN_COLOR,
+    self, ClientMsg, DeskId, DisplayInfo, FileAsk, HostMsg, Tool, Verdict, MAX_CLIPBOARD, MAX_CONTROL_MSG, MAX_POINTS, PEN_COLOR,
 };
 use vifdesk_core::quic::{Bound, Identity};
 use vifdesk_core::quinn::{Connection, Incoming, RecvStream, SendStream};
 use vifdesk_core::rescue;
+use vifdesk_platform::files::downloads;
 use vifdesk_platform::{self as platform, board::Board, presence::Presence, Capture, Display, Input};
 
 const MAX_SESSIONS: usize = 4;
@@ -57,6 +59,8 @@ pub enum HostEvent {
     /// Invité à garder dans [`HostOptions::guests`].
     Guest(SocketAddrV4),
     SessionStarted { session: u32, name: String, addr: SocketAddr },
+    /// Fichiers envoyés par le client, rangés dans le dossier de réception.
+    Received { session: u32, count: usize, first: PathBuf },
     SessionEnded { session: u32 },
 }
 
@@ -401,9 +405,29 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, _login: Rec
     let (ctl, mut ctl_rx) = mpsc::unbounded_channel::<HostMsg>();
     let (video, video_rx) = mpsc::channel::<Vec<u8>>(1);
 
+    // Fichiers copiés ici, que le client peut demander, et leur numéro.
+    let copied = Arc::new(Mutex::new((0u32, Vec::new())));
     let clip = {
-        let ctl = ctl.clone();
-        clip::spawn(move |t| drop(ctl.send(HostMsg::Clipboard(t))))
+        let (ctl, copied) = (ctl.clone(), copied.clone());
+        clip::spawn(move |i| {
+            let mut c = copied.lock().unwrap();
+            let had = !std::mem::take(&mut c.1).is_empty();
+            let files = match i {
+                Item::Files(f) => {
+                    let o = files::offer(c.0 + 1, &f);
+                    *c = (o.id, f);
+                    Some(o)
+                }
+                Item::Text(t) => {
+                    let _ = ctl.send(HostMsg::Clipboard(t));
+                    None
+                }
+                Item::Other => None,
+            };
+            if files.is_some() || had {
+                let _ = ctl.send(HostMsg::Files(files));
+            }
+        })
     };
     let screen = {
         let (flow, pointer, ctl, conn) = (flow.clone(), pointer.clone(), ctl.clone(), conn.clone());
@@ -468,7 +492,7 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, _login: Rec
                 }
                 // Fermer la fenêtre de dessin efface tout.
                 ClientMsg::ClearDrawing => board = None,
-                ClientMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => drop(clip.send(t)),
+                ClientMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => clip.text(t),
                 ClientMsg::Clipboard(_) => {}
                 // Sans contrôle possible sur ce poste, l'invité peut encore regarder.
                 m => drop(input.send(Action::Client(m))),
@@ -477,10 +501,19 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, _login: Rec
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())
     };
+    let transfers = async {
+        loop {
+            let (tx, rx) = conn.accept_bi().await?;
+            tokio::spawn(transfer(tx, rx, copied.clone(), clip.clone(), session, shared.clone()));
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, anyhow::Error>(())
+    };
     let end = tokio::select! {
         r = writer => r,
         r = images => r,
         r = reader => r,
+        r = transfers => r,
     };
     if let Err(e) = end {
         log::info!("session {session} terminée : {}", conn.close_reason().map_or(format!("{e:#}"), |c| c.to_string()));
@@ -491,6 +524,48 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, _login: Rec
     shared.sessions.lock().unwrap().remove(&session);
     let _ = tokio::task::spawn_blocking(move || screen.join()).await;
     (shared.events)(HostEvent::SessionEnded { session });
+}
+
+/// Un échange de fichiers, sur son propre flux.
+async fn transfer(
+    mut tx: SendStream,
+    mut rx: RecvStream,
+    copied: Arc<Mutex<(u32, Vec<PathBuf>)>>,
+    clip: clip::Clip,
+    session: u32,
+    shared: Arc<Shared>,
+) {
+    let _ = tx.set_priority(files::PRIORITY);
+    let work = async {
+        match files::get(&mut rx, 64).await? {
+            FileAsk::Push => {
+                let s = files::receive(&mut tx, &mut rx, downloads(), Default::default(), |_| {}).await?;
+                let first = s.paths[0].clone();
+                clip.files(s.paths).await;
+                files::done(&mut tx).await?;
+                log::info!("session {session} : {} fichiers reçus", s.count);
+                (shared.events)(HostEvent::Received { session, count: s.count, first });
+            }
+            FileAsk::Pull { offer } => {
+                let paths = {
+                    let c = copied.lock().unwrap();
+                    if c.0 == offer { c.1.clone() } else { Vec::new() }
+                };
+                if paths.is_empty() {
+                    files::refuse(&mut tx, "ces fichiers ne sont plus copiés sur l'autre poste").await?;
+                    return Ok(());
+                }
+                let s = files::send(&mut tx, &mut rx, paths, |_| {}).await?;
+                log::info!("session {session} : {} fichiers envoyés", s.count);
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    if let Err(e) = work.await {
+        log::info!("session {session}, échange de fichiers : {e:#}");
+    }
+    // Laisse partir le dernier message avant de fermer le flux.
+    let _ = tx.finish();
 }
 
 /// Temps pendant lequel la personne sur place garde la main après son dernier geste.

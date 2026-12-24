@@ -7,6 +7,7 @@
 //!
 //! Actions lues sur l'entrée standard, une par ligne :
 //!   move X Y (0..65535) | down | up | wheel DY | key CODE_HEXA | wait MS | shot FICHIER.ppm
+//!   envoie FICHIER|FICHIER... | recupere NUMERO (avec « + » à la suite du verbe : sans attendre la fin)
 //!   clip TEXTE | latency N | pen X Y X Y ... | erase X Y X Y ... | clear
 
 use anyhow::{Context, Result};
@@ -14,7 +15,7 @@ use std::io::BufRead;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use vifdesk_engine::client::{dial, Event, RelayConfig, Session, Target};
+use vifdesk_engine::client::{dial, Event, RelayConfig, Session, Step, Target};
 use vifdesk_engine::core::{auth::{Credential, Secret}, proto::*};
 use vifdesk_engine::{config::Config, host};
 
@@ -167,6 +168,7 @@ fn wait_frame(rx: &std::sync::mpsc::Receiver<Event>, max: Duration) -> Result<bo
             Ok(Event::Frame) => return Ok(true),
             Ok(Event::Closed(w)) => anyhow::bail!("fermé : {w}"),
             Ok(Event::Notice(n)) => println!("avis : {n}"),
+            Ok(Event::Offer(o)) => println!("copiés sur l'hôte : {o:?}"),
             Ok(Event::LocalControl(on)) => println!("main {}", if on { "prise sur place" } else { "rendue" }),
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => return Ok(false),
@@ -190,6 +192,43 @@ fn act(s: &Session, rx: &std::sync::mpsc::Receiver<Event>, line: &str) -> Result
             s.send(ClientMsg::Key { scancode, down: true });
             s.send(ClientMsg::Key { scancode, down: false });
         }
+        // Envoie des fichiers, séparés par « | », ou récupère ceux qui sont copiés sur l'hôte. Durée et débit affichés.
+        "envoie" | "recupere" => {
+            let id = match cmd {
+                "envoie" => s.push(rest.split('|').map(Into::into).collect()),
+                _ => s.pull(rest.parse()?),
+            };
+            let (t, mut shown, mut from) = (Instant::now(), Instant::now(), None);
+            loop {
+                match rx.recv()? {
+                    Event::Transfer { id: i, step } if i == id => match step {
+                        Step::Running(p) => {
+                            let from = *from.get_or_insert(p.done);
+                            if shown.elapsed() > Duration::from_secs(1) || p.done == from {
+                                shown = Instant::now();
+                                println!("  {} {}/{} : {} sur {}, {} Mo/s", p.name, p.index, p.count, p.done, p.total, p.speed / 1_000_000);
+                            }
+                        }
+                        Step::Done(d) => {
+                            let sent = d.bytes - from.unwrap_or(0);
+                            let secs = t.elapsed().as_secs_f64();
+                            println!("{cmd} : {} fichiers, {sent} octets en {secs:.2} s, {:.1} Mo/s {:?}", d.count, sent as f64 / secs / 1e6, d.paths);
+                            break;
+                        }
+                        Step::Waiting => println!("  en attente"),
+                        end => {
+                            println!("{cmd} : {end:?}");
+                            break;
+                        }
+                    },
+                    Event::Closed(why) => println!("fermé : {why}"),
+                    _ => {}
+                }
+            }
+        }
+        // Même chose sans attendre la fin, pour mesurer le reste pendant ce temps.
+        "envoie+" => drop(s.push(rest.split('|').map(Into::into).collect())),
+        "recupere+" => drop(s.pull(rest.parse()?)),
         "clip" => s.send(ClientMsg::Clipboard(rest.into())),
         "pen" | "erase" => {
             let v = rest.split(' ').map(|v| v.parse()).collect::<Result<Vec<u16>, _>>()?;

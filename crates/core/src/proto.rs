@@ -4,7 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, str::FromStr};
 
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// Port UDP d'écoute par défaut d'un hôte.
 pub const HOST_PORT: u16 = 47110;
 /// Port UDP de découverte sur le réseau local.
@@ -211,6 +211,53 @@ pub enum HostMsg {
     Notice(String),
     /// La personne sur place se sert de sa souris ou de son clavier : le client n'a plus la main.
     LocalControl(bool),
+    /// Fichiers qui viennent d'être copiés sur l'hôte, à récupérer si le client le veut. `None` : ils n'y sont plus.
+    Files(Option<Offer>),
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fichiers. Chaque échange a son flux, ouvert par le client. Celui qui envoie donne la liste ; l'autre répond par la
+// quantité qu'il a déjà, puis reçoit la suite par blocs et rend compte de ce qui est écrit.
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub id: u32,
+    /// Premiers noms, pour l'affichage.
+    pub names: Vec<String>,
+    pub count: u32,
+    /// Taille totale, si elle est connue sans parcourir de dossier.
+    pub bytes: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum FileAsk {
+    /// Le client envoie.
+    Push,
+    /// Le client demande les fichiers d'une [`Offer`].
+    Pull { offer: u32 },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    /// Chemin relatif, séparé par des `/`.
+    pub path: String,
+    /// `None` : un dossier.
+    pub size: Option<u64>,
+    /// Date de modification, en secondes depuis 1970.
+    pub modified: Option<u64>,
+}
+
+/// Liste envoyée avant le contenu, ou la raison pour laquelle rien ne viendra.
+pub type FileList = std::result::Result<Vec<FileEntry>, String>;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum FileAck {
+    /// Octets déjà en place, restes d'un échange interrompu : l'envoi commence là.
+    Start(u64),
+    /// Octets écrits sur le disque depuis le début.
+    Got(u64),
+    Done,
+    Failed(String),
 }
 
 // ---------------------------------------------------------------------------------------------

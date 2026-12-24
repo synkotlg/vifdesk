@@ -1,8 +1,10 @@
 //! Réglages persistants du poste.
 
+use crate::door::{looks_like_code, MAX_GUESTS};
 use crate::hosting::Hosting;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use vifdesk_core::auth::Secret;
 use vifdesk_core::proto::{DeskId, HOST_PORT};
@@ -26,6 +28,9 @@ pub struct Config {
     /// Ce poste héberge lui-même son accès par Internet, en ouvrant un port sur sa box.
     #[serde(default)]
     pub internet: bool,
+    /// Adresses des postes déjà entrés par invitation.
+    #[serde(default)]
+    pub guests: Vec<SocketAddrV4>,
     #[serde(default)]
     pub recent: Vec<Recent>,
     #[serde(skip)]
@@ -94,6 +99,7 @@ impl Config {
                     relay: String::new(),
                     relay_key: String::new(),
                     internet: false,
+                    guests: Vec::new(),
                     recent: Vec::new(),
                     path,
                 };
@@ -149,9 +155,18 @@ impl Config {
     /// Place le poste en tête des récents. `secret` remplace l'accès mémorisé ; `None` l'oublie.
     pub fn remember(&mut self, target: &str, name: &str, secret: Option<&Secret>) {
         let secret = secret.map(|s| StoredSecret { salt: s.salt, key: s.key });
-        self.recent.retain(|r| r.target != target);
+        // Une nouvelle invitation du même poste remplace l'ancienne, qui ne mène plus nulle part.
+        let again = |r: &Recent| looks_like_code(target) && looks_like_code(&r.target) && r.name == name;
+        self.recent.retain(|r| r.target != target && !again(r));
         self.recent.insert(0, Recent { target: target.into(), name: name.into(), secret });
         self.recent.truncate(12);
+    }
+
+    /// Un poste est entré par invitation : il n'aura plus de code à donner.
+    pub fn remember_guest(&mut self, at: SocketAddrV4) {
+        self.guests.retain(|g| *g != at);
+        self.guests.insert(0, at);
+        self.guests.truncate(MAX_GUESTS);
     }
 
     pub fn forget(&mut self, target: &str) {

@@ -36,12 +36,26 @@ fn main() -> Result<()> {
                     secrets: vec![Secret::new(&arg(1))],
                     relay: arg(3),
                     relay_key: arg(4),
-                    internet: false,
+                    internet: c.internet,
                     memo: None,
+                    guests: c.guests.clone(),
                 },
-                |e| println!("evenement {e:?}"),
+                |e| {
+                    if let host::HostEvent::Guest(at) = &e {
+                        let _ = Config::update(|c| c.remember_guest(*at));
+                    }
+                    println!("evenement {e:?}");
+                },
             )?;
             println!("id {} port {}", c.id, h.port());
+            // Chaque ligne reçue est un code à laisser entrer.
+            let h = Arc::new(h);
+            let door = h.clone();
+            std::thread::spawn(move || {
+                for l in std::io::stdin().lock().lines().map_while(Result::ok) {
+                    println!("laisser entrer {l} : {:?}", door.let_in(&l).map_err(|e| e.to_string()));
+                }
+            });
             std::future::pending::<()>().await;
             Ok(())
         }),
@@ -63,7 +77,8 @@ fn main() -> Result<()> {
             let (tx, rx) = channel();
             let t = Instant::now();
             let s = rt.block_on(async {
-                let link = dial(&target, &relay).await?;
+                let me = Config::load()?.id;
+                let link = dial(&target, &relay, me, |c| println!("code à donner : {c}")).await?;
                 println!("liaison {:?} vers {} en {:?}", link.via, link.addr, t.elapsed());
                 let tx = Mutex::new(tx);
                 link.login("sonde", Credential::Password(arg(2)), move |e| drop(tx.lock().unwrap().send(e)))

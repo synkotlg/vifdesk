@@ -310,6 +310,12 @@ pub fn field(ui: &mut Ui, icon: &str, width: f32, edit: egui::TextEdit<'_>) -> R
     r
 }
 
+/// Zone défilante. Sans barre : celle d'egui 0.38 redemande une image à chaque image dès que le contenu dépasse. Le
+/// fondu en bas de la zone montre qu'il y a une suite.
+pub fn scroll() -> egui::ScrollArea {
+    egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+}
+
 /// Ligne cliquable d'une liste : icône, nom, détail. `room` : place laissée à droite pour un bouton.
 pub fn row(ui: &mut Ui, icon: &str, name: &str, detail: &str, room: f32) -> Response {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());

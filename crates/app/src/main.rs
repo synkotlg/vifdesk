@@ -13,6 +13,7 @@ use home::options as host_options;
 use std::io::BufRead;
 use std::time::Duration;
 use vifdesk_engine::config::Config;
+use vifdesk_engine::door::Invite;
 use vifdesk_engine::core::auth::{self, Secret, MIN_PASSWORD};
 use vifdesk_engine::host::{Host, HostEvent};
 use vifdesk_engine::hosting::Hosting;
@@ -72,7 +73,7 @@ pub fn version() -> String {
 fn run(args: &[&str]) -> Result<()> {
     match args {
         [] => shell::run(
-            shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 530.0), min: (760.0, 460.0) },
+            shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 600.0), min: (760.0, 460.0) },
             home::Home::new()?,
         ),
         ["view", target @ ..] if !target.is_empty() => {
@@ -188,6 +189,8 @@ fn host() -> Result<()> {
                             Hosting::Failed(why) => println!("Accès par Internet : {why}"),
                         }
                     }
+                    HostEvent::Invite(Invite::Code(c)) => println!("Code d'invitation, sans toucher à la box : {c}"),
+                    HostEvent::Guest(at) => drop(Config::update(|c| c.remember_guest(at))),
                     e => log::info!("{e:?}"),
                 })?
             };

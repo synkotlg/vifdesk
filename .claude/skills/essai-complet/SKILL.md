@@ -43,6 +43,12 @@ Comparer toujours au résultat obtenu avant le changement, sur la même machine.
 Internet simulé : deux espaces réseau derrière deux NAT (`iptables MASQUERADE`), `vifdesk-relay` au milieu ;
 `--random-fully` empêche la liaison directe et force le relais.
 
+Invitation (`door.rs`) : mêmes deux NAT, sans `miniupnpd` ni règle, avec un faux STUN sur les ports 3478 et 19302 d'une
+adresse publique, déclaré dans `/etc/netns/NOM/hosts` des deux côtés. `sonde hote` lit sur son entrée les codes à laisser
+entrer, `sonde client CODE` affiche celui à donner. Vérifier : première fois avec les deux codes, deuxième fois et hôte
+relancé sans le second code, vieille règle `dnat` vers un poste disparu, et message clair avec `--random-fully`.
+Après tout ajout sur l'accueil, mesurer le processeur au repos, fenêtre trop petite comprise : il doit rester à 0 %.
+
 Accès hébergé par l'hôte (UPnP) : remplacer la box de l'hôte par `miniupnpd` et des chaînes nftables
 (`upnp_table_name`, `upnp_forward_chain`, `upnp_nat_chain`), donner à son interface extérieure une adresse
 publique, par exemple 82.65.1.2, puis `vifdesk internet on`. Vérifier avec `nft list ruleset` que le port

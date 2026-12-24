@@ -1,8 +1,8 @@
 //! Côté poste qui prend le contrôle.
 
-use crate::{clip, discovery, rendezvous};
+use crate::{clip, discovery, door, rendezvous};
 use anyhow::{anyhow, bail, ensure, Result};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -19,6 +19,8 @@ use vifdesk_core::quinn::{Connection, RecvStream, SendStream};
 pub enum Target {
     Id(DeskId),
     Addr(String),
+    /// Invitation donnée par un hôte qui n'a rien ouvert sur sa box.
+    Invite(SocketAddrV4),
 }
 
 impl std::str::FromStr for Target {
@@ -28,7 +30,15 @@ impl std::str::FromStr for Target {
         if let Ok(id) = s.parse() {
             return Ok(Self::Id(id));
         }
-        ensure!(!s.is_empty(), "entrer un identifiant ou une adresse");
+        ensure!(!s.is_empty(), "entrer un identifiant, une adresse ou un code d'invitation");
+        if door::looks_like_code(s) || s.parse::<door::Code>().is_ok() {
+            let c: door::Code = s.parse()?;
+            ensure!(
+                c.side == door::Side::Host,
+                "Ce code vient du poste qui veut prendre le contrôle : collez-le dans la case « Code de l'autre poste » du PC à contrôler."
+            );
+            return Ok(Self::Invite(c.at));
+        }
         ensure!(!s.contains(char::is_whitespace), "un identifiant comporte 9 chiffres, par exemple 123 456 789");
         ensure!(!s.chars().all(|c| c.is_ascii_digit()), "un identifiant comporte 9 chiffres, par exemple 123 456 789");
         Ok(Self::Addr(s.into()))
@@ -40,6 +50,7 @@ impl std::fmt::Display for Target {
         match self {
             Self::Id(id) => id.fmt(f),
             Self::Addr(a) => f.write_str(a),
+            Self::Invite(at) => door::Code { side: door::Side::Host, at: *at }.fmt(f),
         }
     }
 }
@@ -65,7 +76,12 @@ pub struct RelayConfig {
 }
 
 /// Établit la liaison par le chemin le plus rapide : réseau local, direct à travers les box, relais.
-pub async fn dial(target: &Target, relay: &RelayConfig) -> Result<Link> {
+/// `me` : identifiant de ce poste ; `tell` reçoit le code à donner à l'hôte, si une invitation en demande un.
+pub async fn dial(target: &Target, relay: &RelayConfig, me: DeskId, tell: impl Fn(String)) -> Result<Link> {
+    if let Target::Invite(to) = target {
+        let (net, conn) = door::enter(me, *to, tell).await?;
+        return Ok(Link { addr: conn.remote_address(), conn, via: Via::Direct, _net: net });
+    }
     let net = Arc::new(quic::bind(0, None)?);
     let (conn, via) = match target {
         Target::Addr(a) => {
@@ -73,11 +89,13 @@ pub async fn dial(target: &Target, relay: &RelayConfig) -> Result<Link> {
             let c = tokio::time::timeout(Duration::from_secs(8), net.connect(addr)?).await;
             let c = c.map_err(|_| anyhow!(
                 "aucune réponse de {addr}. Sur l'autre poste, Vifdesk doit être ouvert et afficher cette même adresse, port compris. \
+                 Sinon, y cocher « Héberger l'accès par Internet » et saisir ici son code d'invitation, qui ne demande rien à la box. \
                  Si les deux postes sont derrière la même box, utiliser son identifiant à 9 chiffres."
             ))?;
             (c?, Via::Direct)
         }
         Target::Id(id) => by_id(&net, *id, relay).await?,
+        Target::Invite(_) => unreachable!("traité plus haut"),
     };
     Ok(Link { addr: conn.remote_address(), conn, via, _net: net })
 }
@@ -121,7 +139,7 @@ async fn by_id(net: &Arc<Bound>, id: DeskId, relay: &RelayConfig) -> Result<(Con
             }
         }
         if relay.host.is_empty() {
-            bail!("poste {id} introuvable sur le réseau local ; pour l'atteindre par Internet, configurer un serveur de mise en relation ou utiliser son adresse");
+            bail!("poste {id} introuvable sur le réseau local ; pour l'atteindre par Internet, saisir son code d'invitation");
         }
         Err(why)
     };

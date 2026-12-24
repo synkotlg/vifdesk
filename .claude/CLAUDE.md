@@ -18,7 +18,8 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
   `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut. `stun.rs` : adresse
-  Internet du poste, demandée à l'extérieur seulement quand la box ne la donne pas.
+  Internet du poste, demandée à l'extérieur seulement quand la box ne la donne pas ou pour une invitation.
+  `door.rs` : codes d'invitation, connexion directe sans rien ouvrir sur la box (les deux postes s'écrivent en même temps).
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
   `theme.rs` : couleurs, polices, icônes et composants. `home.rs` et `viewer.rs` n'utilisent que ces composants,
@@ -73,6 +74,11 @@ pour mesurer ce qu'il apporte.
 - Règle posée à la main sur la box : elle vise le port 47110 et une adresse locale. `listen` (host.rs) attend donc que le
   partage précédent rende le port avant d'en prendre un autre, et `hosting` dit si le port est pris ou si l'adresse a changé
   (notée dans `box.txt`, corrigée seulement quand quelqu'un est vraiment entré).
+- Invitation : la porte a sa propre prise et son propre port. Sur le port 47110, une vieille règle de la box détournerait
+  les paquets. Une entrée par la porte ne prouve rien sur la box : ne jamais y appeler `Handle::reached`. Le STUN passe par
+  la prise QUIC (`Bound::stun`), sinon l'adresse obtenue serait celle d'un autre port. Ports de l'hôte et de l'invité fixes
+  d'une fois sur l'autre, sinon il faudrait de nouveaux codes à chaque connexion.
+- Zones défilantes : `theme::scroll()`. La barre d'egui 0.38 redessine sans fin dès que le contenu dépasse (mesuré : 2,5 cœurs).
 - Deux Vifdesk ouverts (changement de version) : un seul partage. L'autre attend le verrou `host.lock` et prend le
   relais (`Home::wait_turn`), sinon il montrerait une adresse où plus personne ne répond.
 - Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.

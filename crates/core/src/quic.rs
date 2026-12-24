@@ -2,16 +2,21 @@
 
 use anyhow::{Context, Result};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{Endpoint, EndpointConfig, IdleTimeout, TransportConfig, VarInt};
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, IdleTimeout, TransportConfig, UdpPoller, VarInt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{ring, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use sha2::{Digest, Sha256};
+use std::io::IoSliceMut;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as Task, Poll};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 const ALPN: &[u8] = b"vifdesk/1";
 
@@ -137,8 +142,55 @@ fn transport() -> Arc<TransportConfig> {
     Arc::new(t)
 }
 
+/// Réponse STUN (RFC 8489) à une question posée depuis cette prise : elle dit sous quelle adresse la box la montre.
+pub const STUN_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+
+/// Prise UDP de QUIC, dont les réponses STUN sont détournées : quinn les jetterait.
+#[derive(Debug)]
+struct Tap {
+    inner: Arc<dyn AsyncUdpSocket>,
+    stun: mpsc::Sender<Vec<u8>>,
+}
+
+impl AsyncUdpSocket for Tap {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+    fn try_send(&self, t: &Transmit) -> std::io::Result<()> {
+        self.inner.try_send(t)
+    }
+    fn poll_recv(&self, cx: &mut Task, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<std::io::Result<usize>> {
+        let r = self.inner.poll_recv(cx, bufs, meta);
+        if let Poll::Ready(Ok(n)) = r {
+            for (m, b) in meta.iter_mut().zip(bufs.iter()).take(n) {
+                let b = &b[..m.len];
+                if b.starts_with(&[1, 1]) && b.get(4..8) == Some(&STUN_COOKIE) {
+                    // File pleine : personne n'attend ces réponses, elles peuvent se perdre.
+                    let _ = self.stun.try_send(b.to_vec());
+                    m.len = 0;
+                }
+            }
+        }
+        r
+    }
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
 pub struct Bound {
     pub endpoint: Endpoint,
+    /// Réponses STUN reçues par cette prise.
+    pub stun: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
     /// Même prise UDP que `endpoint`, pour envoyer des datagrammes bruts (ouverture de NAT).
     pub raw: UdpSocket,
     client: quinn::ClientConfig,
@@ -196,6 +248,8 @@ pub fn bind(port: u16, identity: Option<&Identity>) -> Result<Bound> {
     let sock: UdpSocket = sock.into();
     let raw = sock.try_clone()?;
     let runtime = quinn::default_runtime().context("exécuteur tokio requis")?;
-    let endpoint = Endpoint::new(EndpointConfig::default(), server, sock, runtime)?;
-    Ok(Bound { endpoint, raw, client })
+    let (stun, answers) = mpsc::channel(8);
+    let tap = Arc::new(Tap { inner: runtime.wrap_udp_socket(sock)?, stun });
+    let endpoint = Endpoint::new_with_abstract_socket(EndpointConfig::default(), server, tap, runtime)?;
+    Ok(Bound { endpoint, stun: answers.into(), raw, client })
 }

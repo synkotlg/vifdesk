@@ -2,12 +2,13 @@
 
 use crate::flow::{Credit, Flow, Path, Rate};
 use crate::hosting::{self, Hosting};
-use crate::{clip, discovery, rendezvous};
-use anyhow::Result;
+use crate::door::{self, Door, Invite};
+use crate::{clip, discovery, listen, rendezvous};
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -16,14 +17,14 @@ use vifdesk_core::codec::{EncodeParams, Encoder, FrameRef};
 use vifdesk_core::proto::{
     self, ClientMsg, DeskId, DisplayInfo, HostMsg, Tool, Verdict, MAX_CLIPBOARD, MAX_CONTROL_MSG, MAX_POINTS, PEN_COLOR,
 };
-use vifdesk_core::quic::{self, Bound, Identity};
+use vifdesk_core::quic::{Bound, Identity};
 use vifdesk_core::quinn::{Connection, Incoming, RecvStream, SendStream};
 use vifdesk_platform::{self as platform, board::Board, presence::Presence, Capture, Display, Input};
 
 const MAX_SESSIONS: usize = 4;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
-/// Temps laissé au partage précédent pour rendre son port : ses clients sont prévenus avant.
-const PORT_WAIT: Duration = Duration::from_secs(2);
+/// Une box qui ouvre le port elle-même répond bien avant. Les autres font attendre dix secondes.
+const DOOR_AFTER: Duration = Duration::from_millis(1200);
 /// Connexions en cours d'authentification acceptées en même temps.
 const MAX_PENDING: usize = 16;
 
@@ -40,6 +41,8 @@ pub struct HostOptions {
     pub internet: bool,
     /// Où noter l'adresse de ce poste que vise la règle de la box.
     pub memo: Option<PathBuf>,
+    /// Invités déjà venus, qui entrent sans nouveau code.
+    pub guests: Vec<SocketAddrV4>,
 }
 
 #[derive(Clone, Debug)]
@@ -48,11 +51,20 @@ pub enum HostEvent {
     Relay { online: bool, detail: String },
     /// Accès par Internet hébergé par ce poste.
     Internet(Hosting),
+    /// Code à donner pour entrer sans toucher à la box.
+    Invite(Invite),
+    /// Invité à garder dans [`HostOptions::guests`].
+    Guest(SocketAddrV4),
     SessionStarted { session: u32, name: String, addr: SocketAddr },
     SessionEnded { session: u32 },
 }
 
 type Events = Arc<dyn Fn(HostEvent) + Send + Sync>;
+
+struct OpenDoor {
+    door: Arc<Door>,
+    tasks: [tokio::task::JoinHandle<()>; 2],
+}
 
 struct Shared {
     name: String,
@@ -67,6 +79,12 @@ struct Shared {
     hosting: Mutex<Option<hosting::Handle>>,
     /// Tentatives reçues d'Internet, réussies ou non.
     outside: AtomicU32,
+    /// Accès par Internet demandé.
+    internet: AtomicBool,
+    /// La box a ouvert le port : l'invitation est inutile.
+    opened: AtomicBool,
+    door: Mutex<Option<OpenDoor>>,
+    guests: Mutex<Vec<SocketAddrV4>>,
     /// Faux avec un serveur de mise en relation : on peut alors entrer sans port ouvert.
     alone: bool,
     events: Events,
@@ -81,6 +99,9 @@ pub struct Host {
     /// Empreinte du certificat de ce poste.
     me: [u8; 32],
     memo: Option<PathBuf>,
+    id: DeskId,
+    identity: Identity,
+    rt: tokio::runtime::Handle,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     net: Arc<Bound>,
 }
@@ -88,7 +109,7 @@ pub struct Host {
 impl Host {
     /// Doit être appelé dans un contexte tokio.
     pub fn start(o: HostOptions, events: impl Fn(HostEvent) + Send + Sync + 'static) -> Result<Self> {
-        let net = Arc::new(listen(o.port, &o.identity)?);
+        let net = Arc::new(listen(o.port, Some(&o.identity))?);
         let port = net.endpoint.local_addr()?.port();
         let shared = Arc::new(Shared {
             name: o.name,
@@ -101,10 +122,14 @@ impl Host {
             local: Arc::default(),
             hosting: Mutex::default(),
             outside: AtomicU32::new(0),
+            internet: AtomicBool::new(false),
+            opened: AtomicBool::new(false),
+            door: Mutex::default(),
+            guests: Mutex::new(o.guests),
             alone: o.relay.is_empty(),
             events: Arc::new(events),
         });
-        let mut tasks = vec![tokio::spawn(accept_loop(net.clone(), shared.clone()))];
+        let mut tasks = vec![tokio::spawn(accept_loop(net.clone(), shared.clone(), None))];
         let id = o.id;
         tasks.push(tokio::spawn(async move {
             if let Err(e) = discovery::answer(id, port).await {
@@ -115,7 +140,7 @@ impl Host {
             tasks.push(tokio::spawn(relay_loop(net.clone(), shared.clone(), o.relay, o.relay_key, id)));
         }
         let wanted = (if o.port == 0 { port } else { o.port }, id);
-        let host = Self { shared, port, wanted, me: o.identity.fingerprint(), memo: o.memo, tasks, net };
+        let host = Self { shared, port, wanted, me: o.identity.fingerprint(), memo: o.memo, id, identity: o.identity, rt: tokio::runtime::Handle::current(), tasks, net };
         host.set_internet(o.internet);
         Ok(host)
     }
@@ -124,11 +149,50 @@ impl Host {
     pub fn set_internet(&self, on: bool) {
         let mut h = self.shared.hosting.lock().unwrap();
         if on != h.is_some() {
-            let events = self.shared.events.clone();
+            self.shared.internet.store(on, Ordering::Release);
             let (port, id) = self.wanted;
-            let report = move |s| events(HostEvent::Internet(s));
+            self.shared.opened.store(false, Ordering::Release);
+            if on {
+                let (shared, me, identity) = (Arc::downgrade(&self.shared), self.id, self.identity.clone());
+                self.rt.spawn(async move {
+                    tokio::time::sleep(DOOR_AFTER).await;
+                    let Some(shared) = shared.upgrade() else { return };
+                    // Un invité déjà venu compte sur son code, même si la box ouvre maintenant le port.
+                    if !shared.opened.load(Ordering::Acquire) || !shared.guests.lock().unwrap().is_empty() {
+                        open_door(&shared, me, &identity);
+                    }
+                });
+            }
+            let (shared, rt, me, identity) = (Arc::downgrade(&self.shared), self.rt.clone(), self.id, self.identity.clone());
+            let report = move |s: Hosting| {
+                let Some(shared) = shared.upgrade() else { return };
+                match s {
+                    Hosting::Opening => {}
+                    Hosting::Open(_) => {
+                        shared.opened.store(true, Ordering::Release);
+                        if shared.guests.lock().unwrap().is_empty() {
+                            close_door(&shared);
+                        }
+                    }
+                    Hosting::Unsure { .. } | Hosting::Failed(_) => {
+                        shared.opened.store(false, Ordering::Release);
+                        let _guard = rt.enter();
+                        open_door(&shared, me, &identity);
+                    }
+                }
+                (shared.events)(HostEvent::Internet(s));
+            };
+            if !on {
+                close_door(&self.shared);
+            }
             *h = on.then(|| hosting::Handle::start(self.port, port, id.number(), self.me, self.memo.clone(), report));
         }
+    }
+
+    /// Laisse entrer le poste qui affiche ce code.
+    pub fn let_in(&self, code: &str) -> Result<()> {
+        let door = self.shared.door.lock().unwrap().as_ref().map(|d| d.door.clone());
+        door.context("L'accès par Internet n'est pas prêt : réessayez dans un instant.")?.let_in(code)
     }
 
     /// Vérifie tout de suite l'accès par Internet, par exemple après un réglage de la box.
@@ -146,10 +210,12 @@ impl Host {
     pub fn diagnostic(&self) -> String {
         let steps = self.shared.hosting.lock().unwrap().as_ref().map(hosting::Handle::steps).unwrap_or_default();
         format!(
-            "port de ce PC : {} (souhaité : {})\ntentatives reçues d'Internet : {}\n{}",
+            "port de ce PC : {} (souhaité : {})\ntentatives reçues d'Internet : {}\ninvitation : {}, {} poste(s) déjà venu(s)\n{}",
             self.port,
             self.wanted.0,
             self.shared.outside.load(Ordering::Relaxed),
+            if self.shared.door.lock().unwrap().is_some() { "prête" } else { "non" },
+            self.shared.guests.lock().unwrap().len(),
             steps.join("\n"),
         )
     }
@@ -168,6 +234,8 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         self.tasks.iter().for_each(|t| t.abort());
+        self.shared.internet.store(false, Ordering::Release);
+        close_door(&self.shared);
         self.net.endpoint.close(0u32.into(), "hôte arrêté".as_bytes());
         // Quitter tout de suite laisserait enfoncées les touches tenues par un client.
         let end = Instant::now() + Duration::from_millis(500);
@@ -197,42 +265,57 @@ async fn relay_loop(net: Arc<Bound>, shared: Arc<Shared>, relay: String, key: St
     }
 }
 
-/// Ouvre le port demandé, ou un autre s'il reste pris : la recherche locale, l'UPnP et le relais donneront le
-/// bon aux clients. Une règle posée à la main sur la box, elle, ne suit pas : `hosting` le dit.
-fn listen(port: u16, identity: &Identity) -> Result<Bound> {
-    // Dernier port tenu par ce programme : lui seul se libère de lui-même, inutile d'attendre les autres.
-    static HELD: AtomicU32 = AtomicU32::new(0);
-    let end = Instant::now() + if HELD.load(Ordering::Relaxed) == port as u32 { PORT_WAIT } else { Duration::ZERO };
-    loop {
-        match quic::bind(port, Some(identity)) {
-            Ok(n) => {
-                HELD.store(port as u32, Ordering::Relaxed);
-                return Ok(n);
-            }
-            Err(_) if port != 0 && Instant::now() < end => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) if port != 0 => {
-                log::warn!("{e:#}, utilisation d'un port libre");
-                return quic::bind(0, Some(identity));
-            }
-            r => return r,
+fn open_door(shared: &Arc<Shared>, me: DeskId, identity: &Identity) {
+    let mut d = shared.door.lock().unwrap();
+    if d.is_some() || !shared.internet.load(Ordering::Acquire) {
+        return;
+    }
+    let guests = shared.guests.lock().unwrap().clone();
+    match Door::open(me, identity, &guests) {
+        Ok(door) => {
+            let door = Arc::new(door);
+            let (keeper, events) = (door.clone(), shared.events.clone());
+            let keep = tokio::spawn(async move { keeper.run(|i| events(HostEvent::Invite(i))).await });
+            let accept = tokio::spawn(accept_loop(door.net.clone(), shared.clone(), Some(door.clone())));
+            *d = Some(OpenDoor { door, tasks: [keep, accept] });
         }
+        Err(e) => (shared.events)(HostEvent::Invite(Invite::Closed(format!("{e:#}")))),
     }
 }
 
-async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>) {
+fn close_door(shared: &Shared) {
+    if let Some(OpenDoor { door, tasks }) = shared.door.lock().unwrap().take() {
+        tasks.iter().for_each(|t| t.abort());
+        door.net.endpoint.close(0u32.into(), "accès par Internet arrêté".as_bytes());
+    }
+}
+
+/// `door` : entrée par invitation, qui ne dit rien de la box.
+async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>, door: Option<Arc<Door>>) {
     while let Some(inc) = net.endpoint.accept().await {
         if shared.pending.load(Ordering::Relaxed) >= MAX_PENDING {
             inc.refuse();
             continue;
         }
         shared.pending.fetch_add(1, Ordering::Relaxed);
-        let shared = shared.clone();
+        let (shared, door) = (shared.clone(), door.clone());
         tokio::spawn(async move {
             let addr = inc.remote_address();
-            let login = tokio::time::timeout(LOGIN_TIMEOUT, admit(inc, &shared)).await;
+            let login = tokio::time::timeout(LOGIN_TIMEOUT, admit(inc, &shared, door.is_some())).await;
             shared.pending.fetch_sub(1, Ordering::Relaxed);
             match login {
-                Ok(Ok(Some((conn, name, tx, rx)))) => session(conn, name, tx, rx, &shared).await,
+                Ok(Ok(Some((conn, name, tx, rx)))) => {
+                    if let (Some(d), Some(at)) = (door, door::guest_of(&conn)) {
+                        d.entered(at);
+                        let mut g = shared.guests.lock().unwrap();
+                        g.retain(|g| *g != at);
+                        g.insert(0, at);
+                        g.truncate(door::MAX_GUESTS);
+                        drop(g);
+                        (shared.events)(HostEvent::Guest(at));
+                    }
+                    session(conn, name, tx, rx, &shared).await
+                }
                 Ok(Ok(None)) => {}
                 Ok(Err(e)) => log::info!("connexion de {addr} refusée : {e:#}"),
                 Err(_) => log::info!("connexion de {addr} abandonnée : délai dépassé"),
@@ -241,11 +324,11 @@ async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>) {
     }
 }
 
-async fn admit(inc: Incoming, shared: &Shared) -> Result<Option<(Connection, String, SendStream, RecvStream)>> {
+async fn admit(inc: Incoming, shared: &Shared, by_door: bool) -> Result<Option<(Connection, String, SendStream, RecvStream)>> {
     // Le client doit d'abord prouver qu'il reçoit bien à cette adresse : on ne peut donc pas bloquer
     // quelqu'un d'autre en usurpant la sienne.
     if !inc.remote_address_validated() {
-        if matches!(inc.remote_address().ip(), IpAddr::V4(ip) if hosting::is_public(ip)) {
+        if !by_door && matches!(inc.remote_address().ip(), IpAddr::V4(ip) if hosting::is_public(ip)) {
             shared.outside.fetch_add(1, Ordering::Relaxed);
         }
         let _ = inc.retry();
@@ -253,7 +336,7 @@ async fn admit(inc: Incoming, shared: &Shared) -> Result<Option<(Connection, Str
     }
     let conn = inc.await?;
     let ip = conn.remote_address().ip();
-    if shared.alone && matches!(ip, IpAddr::V4(ip) if hosting::is_public(ip)) {
+    if shared.alone && !by_door && matches!(ip, IpAddr::V4(ip) if hosting::is_public(ip)) {
         if let Some(h) = &*shared.hosting.lock().unwrap() {
             h.reached();
         }
@@ -752,6 +835,7 @@ pub static STATS: Stats = Stats { frames: AtomicU64::new(0), bytes: AtomicU64::n
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vifdesk_core::quic;
 
     #[test]
     fn la_personne_sur_place_garde_la_main() {
@@ -795,6 +879,7 @@ mod tests {
                 relay_key: String::new(),
                 internet: false,
                 memo: None,
+                guests: Vec::new(),
             };
             Host::start(o, |_| {}).unwrap()
         };

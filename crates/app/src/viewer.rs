@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use vifdesk_engine::client::{self, Event, RelayConfig, Session, Target, Via};
 use vifdesk_engine::config::Config;
 use vifdesk_engine::core::auth::{Credential, LoginError};
-use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DisplayInfo, MouseButton, Quality, Settings, Tool, PEN_COLOR};
+use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DeskId, DisplayInfo, MouseButton, Quality, Settings, Tool, PEN_COLOR};
 use vifdesk_engine::platform::{self, keygrab};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -22,6 +22,8 @@ use winit::window::{Cursor, CustomCursor, Fullscreen, Window};
 
 enum Msg {
     Connected(Box<Session>),
+    /// Code que l'autre poste doit recevoir pour laisser entrer celui-ci.
+    GiveCode(String),
     Refused { why: String, ask_password: bool },
     Event(Event),
 }
@@ -29,6 +31,7 @@ enum Msg {
 enum Phase {
     Ask { why: String },
     Connecting,
+    Knocking { code: String },
     Live,
     Closed(String),
 }
@@ -85,6 +88,8 @@ struct Rates {
 pub struct Viewer {
     target: Target,
     relay: RelayConfig,
+    /// Identifiant de ce poste, dont dépend le port qu'il reprend à chaque invitation.
+    me: DeskId,
     rt: tokio::runtime::Runtime,
     phase: Phase,
     password: String,
@@ -144,6 +149,7 @@ impl Viewer {
         let k = keys.clone();
         let hook = keygrab::install(move |sc, down| k.key(sc, down));
         Ok(Self {
+            me: cfg.id,
             relay: RelayConfig { host: cfg.relay.clone(), key: cfg.relay_key.clone() },
             target,
             rt: vifdesk_engine::runtime()?,
@@ -189,10 +195,14 @@ impl Viewer {
     fn connect(&mut self, cred: Credential) {
         let Some(waker) = self.waker.clone() else { return };
         self.phase = Phase::Connecting;
-        let (target, relay, tx) = (self.target.clone(), self.relay.clone(), self.tx.clone());
+        let (target, relay, me, tx) = (self.target.clone(), self.relay.clone(), self.me, self.tx.clone());
         self.rt.spawn(async move {
             let result = async {
-                let link = client::dial(&target, &relay).await?;
+                let link = client::dial(&target, &relay, me, |code| {
+                    let _ = tx.send(Msg::GiveCode(code));
+                    waker.wake();
+                })
+                .await?;
                 let (tx, waker) = (Mutex::new(tx.clone()), waker.clone());
                 link.login(&platform::hostname(), cred, move |e| {
                     // Les images passent par l'écran partagé : un simple réveil suffit.
@@ -243,6 +253,7 @@ impl Viewer {
                     self.phase = Phase::Live;
                     self.bar_until = Instant::now() + Duration::from_secs(4);
                 }
+                Msg::GiveCode(code) => self.phase = Phase::Knocking { code },
                 Msg::Refused { why, ask_password } => {
                     if ask_password {
                         // Le prochain essai s'ajouterait au mot de passe refusé.
@@ -358,6 +369,19 @@ impl Viewer {
                             ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
                             ui.label(theme::muted("Connexion : recherche du chemin le plus rapide"));
                         });
+                    }
+                    Phase::Knocking { code } => {
+                        ui.label("Donnez ce code à la personne devant l'autre PC :");
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(code).monospace().size(24.0).color(theme::ACCENT));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| theme::copy_button(ui, code, "Copier le code"));
+                        });
+                        ui.label(theme::muted(
+                            "Elle le colle dans « Code de l'autre poste », sous son code d'invitation, puis clique sur « Laisser entrer ». \
+                             La connexion se fait alors toute seule. Gardez cette fenêtre ouverte.",
+                        ));
+                        ui.add_space(4.0);
+                        self.quit |= theme::button(ui, icon::CLOSE, "Annuler").clicked();
                     }
                     Phase::Ask { why } => {
                         ui.label(theme::muted("Mot de passe affiché sur le poste distant, ou son mot de passe permanent"));

@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use vifdesk_core::codec::{EncodeParams, Refine};
+use vifdesk_core::codec::{EncodeParams, Half, Refine};
 use vifdesk_core::proto::{Quality, Settings};
 
 #[derive(Default)]
@@ -114,6 +114,43 @@ impl Flow {
     }
 }
 
+/// Suit le temps d'encodage de la vidéo : si le processeur ne tient pas la cadence, elle passe en demi-définition.
+pub struct Effort {
+    /// Temps moyen d'une image, rapporté à celui dont elle dispose.
+    load: f64,
+    half: bool,
+    since: Option<Instant>,
+    /// Durée minimale en demi-définition ; elle double à chaque rechute, pour ne pas hésiter sans fin.
+    hold: Duration,
+}
+
+impl Effort {
+    pub fn new() -> Self {
+        Self { load: 0.0, half: false, since: None, hold: Duration::from_secs(5) }
+    }
+
+    pub fn half(&self) -> bool {
+        self.half
+    }
+
+    /// Une image de vidéo a été encodée à `now`, en `took`, pour un intervalle de `gap` entre deux images.
+    pub fn video(&mut self, now: Instant, took: Duration, gap: Duration) {
+        /// Au-delà, il ne reste plus assez de temps pour la capture et l'envoi.
+        const TOO_SLOW: f64 = 0.7;
+        /// L'image entière coûte environ deux fois plus : il faut de la marge pour y revenir.
+        const EASY: f64 = 0.25;
+        self.load = self.load * 0.95 + took.as_secs_f64() / gap.as_secs_f64() * 0.05;
+        let since = *self.since.get_or_insert(now);
+        if !self.half && self.load > TOO_SLOW {
+            // Rester longtemps en pleine définition prouve que le poste a de nouveau de la marge.
+            self.hold = if now - since < Duration::from_secs(60) { (self.hold * 2).min(Duration::from_secs(600)) } else { Duration::from_secs(10) };
+            (self.half, self.since, self.load) = (true, Some(now), 0.5);
+        } else if self.half && self.load < EASY && now - since > self.hold {
+            (self.half, self.since, self.load) = (false, Some(now), 0.5);
+        }
+    }
+}
+
 /// État du réseau vu par QUIC.
 pub struct Path {
     pub rtt: Duration,
@@ -128,6 +165,8 @@ pub struct Rate {
     acked_at_start: u64,
     quality: f64,
     video_kbps: f64,
+    /// Débit vidéo qui a saturé la liaison. On ne s'en approche plus que doucement : y retomber fige l'image.
+    ceiling: f64,
     limit: usize,
 }
 
@@ -140,6 +179,7 @@ impl Rate {
             acked_at_start: 0,
             quality: 75.0,
             video_kbps: 6000.0,
+            ceiling: f64::INFINITY,
             limit: 128 * 1024,
         }
     }
@@ -163,10 +203,15 @@ impl Rate {
             if ratio > 0.25 {
                 self.quality = (self.quality - 10.0).max(30.0);
                 // Liaison saturée : ce qui est effectivement passé est la capacité.
-                self.video_kbps = (kbps * 0.8).clamp(400.0, self.video_kbps);
+                // Un arrêt passager fausse cette mesure : jamais plus de la moitié en moins d'un coup.
+                self.ceiling = self.video_kbps * 0.85;
+                self.video_kbps = (kbps * 0.8).clamp((self.video_kbps / 2.0).max(400.0), self.video_kbps.max(400.0));
             } else if ratio < 0.05 {
                 self.quality = (self.quality + 4.0).min(85.0);
-                self.video_kbps = (self.video_kbps * 1.1).min(20_000.0);
+                let step = if self.video_kbps * 1.1 > self.ceiling { 1.005 } else { 1.1 };
+                self.video_kbps = (self.video_kbps * step).min(20_000.0);
+                // Le plafond remonte peu à peu : la liaison a pu s'améliorer, environ du double en une minute.
+                self.ceiling *= 1.005;
             }
             self.window_start = now;
             self.blocked = Duration::ZERO;
@@ -182,6 +227,7 @@ impl Rate {
             jpeg_quality: self.quality as u8,
             video_kbps: self.video_kbps.min(10_000.0 * mbps.max(0.2)) as u32,
             allow_video: true,
+            half: Half::Auto,
             refine: Refine::Lossless,
             refine_budget: budget,
             waited_ms: 0,
@@ -191,10 +237,11 @@ impl Rate {
             Quality::Speed => EncodeParams {
                 jpeg_quality: auto.jpeg_quality.min(55),
                 video_kbps: (auto.video_kbps / 2).max(400),
+                half: Half::Always,
                 refine: Refine::High,
                 ..auto
             },
-            Quality::Sharp => EncodeParams { jpeg_quality: 92, video_kbps: auto.video_kbps * 2, ..auto },
+            Quality::Sharp => EncodeParams { jpeg_quality: 92, video_kbps: auto.video_kbps * 2, half: Half::Never, ..auto },
         }
     }
 }
@@ -216,6 +263,75 @@ mod tests {
         assert_eq!(f.wait(Duration::ZERO), Credit::Ready);
         f.stop();
         assert_eq!(f.wait(Duration::ZERO), Credit::Stop);
+    }
+
+    /// Avance le réglage d'un pas de 400 ms, avec `kbps` reçus et une part `ratio` du temps passée à attendre.
+    fn step(r: &mut Rate, f: &Flow, seq: &mut u32, kbps: f64, ratio: f64) {
+        *seq += 1;
+        f.sent(*seq, (kbps * 50.0) as usize);
+        f.ack(*seq);
+        r.window_start = Instant::now() - Duration::from_millis(400);
+        r.blocked = Duration::from_millis((400.0 * ratio) as u64);
+        r.update(f, &LAN, 60);
+    }
+
+    #[test]
+    fn debit_prudent_apres_saturation() {
+        let (mut r, f, mut seq) = (Rate::new(), Flow::default(), 0);
+        for _ in 0..3 {
+            step(&mut r, &f, &mut seq, 6000.0, 0.0);
+        }
+        let high = r.video_kbps;
+        assert!(high > 7900.0);
+        // Un arrêt où presque rien ne passe ne fait pas tomber le débit au plancher d'un coup.
+        step(&mut r, &f, &mut seq, 100.0, 0.5);
+        assert!((r.video_kbps - high / 2.0).abs() < 1.0);
+        // Dix secondes plus tard, il est remonté sans retrouver le niveau qui a saturé la liaison.
+        for _ in 0..25 {
+            step(&mut r, &f, &mut seq, 6000.0, 0.0);
+        }
+        assert!((high * 0.75..high * 0.95).contains(&r.video_kbps), "{}", r.video_kbps);
+        // Une liaison qui s'améliore finit par servir.
+        for _ in 0..300 {
+            step(&mut r, &f, &mut seq, 6000.0, 0.0);
+        }
+        assert!(r.video_kbps > high * 1.5);
+        // Une vraie baisse est suivie en quelques pas.
+        for _ in 0..6 {
+            step(&mut r, &f, &mut seq, 600.0, 0.5);
+        }
+        assert!(r.video_kbps < 700.0, "{}", r.video_kbps);
+    }
+
+    #[test]
+    fn demi_definition_si_le_processeur_ne_suit_pas() {
+        let (gap, start) = (Duration::from_millis(16), Instant::now());
+        let mut e = Effort::new();
+        let mut now = start;
+        let mut run = |e: &mut Effort, ms: u64, secs: u32| {
+            let mut changes = 0;
+            for _ in 0..secs * 60 {
+                now += gap;
+                let was = e.half();
+                e.video(now, Duration::from_millis(ms), gap);
+                changes += (was != e.half()) as u32;
+            }
+            changes
+        };
+        assert_eq!(run(&mut e, 7, 5), 0);
+        assert_eq!(run(&mut e, 14, 2), 1);
+        assert!(e.half());
+        // Une charge moyenne ne suffit pas pour revenir ; une charge légère si, après un délai.
+        assert_eq!(run(&mut e, 6, 60), 0);
+        assert_eq!(run(&mut e, 2, 5), 1);
+        assert!(!e.half());
+        // Un poste toujours trop lent hésite de moins en moins.
+        let mut changes = 0;
+        for _ in 0..600 {
+            let ms = if e.half() { 3 } else { 14 };
+            changes += run(&mut e, ms, 1);
+        }
+        assert!(changes < 14, "{changes} changements en dix minutes");
     }
 
     #[test]

@@ -18,7 +18,7 @@ mod scroll;
 mod tile;
 
 pub use decoder::{Decoded, Decoder};
-pub use encoder::{EncodeParams, Encoder, EncoderStats, FrameRef, Refine};
+pub use encoder::{EncodeParams, Encoder, EncoderStats, FrameRef, Half, Refine};
 
 pub const TILE: usize = 64;
 /// Bornes acceptées par le décodeur : un hôte malveillant ne doit pas pouvoir épuiser la mémoire.
@@ -36,6 +36,9 @@ pub(crate) mod op {
     pub const RGB: u8 = 4;
     pub const JPEG: u8 = 5;
     pub const H264: u8 = 6;
+    /// Réglages d'une bande vidéo : début d'un flux, demi-définition.
+    pub const FRESH: u8 = 1;
+    pub const HALF: u8 = 2;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +80,11 @@ impl Rect {
         let x = self.x.min(o.x);
         let y = self.y.min(o.y);
         Rect::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
+    }
+    /// Élargi de `n` de chaque côté, sans dépasser l'origine.
+    pub fn grow(&self, n: usize) -> Rect {
+        let (x, y) = (self.x.saturating_sub(n), self.y.saturating_sub(n));
+        Rect::new(x, y, self.right() + n - x, self.bottom() + n - y)
     }
     pub fn contains(&self, o: &Rect) -> bool {
         o.x >= self.x && o.y >= self.y && o.right() <= self.right() && o.bottom() <= self.bottom()

@@ -226,7 +226,7 @@ foreach ($reglage in 'avec', 'sans') {
             $v = Start-Process "$bin/examples/mire.exe" "960 600 60 9 $m" -PassThru -WindowStyle Hidden
             Start-Sleep 2
             $env:VIFDESK_DIR = "$tmp/client"
-            $r = '' | & "$bin/examples/sonde.exe" client 127.0.0.1:47214 essai-local 4 2>$null | Select-String 'mire|kb/s'
+            $r = '' | & "$bin/examples/sonde.exe" client 127.0.0.1:47214 essai-local 4 2>$null | Select-String 'mire|gularit|kb/s'
             "    $reglage réglages, $($l[0]), $m : $($r -join ' ; ')"
             if (-not $v.HasExited) { $v.Kill() }
         }

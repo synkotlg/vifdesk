@@ -1,6 +1,6 @@
 //! Côté poste contrôlé.
 
-use crate::flow::{Credit, Flow, Path, Rate};
+use crate::flow::{Credit, Effort, Flow, Path, Rate};
 use crate::hosting::{self, Hosting};
 use crate::door::{self, Door, Invite};
 use crate::{clip, discovery, listen, rendezvous};
@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use vifdesk_core::auth::{self, Secret, Throttle, WrongPassword};
-use vifdesk_core::codec::{EncodeParams, Encoder, FrameRef};
+use vifdesk_core::codec::{EncodeParams, Encoder, FrameRef, Half};
 use vifdesk_core::proto::{
     self, ClientMsg, DeskId, DisplayInfo, HostMsg, Tool, Verdict, MAX_CLIPBOARD, MAX_CONTROL_MSG, MAX_POINTS, PEN_COLOR,
 };
 use vifdesk_core::quic::{Bound, Identity};
 use vifdesk_core::quinn::{Connection, Incoming, RecvStream, SendStream};
+use vifdesk_core::rescue;
 use vifdesk_platform::{self as platform, board::Board, presence::Presence, Capture, Display, Input};
 
 const MAX_SESSIONS: usize = 4;
@@ -388,7 +389,7 @@ struct Pointer {
     injected: Mutex<Option<((i32, i32), Instant)>>,
 }
 
-async fn session(conn: Connection, name: String, mut tx: SendStream, mut rx: RecvStream, shared: &Arc<Shared>) {
+async fn session(conn: Connection, name: String, mut tx: SendStream, _login: RecvStream, shared: &Arc<Shared>) {
     let session = shared.next.fetch_add(1, Ordering::Relaxed);
     shared.sessions.lock().unwrap().insert(session, conn.clone());
     let addr = conn.remote_address();
@@ -442,18 +443,18 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, mut rx: Rec
         Ok::<_, anyhow::Error>(())
     };
     let images = async {
-        let mut s = conn.open_uni().await?;
+        let mut s = rescue::Tx::new(conn.clone(), conn.open_uni().await?);
         let mut rx = video_rx;
         while let Some(p) = rx.recv().await {
-            s.write_all(&(p.len() as u32).to_le_bytes()).await?;
-            s.write_all(&p).await?;
+            s.send(&p).await?;
         }
         Ok::<_, anyhow::Error>(())
     };
     let reader = async {
         let mut board = None;
+        let mut rx = rescue::Rx::new(conn.clone(), conn.accept_uni().await?, MAX_CONTROL_MSG);
         loop {
-            match proto::recv::<ClientMsg>(&mut rx, MAX_CONTROL_MSG).await? {
+            match proto::parse(&rx.recv().await?)? {
                 ClientMsg::FrameAck { seq } => flow.ack(seq),
                 ClientMsg::Settings(s) => flow.set_settings(s),
                 ClientMsg::SelectDisplay(n) => {
@@ -678,6 +679,7 @@ impl Screen {
         let start = Instant::now();
         let mut enc = Encoder::new()?;
         let mut rate = Rate::new();
+        let mut effort = Effort::new();
         let mut cursor = platform::cursor().ok();
         let mut failing: Option<Instant> = None;
         let mut noticed = false;
@@ -747,6 +749,9 @@ impl Screen {
                 let path = Path { rtt: stats.rtt, cwnd: stats.cwnd };
                 rate.update(&self.flow, &path, settings.max_fps);
                 let mut params = rate.params(settings.quality, pixels);
+                if effort.half() && params.half == Half::Auto {
+                    params.half = Half::Always;
+                }
                 params.waited_ms = std::mem::take(&mut waited).as_millis() as u64;
 
                 let gap = Duration::from_secs_f64(1.0 / (settings.max_fps.clamp(1, 240) as f64 * 1.05));
@@ -754,7 +759,12 @@ impl Screen {
 
                 let refine = enc.refine_due_in(now_ms(start)).map_or(250, |ms| ms.clamp(1, 250));
                 match self.step(&mut *cap, &mut enc, &params, Duration::from_millis(refine), start)? {
-                    Step::Sent(at) => due = due.max(at) + gap,
+                    Step::Sent(at, video) => {
+                        due = due.max(at) + gap;
+                        if let Some(took) = video {
+                            effort.video(at, took, gap);
+                        }
+                    }
                     Step::Idle => {}
                     Step::Reopen => continue 'capture,
                     Step::Closed => return Ok(()),
@@ -781,6 +791,7 @@ impl Screen {
             }
         }
         let Some(packet) = packet? else { return Ok(Step::Idle) };
+        let took = at.elapsed();
         self.flow.sent(enc.seq(), packet.len());
         log::debug!(
             "image {} octets, attente {} ms, q{} v{}, fenêtre {} : {:?}",
@@ -793,7 +804,8 @@ impl Screen {
         );
         STATS.frames.fetch_add(1, Ordering::Relaxed);
         STATS.bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
-        Ok(if self.video.blocking_send(packet).is_ok() { Step::Sent(at) } else { Step::Closed })
+        let packet = [&(packet.len() as u32).to_le_bytes(), &packet[..]].concat();
+        Ok(if self.video.blocking_send(packet).is_ok() { Step::Sent(at, enc.stats().video.then_some(took)) } else { Step::Closed })
     }
 
     fn track_cursor(&self, cursor: &mut Option<Box<dyn platform::Cursor>>) {
@@ -817,8 +829,8 @@ impl Screen {
 }
 
 enum Step {
-    /// Image envoyée, et moment où elle a été capturée.
-    Sent(Instant),
+    /// Image envoyée, moment où elle a été capturée, et temps d'encodage si elle contient de la vidéo.
+    Sent(Instant, Option<Duration>),
     Idle,
     Reopen,
     Closed,

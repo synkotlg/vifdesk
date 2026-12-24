@@ -1,7 +1,7 @@
 //! Mesure le codec seul, sans réseau ni écran : temps et taille par image en 1920x1080.
 
 use std::time::Instant;
-use vifdesk_core::codec::{Decoder, EncodeParams, Encoder, FrameRef, Rect};
+use vifdesk_core::codec::{Decoder, EncodeParams, Encoder, FrameRef, Half, Rect};
 
 const W: usize = 1920;
 const H: usize = 1080;
@@ -81,5 +81,47 @@ fn main() {
             v[v.len() / 2]
         };
         println!("{name:<26} {:>6.2} ms {:>6.2} ms {:>7.1} Ko", med(&mut te), med(&mut td), bytes as f64 / 50.0 / 1000.0);
+    }
+
+    // Une vidéo doit bouger partout à chaque image, même quand le débit manque : mieux vaut flou que figé.
+    println!("\n{:<26} {:>9} {:>9} {:>9} {:>10}", "vidéo 60 images/s", "figé", "encodage", "débit", "écart");
+    for (kbps, half) in [10_000, 5000, 2500, 1200, 600].into_iter().flat_map(|k| [(k, Half::Never), (k, Half::Always)]) {
+        let (mut enc, mut dec) = (Encoder::new().unwrap(), Decoder::new().unwrap());
+        let p = EncodeParams { video_kbps: kbps, half, refine_budget: 0, ..Default::default() };
+        let mut px = vec![0u8; W * H * 4];
+        let (mut still, mut seen, mut bytes, mut diff, mut te) = (0, 0, 0, 0u64, Vec::new());
+        let mut last = vec![Vec::new(); 8];
+        for i in 0..150 {
+            photo(&b, &mut px, 300 + (290.0 * (i as f32 * 0.03).sin()) as usize, 150 + (140.0 * (i as f32 * 0.04).cos()) as usize, full);
+            let f = FrameRef { data: &px, stride: W * 4, width: W, height: H, dirty: &[full] };
+            let t = Instant::now();
+            // Au bout de sa course, la photo peut ne pas bouger.
+            let Some(k) = enc.encode(Some(&f), &p, 1000 + i as u64 * 16).unwrap() else { continue };
+            let e = t.elapsed().as_secs_f64() * 1000.0;
+            dec.decode(&k).unwrap();
+            for (n, l) in last.iter_mut().enumerate() {
+                let row = &dec.pixels()[(n * H / 8 + 60) * W * 4..][..W * 4];
+                if i >= 30 {
+                    seen += 1;
+                    still += (row == &l[..]) as u32;
+                    let src = &px[(n * H / 8 + 60) * W * 4..][..W * 4];
+                    diff += row.iter().zip(src).enumerate().filter(|(n, _)| n % 4 != 3).map(|(_, (a, b))| a.abs_diff(*b) as u64).sum::<u64>();
+                }
+                *l = row.to_vec();
+            }
+            if i >= 30 {
+                te.push(e);
+                bytes += k.len();
+            }
+        }
+        te.sort_by(f64::total_cmp);
+        println!(
+            "{:<26} {:>7.1} % {:>6.2} ms {:>4.1} Mb/s {:>10.2}",
+            format!("{:.1} Mb/s, {}", kbps as f64 / 1000.0, if half == Half::Always { "moitié" } else { "entière" }),
+            still as f64 * 100.0 / seen as f64,
+            te[te.len() / 2],
+            bytes as f64 * 8.0 * 60.0 / 120.0 / 1e6,
+            diff as f64 / (seen as f64 * W as f64 * 3.0),
+        );
     }
 }

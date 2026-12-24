@@ -249,6 +249,54 @@ fn fenetre_deplacee_sur_liaison_saturee() {
     }
 }
 
+/// En demi-définition, l'image reste ressemblante, le reste de l'écran exact, et tout redevient net à l'arrêt.
+#[test]
+fn video_en_demi_definition() {
+    // Largeurs et hauteurs qui ne tombent pas juste une fois divisées par deux.
+    for (w, h) in [(854, 482), (1022, 638)] {
+        let mut l = Link::new();
+        l.p.video_kbps = 3000;
+        l.p.half = Half::Always;
+        let mut img = Img::new(w, h + 80, [255, 255, 255]);
+        for i in 0..30 {
+            img.photo(Rect::new(0, 0, w, h), i as f32 * 0.03);
+            img.rect(Rect::new(i * 10, h + 70, 9, 9), [i as u8 * 5, 0, 0]);
+            l.send(&img);
+        }
+        assert!(l.enc.stats().video && l.enc.stats().half);
+        assert!(l.psnr(&img) > 27.0, "{w}x{h} : {}", l.psnr(&img));
+        l.settle();
+        l.assert_exact(&img);
+    }
+}
+
+/// Le débit change sans recommencer le flux, et la définition ne change qu'une fois autour du seuil.
+#[test]
+fn debit_change_en_cours_de_video() {
+    let mut l = Link::new();
+    l.p.video_kbps = 4000;
+    let mut img = Img::new(1280, 720, [255, 255, 255]);
+    let (mut biggest, mut changes, mut half) = (0, 0, false);
+    for i in 0..90 {
+        img.photo(Rect::new(0, 0, 1280, 720), i as f32 * 0.03);
+        l.p.video_kbps = match i {
+            0..30 => 4000,
+            30..60 => 2600,
+            _ => [1700, 1900][i % 2],
+        };
+        let n = l.send(&img);
+        if (30..60).contains(&i) {
+            biggest = biggest.max(n);
+        }
+        if i > 20 && l.enc.stats().half != half {
+            half = !half;
+            changes += 1;
+        }
+    }
+    assert!(biggest < 40_000, "flux recommencé : {biggest} octets");
+    assert_eq!((changes, half), (1, true));
+}
+
 #[test]
 fn changement_de_resolution() {
     let mut l = Link::new();

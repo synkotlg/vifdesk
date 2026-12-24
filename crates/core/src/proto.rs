@@ -4,7 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, str::FromStr};
 
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// Port UDP d'écoute par défaut d'un hôte.
 pub const HOST_PORT: u16 = 47110;
 /// Port UDP de découverte sur le réseau local.
@@ -287,7 +287,11 @@ pub async fn recv_bytes(s: &mut quinn::RecvStream, max: usize) -> Result<Vec<u8>
 }
 
 pub async fn recv<T: DeserializeOwned>(s: &mut quinn::RecvStream, max: usize) -> Result<T> {
-    postcard::from_bytes(&recv_bytes(s, max).await?).context("message illisible")
+    parse(&recv_bytes(s, max).await?)
+}
+
+pub fn parse<T: DeserializeOwned>(msg: &[u8]) -> Result<T> {
+    postcard::from_bytes(msg).context("message illisible")
 }
 
 #[cfg(test)]

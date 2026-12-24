@@ -14,6 +14,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 
 - `crates/core` : codec d'écran, protocole, authentification, QUIC. Aucun appel système.
   `congestion.rs` : contrôle de congestion, fondé sur l'allongement du trajet et non sur les pertes.
+  `rescue.rs` : morceaux de secours (Reed-Solomon) envoyés en datagrammes, pour les images et les commandes du client.
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
   `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
@@ -48,6 +49,13 @@ pour mesurer ce qu'il apporte.
   liaison lente fait passer une vidéo pour des images isolées et le H.264 ne démarre jamais.
 - Débit : essayer tout changement avec `lien` (pertes, gigue, débit), pas seulement en local. Une réduction de la
   fenêtre qui ne raccourcit pas le trajet doit être annulée, sinon la gigue du Wi-Fi étouffe l'image.
+- H.264 : ne pas réactiver `skip_frames`. OpenH264 tiendrait mieux le débit, mais figerait des bandes entières (37 % de
+  l'image à 2,5 Mb/s). C'est la demi-définition (`Half`) qui fait baisser le débit. Changer le débit par `set_kbps`,
+  jamais par un nouvel encodeur : chaque nouveau flux coûte une image complète.
+- Secours : un seul flux protégé par sens (`rescue::Tx` et `Rx`), car les datagrammes ne disent pas le leur. Un petit message
+  part 4 ms avant son secours, sinon les deux sont dans le même paquet et se perdent ensemble.
+- `Rate::ceiling` retient le débit qui a saturé la liaison. Sans lui, le débit remonte jusqu'à la saturer de nouveau
+  toutes les quelques secondes, avec un arrêt visible à chaque fois.
 - Liaison saturée : l'encodeur garde une seconde le souvenir de l'attente (`Encoder::wait`). Sans lui,
   l'affinage reprend entre deux images et la vidéo redémarre sans cesse, donc une image complète à chaque fois.
 - Minuteries de tokio sous Windows : pas de 15,6 ms sans `platform::Boost`, alors que QUIC espace ses envois de 2 ms.

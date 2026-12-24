@@ -14,6 +14,7 @@ use vifdesk_core::proto::{
 };
 use vifdesk_core::quic::{self, Bound};
 use vifdesk_core::quinn::{Connection, RecvStream, SendStream};
+use vifdesk_core::rescue;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -277,7 +278,7 @@ type Events = Arc<dyn Fn(Event) + Send + Sync>;
 
 async fn run(
     conn: Connection,
-    mut tx: SendStream,
+    _login: SendStream,
     mut rx: RecvStream,
     out: mpsc::UnboundedSender<ClientMsg>,
     mut out_rx: mpsc::UnboundedReceiver<ClientMsg>,
@@ -303,6 +304,8 @@ async fn run(
     };
     drop(out);
     let writer = async {
+        // Touches, gestes et accusés de réception ont leur propre flux, protégé des pertes comme les images.
+        let mut tx = rescue::Tx::new(conn.clone(), conn.open_uni().await?);
         let mut batch = Vec::new();
         while let Some(m) = out_rx.recv().await {
             batch.push(m);
@@ -318,15 +321,14 @@ async fn run(
                 }
             }
             batch.clear();
-            tx.write_all(&buf).await?;
+            tx.send(&buf).await?;
         }
         Ok::<_, anyhow::Error>(())
     };
     let images = async {
-        let mut s = conn.accept_uni().await?;
+        let mut s = rescue::Rx::new(conn.clone(), conn.accept_uni().await?, MAX_VIDEO_MSG);
         loop {
-            let p = proto::recv_bytes(&mut s, MAX_VIDEO_MSG).await?;
-            if packets.send(p).is_err() {
+            if packets.send(s.recv().await?).is_err() {
                 bail!("image illisible");
             }
         }

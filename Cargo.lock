@@ -3521,6 +3521,7 @@ dependencies = [
  "jpeg-encoder",
  "log",
  "openh264",
+ "openh264-sys2",
  "postcard",
  "quinn",
  "quinn-proto",

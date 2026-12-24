@@ -87,6 +87,10 @@ qui ne voient que cette adresse. Cela n'arrive que si la case est cochée, ou qu
   récent, jamais une file d'images en retard.
 - Quelques paquets perdus, courants en Wi-Fi, ne ralentissent pas l'envoi. Seule une file d'attente qui se
   forme le fait, car c'est elle qui crée du retard.
+- Chaque image, touche ou geste part avec un petit secours calculé, qui remplace un paquet perdu sans attendre son
+  renvoi. C'est ce renvoi qui figeait l'image par à-coups.
+- Quand le débit ou le processeur ne suit pas, la vidéo passe en demi-définition au lieu de sauter des images. Le
+  texte et l'image à l'arrêt restent exacts.
 - Aucune activité quand rien ne bouge.
 
 Mesures, hôte et client sur la même machine virtuelle Linux (4 coeurs à 2,1 GHz, sans carte graphique) :
@@ -96,7 +100,7 @@ Mesures, hôte et client sur la même machine virtuelle Linux (4 coeurs à 2,1 G
 | Écran immobile, session ouverte | aucun envoi | 0,1 % |
 | Frappe au clavier jusqu'à l'image décodée | 2 ms (médiane) | |
 | Terminal qui défile en continu | 55 images/s, 1,1 Mb/s | 20 à 26 % |
-| Vidéo 1700x900 à 60 images/s | 54 images/s, 7,8 Mb/s | 90 à 108 % |
+| Vidéo 1700x900 à 60 images/s | 59 images/s, 12 Mb/s | 122 % |
 | Même frappe, réseau simulé à 40 ms aller-retour | 43 ms | |
 
 À travers une liaison simulée, images différentes reçues par seconde pour une source à 60 images/s, et âge
@@ -104,16 +108,21 @@ médian de l'image à l'arrivée. Trois contenus : vidéo, page qui défile, fen
 
 | Liaison (aller simple, gigue, pertes, débit) | Vidéo | Page | Fenêtre |
 |---|---|---|---|
-| Réseau local | 60, 18 ms | 60, 17 ms | 61, 19 ms |
-| Wi-Fi (2 ms, 8 ms, 0,5 %, 60 Mb/s) | 57, 32 ms | 57, 26 ms | 54, 30 ms |
-| Wi-Fi faible (3 ms, 30 ms, 2 %, 25 Mb/s) | 34, 54 ms | 39, 47 ms | 30, 57 ms |
-| Fibre (10 ms, 3 ms, 0,3 %, 50 Mb/s) | 56, 37 ms | 58, 29 ms | 53, 34 ms |
-| Envoi lent (20 ms, 5 ms, 0,3 %, 8 Mb/s) | 49, 54 ms | 48, 47 ms | 29, 54 ms |
+| Réseau local | 60, 18 ms | 60, 15 ms | 60, 20 ms |
+| Wi-Fi (2 ms, 8 ms, 0,5 %, 60 Mb/s) | 60, 31 ms | 60, 24 ms | 60, 30 ms |
+| Wi-Fi faible (3 ms, 30 ms, 2 %, 25 Mb/s) | 60, 51 ms | 58, 45 ms | 59, 48 ms |
+| Fibre (10 ms, 3 ms, 0,3 %, 50 Mb/s) | 60, 34 ms | 60, 29 ms | 60, 31 ms |
+| Envoi lent (20 ms, 5 ms, 0,3 %, 8 Mb/s) | 60, 55 ms | 59, 45 ms | 55, 51 ms |
 
-Avec un envoi de 1 Mb/s, un grand mouvement reste saccadé : environ 3 images par seconde.
+Source en 1280x720. Sur le Wi-Fi faible, l'image se figeait plus de 50 ms cinq à sept fois par seconde avant les
+secours ; moins d'une fois par seconde depuis. La frappe y revient en moins de 65 ms dans 95 % des cas, contre
+environ 190 ms.
+
+Avec un envoi de 1 Mb/s, une vidéo tient environ 54 images par seconde, mais un grand mouvement de fenêtre reste
+saccadé : environ 14.
 
 Sous Windows Server 2025 virtualisé, sans carte graphique, en 1024x768 : 57 images/s en vidéo et 55 pour une
-fenêtre déplacée en local, 56 et 53 sur la fibre simulée. La frappe met environ 24 ms à revenir à l'écran. Aucune
+fenêtre déplacée en local, 56 et 53 sur la fibre simulée (mesuré avant les secours et la demi-définition). La frappe met environ 24 ms à revenir à l'écran. Aucune
 mesure n'a encore été faite sur un PC Windows ordinaire, et Vifdesk n'a pas été comparé directement à AnyDesk.
 
 ## Sécurité

@@ -19,8 +19,13 @@ const HEAVY: usize = 600;
 const HEAVY_FRAME: usize = 40_000;
 /// Une tuile photographique modifiée ce nombre de fois de suite est considérée comme de la vidéo.
 const HOT: u8 = 6;
+/// De même, pour une tuile qui touche une vidéo en cours.
+const HOT_NEAR: u8 = 2;
 const HOT_GAP_MS: u64 = 150;
 const VIDEO_MIN_TILES: usize = 12;
+/// Débit par million de pixels, en kb/s, sous lequel la vidéo passe en demi-définition, et au-dessus duquel elle en sort.
+const HALF_BELOW: usize = 2000;
+const HALF_ABOVE: usize = 3000;
 const VIDEO_IDLE_MS: u64 = 300;
 /// Délai de calme avant de repasser une zone avec perte en qualité finale.
 pub(super) const REFINE_DELAY_MS: u64 = 200;
@@ -44,11 +49,21 @@ pub enum Refine {
     High,
 }
 
+/// Vidéo en demi-définition, remise à la taille de l'écran chez le client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Half {
+    Never,
+    /// Quand le débit ne suffit pas à une image entière correcte.
+    Auto,
+    Always,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct EncodeParams {
     pub jpeg_quality: u8,
     pub video_kbps: u32,
     pub allow_video: bool,
+    pub half: Half,
     pub refine: Refine,
     /// Nombre maximal de tuiles affinées dans cette image.
     pub refine_budget: usize,
@@ -59,7 +74,7 @@ pub struct EncodeParams {
 
 impl Default for EncodeParams {
     fn default() -> Self {
-        Self { jpeg_quality: 75, video_kbps: 8000, allow_video: true, refine: Refine::Lossless, refine_budget: 64, waited_ms: 0 }
+        Self { jpeg_quality: 75, video_kbps: 8000, allow_video: true, half: Half::Auto, refine: Refine::Lossless, refine_budget: 64, waited_ms: 0 }
     }
 }
 
@@ -70,6 +85,7 @@ pub struct EncoderStats {
     pub photo_tiles: usize,
     pub refined_tiles: usize,
     pub video: bool,
+    pub half: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -325,7 +341,11 @@ impl Encoder {
         };
         photos.iter().for_each(|t| self.tiles[*t].fidelity = Fidelity::Lossy);
         let costly = busy && self.last_len > HEAVY_FRAME;
-        for t in photos.iter().chain(heavy.iter().filter(|_| costly)) {
+        // Ce qui déborde d'une vidéo, comme la fenêtre qu'on déplace, saturerait de nouveau la liaison.
+        let near = self.near_video(p);
+        let joins = |t: &usize| near.is_some_and(|n| n.contains(&self.tile_rect(t % cols, t / cols)));
+        let heavy: Vec<usize> = heavy.into_iter().filter(|t| costly || joins(t)).collect();
+        for t in photos.iter().chain(&heavy) {
             let s = &mut self.tiles[*t];
             s.heat = if now_ms <= s.heat_ms + HOT_GAP_MS + p.waited_ms { s.heat.saturating_add(step) } else { 1 };
             s.heat_ms = now_ms;
@@ -428,34 +448,45 @@ impl Encoder {
         (r.y / TILE..=(r.bottom() - 1) / TILE).flat_map(move |ty| (x0..=x1).map(move |tx| ty * cols + tx))
     }
 
+    /// Abords d'une vidéo en cours, si les images exactes qui s'y ajoutent dépassent ce que la liaison peut porter.
+    fn near_video(&self, p: &EncodeParams) -> Option<Rect> {
+        // Quatre images de vidéo à 60 par seconde.
+        let fair = p.video_kbps as usize * 1000 / 8 / 15;
+        let v = self.video.as_ref().filter(|_| p.waited_ms > BUSY_MS || self.last_len > fair)?;
+        Some(v.enc.rect.grow(2 * TILE).clip(self.w, self.h))
+    }
+
     /// Met à jour la zone vidéo et retire de `changes` les tuiles qu'elle prend en charge.
     fn encode_video(&mut self, f: &FrameRef, p: &EncodeParams, changes: &mut Vec<Change>, now_ms: u64, trail: &mut Vec<u8>) {
         if !p.allow_video {
             self.video = None;
             return;
         }
-        let hot: Vec<usize> = (0..self.tiles.len())
-            .filter(|t| self.tiles[*t].heat >= HOT && now_ms <= self.tiles[*t].heat_ms + HOT_GAP_MS + p.waited_ms)
-            .collect();
         let current = self.video.as_ref().map(|v| v.enc.rect);
+        let near = self.near_video(p);
+        let hot: Vec<usize> = (0..self.tiles.len())
+            .filter(|t| {
+                let s = &self.tiles[*t];
+                let joins = near.is_some_and(|n| n.contains(&self.tile_rect(t % self.cols, t / self.cols)));
+                s.heat >= if joins { HOT_NEAR } else { HOT } && now_ms <= s.heat_ms + HOT_GAP_MS + p.waited_ms
+            })
+            .collect();
         let outside = hot.iter().filter(|t| {
             let r = self.tile_rect(**t % self.cols, **t / self.cols);
             current.is_none_or(|c| !c.contains(&r))
         });
         if outside.count() >= VIDEO_MIN_TILES {
-            let busy = p.waited_ms > BUSY_MS;
+            let tight = p.waited_ms > BUSY_MS || near.is_some();
             let mut area = hot.iter().fold(Rect::new(0, 0, 0, 0), |a, t| a.union(&self.tile_rect(t % self.cols, t / self.cols)));
-            if busy {
+            if tight {
                 // Chaque nouvelle zone coûte une image complète : on la prend assez large pour qu'elle dure.
-                area = area.union(&current.unwrap_or(area));
-                let (x, y) = (area.x.saturating_sub(2 * TILE), area.y.saturating_sub(2 * TILE));
-                area = Rect::new(x, y, area.right() + 2 * TILE - x, area.bottom() + 2 * TILE - y).clip(self.w, self.h);
+                area = area.union(&current.unwrap_or(area)).grow(2 * TILE).clip(self.w, self.h);
             }
             // openh264 exige des dimensions paires ; une colonne ou ligne impaire reste en tuiles.
             let area = Rect::new(area.x, area.y, area.w & !1, area.h & !1);
             let total = area.w.div_ceil(TILE) * area.h.div_ceil(TILE);
-            if hot.len() * if busy { 5 } else { 2 } >= total {
-                match VideoEncoder::new(area, p.video_kbps) {
+            if hot.len() * if tight { 5 } else { 2 } >= total {
+                match VideoEncoder::new(area, p.video_kbps, wants_half(p, area, None)) {
                     Ok(enc) => self.video = Some(Video { enc, last_change_ms: now_ms, activity: 1.0 }),
                     Err(e) => log::warn!("H.264 indisponible, la vidéo reste en JPEG : {e}"),
                 }
@@ -484,32 +515,43 @@ impl Encoder {
             return;
         }
         v.last_change_ms = now_ms;
-        for (t, r) in &inside {
-            for y in r.y..r.bottom() {
-                let src = &f.data[y * f.stride + r.x * 4..][..r.w * 4];
-                self.prev[y * stride + r.x * 4..][..r.w * 4].copy_from_slice(src);
+        // En plein écran, cette recopie prendrait à elle seule autant de temps que l'encodage sur un seul coeur.
+        let cols = self.cols;
+        self.prev.par_chunks_mut(stride * TILE).enumerate().for_each(|(ty, band)| {
+            let from = inside.partition_point(|(t, _)| t / cols < ty);
+            for (_, r) in inside[from..].iter().take_while(|(t, _)| t / cols == ty) {
+                for y in r.y..r.bottom() {
+                    let src = &f.data[y * f.stride + r.x * 4..][..r.w * 4];
+                    band[(y - ty * TILE) * stride + r.x * 4..][..r.w * 4].copy_from_slice(src);
+                }
             }
+        });
+        for (t, _) in &inside {
             let s = &mut self.tiles[*t];
             s.heat = s.heat.saturating_add(1);
             s.heat_ms = now_ms;
         }
-        let kbps = v.enc.kbps;
-        if kbps.abs_diff(p.video_kbps) * 3 > kbps {
-            // Le débit visé a nettement changé : on repart avec un encodeur neuf.
-            if let Ok(enc) = VideoEncoder::new(area, p.video_kbps) {
+        let half = wants_half(p, area, Some(v.enc.half));
+        if half != v.enc.half {
+            // Seul un changement de définition impose de recommencer le flux.
+            if let Ok(enc) = VideoEncoder::new(area, p.video_kbps, half) {
                 v.enc = enc;
             }
+        } else if v.enc.kbps.abs_diff(p.video_kbps) * 10 > v.enc.kbps {
+            v.enc.set_kbps(p.video_kbps);
         }
         match v.enc.encode(&self.prev, stride) {
             Ok((fresh, bands)) => {
                 for (i, (rect, data)) in bands.iter().enumerate() {
                     self.raw.push(op::H264);
                     tile::put_rect(&mut self.raw, *rect);
-                    self.raw.extend_from_slice(&[i as u8, fresh as u8]);
+                    let flags = if fresh { op::FRESH } else { 0 } | if v.enc.half { op::HALF } else { 0 };
+                    self.raw.extend_from_slice(&[i as u8, flags]);
                     self.raw.extend_from_slice(&(data.len() as u32).to_le_bytes());
                     trail.extend_from_slice(data);
                 }
                 self.stats.video = true;
+                self.stats.half = v.enc.half;
                 for t in self.tiles_in(area).collect::<Vec<_>>() {
                     self.tiles[t].fidelity = Fidelity::Lossy;
                     self.tiles[t].changed_ms = now_ms;
@@ -622,6 +664,19 @@ impl Encoder {
         out[HEADER_LEN - 4..HEADER_LEN].copy_from_slice(&zlen.to_le_bytes());
         out.extend_from_slice(trail);
         Ok(out)
+    }
+}
+
+/// `now` : définition actuelle. L'écart entre les deux seuils évite d'hésiter, car chaque changement coûte une
+/// image complète.
+fn wants_half(p: &EncodeParams, area: Rect, now: Option<bool>) -> bool {
+    match p.half {
+        Half::Never => false,
+        Half::Always => true,
+        Half::Auto => {
+            let per_mpx = p.video_kbps as usize * 1_000_000 / area.area().max(1);
+            per_mpx < if now == Some(true) { HALF_ABOVE } else { HALF_BELOW }
+        }
     }
 }
 

@@ -96,6 +96,7 @@ fn main() -> Result<()> {
                 let before = s.screen().stats;
                 let t = Instant::now();
                 let (mut ages, mut last) = (Vec::new(), None);
+                let mut shown: Vec<Instant> = Vec::new();
                 while t.elapsed().as_secs_f64() < secs {
                     match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(Event::Closed(w)) => anyhow::bail!("fermé : {w}"),
@@ -103,6 +104,7 @@ fn main() -> Result<()> {
                             let (stamp, age) = stamp(&s);
                             if last.replace(stamp) != Some(stamp) && age < 60_000 {
                                 ages.push(age);
+                                shown.push(Instant::now());
                             }
                         }
                         _ => {}
@@ -116,6 +118,16 @@ fn main() -> Result<()> {
                         ages[ages.len() / 2],
                         ages[ages.len() * 95 / 100]
                     );
+                    // Ce que l'oeil remarque : des images espacées irrégulièrement, et les arrêts.
+                    let mut gaps: Vec<f64> = shown.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0).collect();
+                    gaps.sort_by(f64::total_cmp);
+                    if let Some(max) = gaps.last() {
+                        println!(
+                            "régularité : 95e centile {:.0} ms entre deux images, plus long arrêt {max:.0} ms, {} arrêts de plus de 50 ms",
+                            gaps[gaps.len() * 95 / 100],
+                            gaps.iter().filter(|g| **g > 50.0).count()
+                        );
+                    }
                 }
                 let a = s.screen().stats;
                 let n = a.frames - before.frames;

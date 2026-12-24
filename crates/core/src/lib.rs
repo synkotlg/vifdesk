@@ -5,5 +5,6 @@ pub mod codec;
 mod congestion;
 pub mod proto;
 pub mod quic;
+pub mod rescue;
 
 pub use quinn;

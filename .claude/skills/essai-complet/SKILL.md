@@ -20,9 +20,11 @@ Outils : `xvfb openbox xterm xdotool xclip imagemagick`.
    `latency` mesure de la touche envoyée à l'image décodée. L'écran doit être calme et une fenêtre de
    saisie active. Référence sur la même machine : environ 2 ms.
 4. Fluidité : `DISPLAY=:11 target/fast/examples/mire 1280 720 60 30 video` (ou `page`, `fenetre`), puis client avec
-   une durée en dernier argument. Il affiche les images différentes par seconde et l'âge de l'image reçue.
+   une durée en dernier argument. Il affiche les images différentes par seconde, l'âge de l'image reçue et la régularité
+   (plus long arrêt, nombre d'arrêts de plus de 50 ms) : c'est elle que l'oeil remarque, plus que la moyenne.
    Passer par une liaison simulée, `lien PORT 127.0.0.1:47110 DELAI GIGUE PERTES DEBIT TAMPON` :
-   Wi-Fi `2 8 0.5 60 100`, Wi-Fi faible `3 30 2 25 100`, fibre `10 3 0.3 50 100`, envoi lent `20 5 0.3 8 150`.
+   Wi-Fi `2 8 0.5 60 100`, Wi-Fi faible `3 30 2 25 100`, fibre `10 3 0.3 50 100`, envoi lent `20 5 0.3 8 150`,
+   très lent `20 5 0.3 1 150`. Refaire aussi `latency` sur le Wi-Fi faible : les touches se perdent comme les images.
    Les résultats varient d'un essai à l'autre : en faire deux avant de conclure. `RUST_LOG=vifdesk_engine=debug`
    sur l'hôte détaille chaque image.
 5. Interface réelle : `vifdesk` sur `:11`, `vifdesk view 127.0.0.1` sur un second écran virtuel, piloté par

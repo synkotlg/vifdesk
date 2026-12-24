@@ -8,6 +8,7 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVSource;
 use openh264::OpenH264API;
+use openh264_sys2::{SBitrateInfo, ENCODER_OPTION, ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, ENCODER_OPTION_TRACE_LEVEL, SPATIAL_LAYER_0, SPATIAL_LAYER_ALL};
 use rayon::prelude::*;
 
 #[derive(Default)]
@@ -47,6 +48,18 @@ struct Band {
     rect: Rect,
     enc: Encoder,
     yuv: I420,
+    /// Image réduite de moitié, en mode demi-définition.
+    small: Vec<u8>,
+    bps: u32,
+}
+
+/// Dimensions du flux d'une zone, toujours paires. En demi-définition, le bord est complété si besoin.
+fn coded(r: Rect, half: bool) -> (usize, usize) {
+    if half {
+        (r.w.div_ceil(4) * 2, r.h.div_ceil(4) * 2)
+    } else {
+        (r.w, r.h)
+    }
 }
 
 /// Zone d'une bande et son flux H.264.
@@ -55,32 +68,50 @@ pub type BandData = (Rect, Vec<u8>);
 pub struct VideoEncoder {
     pub rect: Rect,
     pub kbps: u32,
+    /// Demi-définition : quatre fois moins de pixels à coder, à transmettre et à décoder.
+    pub half: bool,
     bands: Vec<Band>,
     fresh: bool,
 }
 
 impl VideoEncoder {
     /// Les dimensions de `rect` doivent être paires.
-    pub fn new(rect: Rect, kbps: u32) -> Result<Self> {
+    pub fn new(rect: Rect, kbps: u32, half: bool) -> Result<Self> {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let n = (rect.area() / BAND_PIXELS).clamp(1, MAX_BANDS.min(cores));
-        // Hauteurs multiples de 16, la taille des macroblocs.
-        let step = (rect.h / n).next_multiple_of(16);
+        let (w, h) = coded(rect, half);
+        let n = (w * h / if half { BAND_PIXELS / 2 } else { BAND_PIXELS }).clamp(1, MAX_BANDS.min(cores));
+        // Hauteurs multiples de 16 dans le flux, la taille des macroblocs.
+        let step = (rect.h / n).next_multiple_of(if half { 32 } else { 16 });
         let bands = (0..n)
             .map(|i| Rect::new(rect.x, rect.y + (i * step).min(rect.h), rect.w, step.min(rect.h.saturating_sub(i * step))))
             .filter(|r| !r.is_empty())
-            .map(|r| Band::new(r, kbps as usize * r.area() / rect.area()))
+            .map(|r| Band::new(r, share(kbps, r, rect), half))
             .collect::<Result<_>>()?;
-        Ok(Self { rect, kbps, bands, fresh: true })
+        Ok(Self { rect, kbps, half, bands, fresh: true })
+    }
+
+    /// Change le débit visé sans recommencer le flux : une image complète coûterait cher à une liaison lente.
+    pub fn set_kbps(&mut self, kbps: u32) {
+        for b in &mut self.bands {
+            b.set_bps(share(kbps, b.rect, self.rect));
+        }
+        self.kbps = kbps;
     }
 
     /// Renvoie `(première image du flux, données de chaque bande)`. Les données peuvent être vides.
     pub fn encode(&mut self, img: &[u8], stride: usize) -> Result<(bool, Vec<BandData>)> {
+        let half = self.half;
         let out = self
             .bands
             .par_iter_mut()
             .map(|b| {
-                to_i420(img, stride, b.rect, &mut b.yuv);
+                if half {
+                    let (w, h) = (b.yuv.w, b.yuv.h);
+                    halve(img, stride, b.rect, w, h, &mut b.small);
+                    to_i420(&b.small, w * 4, Rect::new(0, 0, w, h), &mut b.yuv);
+                } else {
+                    to_i420(img, stride, b.rect, &mut b.yuv);
+                }
                 Ok((b.rect, b.enc.encode(&b.yuv)?.to_vec()))
             })
             .collect::<Result<_>>()?;
@@ -88,24 +119,55 @@ impl VideoEncoder {
     }
 }
 
+/// Part du débit d'une bande, en bits par seconde.
+fn share(kbps: u32, band: Rect, all: Rect) -> u32 {
+    (kbps as usize * band.area() / all.area()).max(100) as u32 * 1000
+}
+
 impl Band {
-    fn new(rect: Rect, kbps: usize) -> Result<Self> {
+    fn new(rect: Rect, bps: u32, half: bool) -> Result<Self> {
         let cfg = EncoderConfig::new()
             .usage_type(UsageType::CameraVideoRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
-            .bitrate(BitRate::from_bps(kbps.max(100) as u32 * 1000))
+            .bitrate(BitRate::from_bps(bps))
             .max_frame_rate(FrameRate::from_hz(60.0))
             .complexity(Complexity::Low)
-            .skip_frames(true)
+            // Sauter des images tiendrait mieux le débit, mais figerait des bandes entières : la fluidité passe avant.
+            .skip_frames(false)
             .scene_change_detect(false)
             .adaptive_quantization(false)
             .background_detection(false)
             .intra_frame_period(IntraFramePeriod::from_num_frames(0))
             .num_threads(1);
         let enc = Encoder::with_api_config(OpenH264API::from_source(), cfg)?;
-        let (w, h) = (rect.w, rect.h);
+        let (w, h) = coded(rect, half);
         let yuv = I420 { w, h, y: vec![0; w * h], u: vec![0; w * h / 4], v: vec![0; w * h / 4] };
-        Ok(Self { rect, enc, yuv })
+        let mut band = Self { rect, enc, yuv, small: Vec::new(), bps };
+        // OpenH264 écrit sinon un avertissement à chaque flux.
+        band.set(ENCODER_OPTION_TRACE_LEVEL, &mut 0i32);
+        Ok(band)
+    }
+
+    fn set<T>(&mut self, option: ENCODER_OPTION, value: &mut T) {
+        // SAFETY: chaque appel de ce fichier passe le type attendu par l'option ; OpenH264 le copie aussitôt.
+        let r = unsafe { self.enc.raw_api().set_option(option, std::ptr::from_mut(value).cast()) };
+        if r != 0 {
+            log::warn!("réglage H.264 {option} refusé : {r}");
+        }
+    }
+
+    fn set_bps(&mut self, bps: u32) {
+        // Le plafond d'abord quand le débit monte, en dernier quand il baisse : il doit toujours rester au-dessus.
+        let mut order = [ENCODER_OPTION_MAX_BITRATE, ENCODER_OPTION_BITRATE];
+        if self.bps > bps {
+            order.reverse();
+        }
+        for option in order {
+            for layer in [SPATIAL_LAYER_ALL, SPATIAL_LAYER_0] {
+                self.set(option, &mut SBitrateInfo { iLayer: layer, iBitrate: bps as i32 });
+            }
+        }
+        self.bps = bps;
     }
 }
 
@@ -114,6 +176,7 @@ pub struct Job<'a> {
     pub dec: &'a mut VideoDecoder,
     pub data: &'a [u8],
     pub rect: Rect,
+    pub half: bool,
     pub rows: &'a mut [u8],
 }
 
@@ -131,9 +194,13 @@ pub fn decode_all(jobs: Vec<Job>, stride: usize) -> Result<()> {
     jobs.into_par_iter().try_for_each(|j| {
         let r = j.rect;
         let Some(yuv) = j.dec.dec.decode(j.data)? else { return Ok(()) };
-        anyhow::ensure!(yuv.dimensions() == (r.w, r.h), "dimensions vidéo inattendues");
+        anyhow::ensure!(yuv.dimensions() == coded(r, j.half), "dimensions vidéo inattendues");
         let (sy, su, sv) = yuv.strides();
         let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
+        if j.half {
+            grow((y, sy), (u, su), (v, sv), r, j.rows, stride);
+            return Ok(());
+        }
         let mut chroma = vec![[0i32; 3]; r.w];
         for (i, rows) in j.rows.chunks_mut(stride * 2).enumerate() {
             for ((c, u), v) in chroma.chunks_exact_mut(2).zip(&u[i * su..][..r.w / 2]).zip(&v[i * sv..][..r.w / 2]) {
@@ -152,6 +219,75 @@ pub fn decode_all(jobs: Vec<Job>, stride: usize) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Moyenne arrondie de deux lignes d'octets.
+fn blend(a: &[u8], b: &[u8], out: &mut [u8]) {
+    for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+        *o = ((*a as u16 + *b as u16 + 1) >> 1) as u8;
+    }
+}
+
+/// Double une ligne en largeur : un point sur deux est la moyenne de ses voisins.
+fn widen(src: &[u8], out: &mut [u8]) {
+    let n = src.len();
+    for (o, w) in out.as_chunks_mut::<2>().0.iter_mut().zip(src.windows(2)) {
+        *o = [w[0], ((w[0] as u16 + w[1] as u16 + 1) >> 1) as u8];
+    }
+    out[2 * n - 2..2 * n].fill(src[n - 1]);
+}
+
+type Plane<'a> = (&'a [u8], usize);
+
+/// Remet une bande en demi-définition à la taille de l'écran, en lissant luminance et couleurs.
+fn grow(y: Plane, u: Plane, v: Plane, r: Rect, rows: &mut [u8], stride: usize) {
+    let (w, h) = coded(r, true);
+    let line = |p: Plane<'_>, i: usize, n: usize, out: &mut [u8]| widen(&p.0[i * p.1..][..n], out);
+    let (mut y0, mut y1, mut mid) = (vec![0; w * 2], vec![0; w * 2], vec![0; w * 2]);
+    let (mut c, mut us, mut vs) = (vec![0; w], vec![0; w * 2], vec![0; w * 2]);
+    line(y, 0, w, &mut y1);
+    for (i, pair) in rows.chunks_mut(stride * 2).enumerate() {
+        std::mem::swap(&mut y0, &mut y1);
+        line(y, (i + 1).min(h - 1), w, &mut y1);
+        blend(&y0, &y1, &mut mid);
+        if i % 2 == 0 {
+            line(u, i / 2, w / 2, &mut c);
+            widen(&c, &mut us);
+            line(v, i / 2, w / 2, &mut c);
+            widen(&c, &mut vs);
+        }
+        for (row, y) in pair.chunks_exact_mut(stride).zip([&y0, &mid]) {
+            let dst = row[r.x * 4..][..r.w * 4].as_chunks_mut::<4>().0;
+            for (((d, y), u), v) in dst.iter_mut().zip(y.iter()).zip(&us).zip(&vs) {
+                let (y, u, v) = (*y as i32, *u as i32 - 128, *v as i32 - 128);
+                let b = (y + ((454 * u) >> 8)).clamp(0, 255);
+                let g = (y - ((88 * u + 183 * v) >> 8)).clamp(0, 255);
+                let r = (y + ((359 * v) >> 8)).clamp(0, 255);
+                *d = (b | g << 8 | r << 16 | 0xFF << 24).to_le_bytes();
+            }
+        }
+    }
+}
+
+/// Réduit une zone de moitié, par moyenne de quatre pixels. Au-delà du bord, le dernier pixel est répété.
+fn halve(img: &[u8], stride: usize, r: Rect, w: usize, h: usize, out: &mut Vec<u8>) {
+    out.resize(w * h * 4, 0);
+    for (i, dst) in out.chunks_exact_mut(w * 4).enumerate() {
+        let row = |y: usize| &img[(r.y + y.min(r.h - 1)) * stride + r.x * 4..][..r.w * 4];
+        let (a, b) = (row(i * 2), row(i * 2 + 1));
+        let whole = r.w / 2;
+        for ((d, a), b) in dst.as_chunks_mut::<4>().0.iter_mut().zip(a.as_chunks::<8>().0).zip(b.as_chunks::<8>().0) {
+            let (a, b) = (u64::from_le_bytes(*a), u64::from_le_bytes(*b));
+            // Deux octets sur quatre à la fois, avec la place pour la retenue.
+            const M: u64 = 0x00FF_00FF_00FF_00FF;
+            let (lo, hi) = ((a & M) + (b & M), (a >> 8 & M) + (b >> 8 & M));
+            let sum = |v: u64| ((v as u32).wrapping_add((v >> 32) as u32).wrapping_add(0x0002_0002) >> 2) & 0x00FF_00FF;
+            *d = (sum(lo) | sum(hi) << 8).to_le_bytes();
+        }
+        for x in whole..w {
+            dst.copy_within((x - 1) * 4..x * 4, x * 4);
+        }
+    }
 }
 
 /// Luminance d'une ligne de pixels.
@@ -178,6 +314,48 @@ fn to_i420(img: &[u8], stride: usize, r: Rect, out: &mut I420) {
             let (bl, gr, re) = (s(0), s(1), s(2));
             *u = (((128 * bl - 85 * gr - 43 * re) >> 10) + 128) as u8;
             *v = (((128 * re - 107 * gr - 21 * bl) >> 10) + 128) as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demi_definition_a_toutes_les_tailles() {
+        for (w, h) in [(64, 64), (66, 70), (130, 98), (254, 258)] {
+            let r = Rect::new(4, 2, w, h);
+            let stride = (w + 10) * 4;
+            // Dégradé doux : l'aller-retour doit le rendre presque identique, bords compris.
+            let mut img = vec![255u8; stride * (h + 4)];
+            for (i, p) in img.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i % (w + 10), i / (w + 10));
+                p[..3].copy_from_slice(&[(x / 2) as u8, (y / 2) as u8, 128]);
+            }
+            let mut enc = VideoEncoder::new(r, 4000, true).unwrap();
+            let (fresh, bands) = enc.encode(&img, stride).unwrap();
+            assert!(fresh && bands.len() == 1);
+            let mut out = vec![0u8; img.len()];
+            let mut run = |half| {
+                let mut dec = VideoDecoder::new().unwrap();
+                let rows = &mut out[r.y * stride..r.bottom() * stride];
+                decode_all(vec![Job { dec: &mut dec, data: &bands[0].1, rect: r, half, rows }], stride)
+            };
+            assert!(run(false).is_err(), "taille non vérifiée");
+            run(true).unwrap();
+            for y in 0..h + 4 {
+                for x in 0..w + 10 {
+                    let p = y * stride + x * 4;
+                    let inside = (r.x..r.right()).contains(&x) && (r.y..r.bottom()).contains(&y);
+                    if inside {
+                        let gap = (0..3).map(|c| img[p + c].abs_diff(out[p + c])).max().unwrap();
+                        assert!(gap < 14, "{w}x{h} en {x},{y} : écart {gap}");
+                    } else {
+                        assert_eq!(out[p..p + 4], [0; 4], "débordement en {x},{y}");
+                    }
+                }
+            }
         }
     }
 }

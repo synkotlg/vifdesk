@@ -27,6 +27,9 @@ pub struct Decoder {
     video: [Option<VideoDecoder>; h264::MAX_BANDS],
 }
 
+/// Bande de vidéo reçue : zone, numéro, demi-définition, données.
+type Band<'a> = (Rect, usize, bool, &'a [u8]);
+
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -115,7 +118,7 @@ impl Decoder {
     fn apply(&mut self, raw: &[u8], trail: &mut Reader, out: &mut Decoded) -> Result<()> {
         let mut r = Reader(raw);
         let mut jpegs: Vec<(Rect, &[u8])> = Vec::new();
-        let mut videos: Vec<(Rect, usize, &[u8])> = Vec::new();
+        let mut videos: Vec<Band> = Vec::new();
         let mut pal = [[0, 0, 0, 255u8]; 256];
         while !r.0.is_empty() {
             let code = r.u8()?;
@@ -159,13 +162,15 @@ impl Decoder {
                     ensure!(rect.w % 2 == 0 && rect.h % 2 == 0, "zone vidéo invalide");
                     let band = r.u8()? as usize;
                     ensure!(band < h264::MAX_BANDS, "bande vidéo invalide");
-                    if r.u8()? == 1 {
+                    let flags = r.u8()?;
+                    ensure!(flags & !(op::FRESH | op::HALF) == 0, "réglage vidéo inconnu");
+                    if flags & op::FRESH != 0 {
                         self.video[band] = Some(VideoDecoder::new()?);
                     }
                     let n = r.u32()?;
                     let data = trail.take(n)?;
                     if n > 0 {
-                        videos.push((rect, band, data));
+                        videos.push((rect, band, flags & op::HALF != 0, data));
                     }
                 }
                 _ => bail!("opération inconnue {code}"),
@@ -183,7 +188,7 @@ impl Decoder {
         }
         Ok(())
     }
-    fn decode_videos(&mut self, videos: &mut [(Rect, usize, &[u8])]) -> Result<()> {
+    fn decode_videos(&mut self, videos: &mut [Band]) -> Result<()> {
         if videos.is_empty() {
             return Ok(());
         }
@@ -193,13 +198,13 @@ impl Decoder {
         let mut decoders: Vec<Option<&mut VideoDecoder>> = self.video.iter_mut().map(Option::as_mut).collect();
         let (mut rest, mut at) = (&mut self.fb[..], 0);
         let mut jobs = Vec::new();
-        for (rect, band, data) in videos.iter() {
+        for (rect, band, half, data) in videos.iter() {
             ensure!(rect.y >= at, "bandes vidéo superposées");
             let (_, tail) = rest.split_at_mut((rect.y - at) * stride);
             let (rows, tail) = tail.split_at_mut(rect.h * stride);
             (rest, at) = (tail, rect.bottom());
             let dec = decoders[*band].take().context("bande vidéo sans début ou répétée")?;
-            jobs.push(h264::Job { dec, data, rect: *rect, rows });
+            jobs.push(h264::Job { dec, data, rect: *rect, half: *half, rows });
         }
         h264::decode_all(jobs, stride)
     }

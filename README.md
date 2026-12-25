@@ -147,6 +147,10 @@ Envoi de fichiers, déjà compressés (le cas le plus défavorable) :
 | Wi-Fi 60 Mb/s | 7,2 Mo/s | 96 % |
 | Wi-Fi faible, 25 Mb/s | 2,5 Mo/s | 80 % |
 
+Sous Windows Server 2025 virtualisé, les deux postes sur la même machine et son disque : 1 Go envoyé en 4,8 s (222 Mo/s),
+récupéré en 8,4 s (128 Mo/s). Pendant une récupération à travers une fibre simulée à 100 Mb/s, une vidéo y garde
+56 images par seconde, avec 80 ms de délai.
+
 En pratique, c'est l'envoi de la connexion Internet, ou un disque lent, qui fixe la vitesse. Pendant un transfert sur
 la fibre simulée, une vidéo garde 57 images par seconde ou plus ; son délai passe de 36 à 57 ms en récupération.
 

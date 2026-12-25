@@ -2,6 +2,7 @@
 name: Windows
 on:
   push:
+    branches-ignore: [main]
     paths: ["crates/**", "Cargo.*", ".cargo/**", "scripts/verif-windows.ps1", ".github/workflows/windows.yml"]
 concurrency:
   group: windows-${{ github.ref }}

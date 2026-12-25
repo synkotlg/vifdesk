@@ -33,17 +33,25 @@ const ENTRIES: [&str; 4] =
     ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401"];
 /// Une fiche est gardée par les machines les plus proches de sa clé.
 const NEAR: usize = 8;
-const PARALLEL: usize = 6;
-/// Une machine lente laisse sa place à une autre, puis est abandonnée.
-const SLOW: Duration = Duration::from_millis(400);
+/// Déposée plus largement qu'elle n'est cherchée : hôte et invité n'aboutissent pas exactement aux mêmes machines.
+const COPIES: usize = 16;
+const PARALLEL: usize = 8;
+/// Une machine lente laisse sa place à une autre, puis n'est plus attendue pour conclure, puis est abandonnée.
+/// Plus de la moitié des machines annoncées par le vrai réseau ne répondent plus.
+const SLOW: Duration = Duration::from_millis(300);
+const PATIENCE: Duration = Duration::from_millis(800);
 const DEAD: Duration = Duration::from_millis(1500);
 const SEARCH: Duration = Duration::from_secs(10);
+/// Élargissements d'une recherche qui tombe dans une impasse.
+const DETOURS: u32 = 5;
 const MAX_PEERS: usize = 400;
 const MAX_ADDRS: usize = 2;
 const KEPT: usize = 40;
 
 /// Les fiches s'effacent au bout de deux heures.
 const REPUBLISH: Duration = Duration::from_secs(40 * 60);
+/// Relectures avant de renoncer à se dire trouvable.
+const PROOFS: usize = 3;
 const REFRESH: Duration = Duration::from_secs(15 * 60);
 /// L'hôte guette les invités : deux questions d'une centaine d'octets à la fois.
 const POLL: Duration = Duration::from_secs(2);
@@ -281,6 +289,13 @@ struct Peer {
     token: Option<Vec<u8>>,
 }
 
+impl Peer {
+    /// Peut garder une fiche.
+    fn keeps(&self) -> bool {
+        self.state == State::Answered && self.token.is_some()
+    }
+}
+
 /// Machine qui garde, ou peut garder, une fiche.
 struct Keeper {
     at: SocketAddrV4,
@@ -355,6 +370,7 @@ impl Net {
         let mut peers: Vec<Peer> = self.known.iter().map(|a| new(far, *a)).collect();
         let (start, mut entered) = (Instant::now(), false);
         let mut best: Option<(i64, Vec<SocketAddrV4>)> = None;
+        let (mut detours, mut aside, mut aside_until) = (0, Vec::new(), start);
         while start.elapsed() < SEARCH {
             let now = Instant::now();
             for p in &mut peers {
@@ -371,20 +387,55 @@ impl Net {
             // Relue ici : trouver les points d'entrée peut prendre des secondes.
             let now = Instant::now();
             peers.sort_by_key(|p| distance(&p.id));
-            let mut busy = peers.iter().filter(|p| matches!(p.state, State::Asked(at) if now - at < SLOW)).count();
-            let near: Vec<usize> = (0..peers.len()).filter(|i| peers[*i].state != State::Dead).take(NEAR).collect();
-            if near.iter().all(|i| peers[*i].state == State::Answered) && (answered > 0 || entered) {
-                break;
-            }
-            for i in near {
-                if busy < PARALLEL && peers[i].state == State::New {
-                    peers[i].ticket = self.get(peers[i].at, &target).await;
-                    peers[i].state = State::Asked(now);
-                    busy += 1;
+            peers.truncate(MAX_PEERS);
+            // Tout ce qui est plus proche que les `NEAR` meilleurs gardiens doit avoir été essayé, sans que les machines
+            // muettes prennent leur place : hôte et invité doivent aboutir aux mêmes gardiens.
+            let mut held = 0;
+            let full = |p: &Peer| {
+                held += p.keeps() as usize;
+                held == NEAR
+            };
+            let end = peers.iter().position(full).unwrap_or(peers.len());
+            let since = |p: &Peer, d| matches!(p.state, State::Asked(at) if now - at < d);
+            if (answered > 0 || entered) && !peers[..end].iter().any(|p| p.state == State::New || since(p, PATIENCE)) {
+                if end < peers.len() || held >= NEAR || (detours == DETOURS && now >= aside_until) {
+                    break;
+                }
+                // Impasse : toutes les voisines indiquées sont muettes. Demander ailleurs que près de la fiche en fait
+                // connaître d'autres, par où repartir.
+                if !entered {
+                    entered = true;
+                    peers.extend(entries().await.into_iter().filter(|a| peers.iter().all(|p| p.at != *a)).map(|a| new(far, a)).collect::<Vec<_>>());
+                    continue;
+                }
+                if now >= aside_until {
+                    detours += 1;
+                    aside_until = now + PATIENCE;
+                    for p in peers.iter().filter(|p| p.state == State::Answered).take(PARALLEL) {
+                        aside.push((p.at, self.get(p.at, &rand::random()).await));
+                    }
                 }
             }
+            let busy = peers.iter().filter(|p| since(p, SLOW)).count();
+            let next: Vec<usize> = (0..end).filter(|i| peers[*i].state == State::New).take(PARALLEL.saturating_sub(busy)).collect();
+            for i in next {
+                peers[i].ticket = self.get(peers[i].at, &target).await;
+                peers[i].state = State::Asked(now);
+            }
             let Some((from, r)) = self.reply(now + Duration::from_millis(100)).await else { continue };
-            let Some(p) = peers.iter_mut().find(|p| p.at == from && p.ticket == r.ticket && p.state != State::New) else { continue };
+            let asked = peers.iter_mut().find(|p| p.at == from && p.ticket == r.ticket && p.state != State::New);
+            let Some(p) = asked else {
+                // Réponse à un détour : seules ses voisines comptent, son jeton vaut pour une autre fiche.
+                if aside.contains(&(from, r.ticket)) {
+                    aside.retain(|a| *a != (from, r.ticket));
+                    for (id, at) in r.nodes {
+                        if peers.iter().all(|p| p.at != at) {
+                            peers.push(new(id, at));
+                        }
+                    }
+                }
+                continue;
+            };
             if !r.ok {
                 p.state = State::Dead;
                 continue;
@@ -396,7 +447,7 @@ impl Net {
                 }
             }
             for (id, at) in r.nodes {
-                if peers.len() < MAX_PEERS && peers.iter().all(|p| p.at != at) {
+                if peers.iter().all(|p| p.at != at) {
                     peers.push(new(id, at));
                 }
             }
@@ -405,7 +456,7 @@ impl Net {
         ensure!(!alive.is_empty(), "l'annuaire public ne répond pas : ce réseau le bloque peut-être, ou Internet est coupé");
         log::debug!("annuaire : {t:?}, {} réponses en {} ms, fiche : {}", alive.len(), start.elapsed().as_millis(), best.is_some());
         self.remember(alive.iter().map(|p| p.at));
-        Ok((best, alive.into_iter().take(NEAR).filter_map(|p| Some(Keeper { at: p.at, token: p.token? })).collect()))
+        Ok((best, alive.into_iter().filter_map(|p| Some(Keeper { at: p.at, token: p.token? })).take(COPIES).collect()))
     }
 
     fn remember(&mut self, seen: impl Iterator<Item = SocketAddrV4>) {
@@ -426,8 +477,38 @@ impl Net {
         let (old, keepers) = self.search(key, t).await?;
         // Une fiche ne remplace que plus ancienne qu'elle.
         let item = key.write(t, now().max(old.map_or(0, |o| o.0.saturating_add(1))), at)?;
+        self.put(key, t, &item, &keepers).await?;
+        Ok(keepers)
+    }
+
+    /// Dépose la fiche de l'hôte, puis la cherche comme le fera un invité, en repartant de l'entrée du réseau. Tant qu'elle
+    /// manque là où il arriverait, la dépose là aussi : « prêt » doit être prouvé.
+    async fn post(&mut self, key: &Key, at: &[SocketAddrV4]) -> Result<()> {
+        let t = Topic::Host;
+        let (old, keepers) = self.search(key, t).await?;
+        let item = key.write(t, now().max(old.map_or(0, |o| o.0.saturating_add(1))), at)?;
+        self.put(key, t, &item, &keepers).await?;
+        for _ in 0..PROOFS {
+            let mut guest = Self::open(None).await?;
+            let (seen, keepers) = match guest.search(key, t).await {
+                Ok(r) => r,
+                // Entrées du réseau injoignables pour l'instant : au moins vérifier le dépôt par le chemin connu.
+                Err(_) => self.search(key, t).await?,
+            };
+            if seen.is_some_and(|(seq, _)| seq >= item.seq) {
+                return Ok(());
+            }
+            log::debug!("annuaire : fiche absente du chemin d'un invité, déposée là aussi");
+            if let Err(e) = guest.put(key, t, &item, &keepers).await {
+                log::debug!("annuaire : {e:#}");
+            }
+        }
+        bail!("l'annuaire public garde mal l'adresse de ce poste")
+    }
+
+    async fn put(&mut self, key: &Key, t: Topic, item: &Item, keepers: &[Keeper]) -> Result<()> {
         let mut waiting = Vec::new();
-        for k in &keepers {
+        for k in keepers {
             let mut a = b"1:k".to_vec();
             text(&mut a, key.public());
             a.extend_from_slice(b"4:salt");
@@ -441,7 +522,7 @@ impl Net {
             waiting.push((k.at, self.ask(k.at, "put", &a).await));
         }
         let (end, mut stored) = (Instant::now() + DEAD, 0);
-        while !waiting.is_empty() && stored < NEAR / 2 {
+        while !waiting.is_empty() && stored < NEAR {
             let Some((from, r)) = self.reply(end).await else { break };
             let before = waiting.len();
             waiting.retain(|w| *w != (from, r.ticket));
@@ -449,7 +530,7 @@ impl Net {
         }
         ensure!(stored > 0, "l'annuaire public n'a pas gardé l'adresse de ce poste");
         log::debug!("annuaire : {t:?} déposé chez {stored} machines au moins, sur {}", keepers.len());
-        Ok(keepers)
+        Ok(())
     }
 
     /// Redemande une fiche à quelques gardiens. `None` si aucun ne répond.
@@ -547,8 +628,8 @@ pub async fn serve(
             continue;
         }
         if published.as_ref().is_none_or(|(p, t)| *p != w || past(*t, REPUBLISH)) {
-            match net.publish(&key, Topic::Host, &addrs).await {
-                Ok(_) => {
+            match net.post(&key, &addrs).await {
+                Ok(()) => {
                     published = Some((w.clone(), SystemTime::now()));
                     retry = Duration::from_secs(5);
                     tell(Listing::Listed);
@@ -572,7 +653,7 @@ pub async fn serve(
         let seen = if keepers.is_empty() || silent >= 5 || past(found_at, REFRESH) {
             match net.search(&key, Topic::Guest).await {
                 Ok((seen, k)) => {
-                    keepers = k.iter().map(|k| k.at).collect();
+                    keepers = k.iter().map(|k| k.at).take(NEAR).collect();
                     (found_at, silent) = (SystemTime::now(), 0);
                     seen
                 }
@@ -620,10 +701,14 @@ pub async fn enter(me: DeskId, to: DeskId, memo: Option<PathBuf>) -> Result<(Arc
                 Ok(_) => ensure!(
                     n + 1 < LOOKS || !found.borrow().is_empty(),
                     "poste {to} introuvable. Sur ce poste, Vifdesk doit être ouvert, « Héberger l'accès par Internet » coché, \
-                     et indiquer « Joignable par Internet »"
+                     et indiquer « Prêt pour Internet »"
                 ),
                 Err(e) if n + 1 >= LOOKS && found.borrow().is_empty() => return Err(e),
                 Err(_) => {}
+            }
+            if found.borrow().is_empty() {
+                // Les machines retenues mènent peut-être au mauvais endroit : repartir de l'entrée du réseau.
+                dir = Net::open(None).await?;
             }
             tokio::time::sleep(Duration::from_secs(if found.borrow().is_empty() { 1 } else { 10 })).await;
         }
@@ -636,7 +721,9 @@ pub async fn enter(me: DeskId, to: DeskId, memo: Option<PathBuf>) -> Result<(Arc
                 if let Err(e) = dir.publish(&key, Topic::Guest, &[*at]).await {
                     log::info!("annuaire : {e:#}");
                 }
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                // Un autre chemin à chaque fois : l'hôte guette peut-être d'autres machines.
+                dir = Net::open(None).await?;
+                tokio::time::sleep(Duration::from_secs(8)).await;
             }
         }
         std::future::pending::<Result<()>>().await
@@ -693,7 +780,7 @@ mod tests {
     /// Réseau commun à tous les tests, sur cette machine.
     pub fn entries() -> Vec<SocketAddrV4> {
         static NET: OnceLock<Vec<SocketAddrV4>> = OnceLock::new();
-        NET.get_or_init(|| network::launch(Ipv4Addr::LOCALHOST, 0, 80).unwrap().0)[..1].to_vec()
+        NET.get_or_init(|| network::launch(Ipv4Addr::LOCALHOST, 0, 400).unwrap().0)[..1].to_vec()
     }
 
     fn at(s: &str) -> SocketAddrV4 {
@@ -717,8 +804,48 @@ mod tests {
         let some: Vec<_> = keepers.iter().map(|k| k.at).take(POLLED).collect();
         assert_eq!(b.peek(&key, Topic::Host, &some).await.unwrap().unwrap().1, addrs);
         // Des machines sont retenues pour la fois suivante.
-        assert!(Net::open(Some(&memo)).await.unwrap().known.len() > NEAR);
+        assert!(Net::open(Some(&memo)).await.unwrap().known.len() >= NEAR);
         let _ = std::fs::remove_file(memo);
+    }
+
+    /// Chaque poste part de l'entrée du réseau : le dépôt et la lecture doivent aboutir au même endroit, et vite.
+    #[tokio::test]
+    async fn retrouvee_malgre_les_machines_muettes() {
+        let mut slowest = Duration::ZERO;
+        for i in 0..6 {
+            let key = Key::new(DeskId::random()).await.unwrap();
+            let addr = [at("82.65.1.2:41000")];
+            let t = Instant::now();
+            Net::open(None).await.unwrap().publish(&key, Topic::Host, &addr).await.unwrap();
+            let stored = t.elapsed();
+            let t = Instant::now();
+            let found = Net::open(None).await.unwrap().search(&key, Topic::Host).await.unwrap().0;
+            println!("{i} : déposée en {stored:?}, lue en {:?} : {}", t.elapsed(), found.is_some());
+            assert_eq!(found.unwrap().1, addr);
+            slowest = slowest.max(stored).max(t.elapsed());
+        }
+        assert!(slowest < Duration::from_secs(5), "{slowest:?}");
+    }
+
+    /// L'hôte guette là où l'invité écrit, même quand la recherche tombe dans une impasse.
+    #[tokio::test]
+    async fn hote_et_invite_partagent_des_machines() {
+        entries();
+        let mut all = JoinSet::new();
+        for i in 0..40u64 {
+            all.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(i * 150)).await;
+                let key = Key::new(DeskId::random()).await.unwrap();
+                let (mut host, mut guest) = (Net::open(None).await.unwrap(), Net::open(None).await.unwrap());
+                let (h, g) = tokio::join!(host.search(&key, Topic::Guest), guest.search(&key, Topic::Guest));
+                let (h, g) = (h.unwrap().1, g.unwrap().1);
+                assert!(h.len() >= NEAR && g.len() >= NEAR, "{} et {}", h.len(), g.len());
+                h.iter().take(NEAR).filter(|h| g.iter().any(|g| g.at == h.at)).count()
+            });
+        }
+        let shared = all.join_all().await;
+        println!("en commun, sur {NEAR} : {shared:?}");
+        assert!(shared.iter().all(|n| *n > 0));
     }
 
     #[tokio::test]

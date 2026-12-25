@@ -19,7 +19,7 @@ defaults:
 jobs:
   hote:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -29,23 +29,23 @@ jobs:
             target
           key: linux-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: linux-${{ hashFiles('Cargo.lock') }}-
-      - run: sudo apt-get install -y -q nasm xvfb && rustup default stable && cargo build --release -p vifdesk-engine --example sonde
+      - run: sudo apt-get install -y -q nasm xvfb && rustup default stable && cargo build --profile fast -p vifdesk-engine --example sonde
       - run: |
           export VIFDESK_DIR=$PWD/h; mkdir h
           Xvfb :5 -screen 0 1280x800x24 & export DISPLAY=:5; sleep 1
-          timeout 2 target/release/examples/sonde hote essai-annuaire || true
+          timeout 2 target/fast/examples/sonde hote essai-annuaire || true
           python3 - <<'P'
           import json, os
           c = json.load(open('h/config.json')); c['id'] = 100000000 + int(os.environ['PASSAGE']) % 899999999; c['internet'] = True
           json.dump(c, open('h/config.json', 'w'))
           P
-          target/release/examples/sonde hote essai-annuaire > hote.log 2>&1 &
-          for i in $(seq 150); do sleep 10; grep -q SessionEnded hote.log && break; done
+          target/fast/examples/sonde hote essai-annuaire > hote.log 2>&1 &
+          for i in $(seq 110); do sleep 10; [ $(grep -c SessionEnded hote.log) -ge 2 ] && break; done
           cut -c1-220 hote.log | grep -v image | head -80
           grep -q 'Listing(Listed)' hote.log
   client:
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache/restore@v4
@@ -56,13 +56,13 @@ jobs:
           key: win-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: win-${{ hashFiles('Cargo.lock') }}-
       - run: choco install nasm -y --no-progress && rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - run: PATH="/c/Program Files/NASM:$PATH" cargo build --release -p vifdesk-engine --example sonde
+      - run: PATH="/c/Program Files/NASM:$PATH" cargo build --profile fast -p vifdesk-engine --example sonde
       - run: |
           export VIFDESK_DIR=$PWD/c; mkdir c; id=$((100000000 + PASSAGE % 899999999))
-          for i in $(seq 25); do
+          for i in $(seq 12); do
             echo "== essai $i"; date
-            target/release/examples/sonde client $id essai-annuaire 3 < /dev/null 2>&1 | tee client.log | cut -c1-260 || true
+            target/fast/examples/sonde client $id essai-annuaire 3 < /dev/null 2>&1 | tee client.log | cut -c1-260 || true
             grep -qE "liaison|trouvé, mais" client.log && [ $i -ge 2 ] && grep -qE "liaison" client.log && exit 0
             grep -q "trouvé, mais" client.log && { echo "annuaire : oui ; liaison directe entre ces deux machines : non"; exit 0; }
-            sleep 25
+            sleep 15
           done; exit 1

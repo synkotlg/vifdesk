@@ -1,0 +1,34 @@
+# Versions de Vifdesk pour Windows
+
+Chaque dossier contient un `vifdesk.exe` prêt à lancer, sans installation. La plus récente est en bas.
+Pour en récupérer une sur GitHub : ouvrir son dossier, cliquer sur `vifdesk.exe`, puis sur le bouton de téléchargement.
+
+Les deux PC doivent avoir des versions du même groupe, sinon ils refusent de se connecter.
+
+| Version | Date | Groupe | Nouveautés | Code |
+|---|---|---|---|---|
+| [0.1](0.1) | 22/12/2026 | A | Première version Windows : écran, souris, clavier, presse-papiers | `311f3ec` |
+| [0.2](0.2) | 22/12/2026 | A | Barre d'outils, touches toujours relâchées, thème clair | `967c56c` |
+| [0.3](0.3) | 22/12/2026 | A | Le PC héberge lui-même son accès par Internet | `85441e6` |
+| [0.4](0.4) | 23/12/2026 | B | Priorité de 3 s à la personne sur place, crayon et gomme | `dd2bf90` |
+| [0.5](0.5) | 23/12/2026 | B | Image plus fluide en Wi-Fi | `70b124d` |
+| [0.6](0.6) | 23/12/2026 | B | Nouvelle présentation | `415af83` |
+| [0.7](0.7) | 23/12/2026 | B | Détection du pare-feu Windows, relais entre deux versions ouvertes | `f78c85b` |
+| [0.8](0.8) | 24/12/2026 | B | Accès par Internet : raisons précises et diagnostic | `2988f87` |
+| [0.9](0.9) | 24/12/2026 | B | Codes d'invitation, sans toucher à la box | `80c8fb5` |
+| [0.10](0.10) | 24/12/2026 | C | Fluidité : pertes compensées, vidéo en demi-définition | `08c92b9` |
+| [0.11](0.11) | 24/12/2026 | D | Envoi et récupération de fichiers, reconnexion automatique | `a2e9814` |
+
+Tous ces programmes ont été compilés et essayés par la vérification automatique sous Windows. Empreintes SHA-256 :
+
+    0.1   c212fd03b931e028b884516abca7d537f6fb9975677aafcc6d8af9e710672522
+    0.2   72d2e4f820ef34e7c438bf1c853b7552d800754535b562c8a1597a16d88fec96
+    0.3   aa0c6adf7d9ceb0066be38aff9799b24508d81962fb100aa5f6acbed18164927
+    0.4   ffcd7cad76011ecc9201408793bcb02f03de58bd9dec2a04f4b9df8b615921ca
+    0.5   abcfe21ab42f32b434377db461c49e4de3b44d103c615e8dacf38b8e2fdcce22
+    0.6   e8c7f25b4e14c0bfff0f016cf177d2a39a6f976e9f8f3981a4aa788ec768393a
+    0.7   9fd8260b3e22162184950c7c84746587dd76ec3cc70db62eca0ac7dd48ef4c38
+    0.8   5ddf3b964c8ffb475343cade452135cb1f92bbbaa56b3a7c2dbc032dd3916e63
+    0.9   fe12a75c956ff5c5dbf9f62ae1ec6ceff07d23720cc427951bc3984ea64a74eb
+    0.10  a86ec6b3c7d4ea8623ba87e20d4cf04f359286522fe05fcd8ea91572147ab99a
+    0.11  01f79e654ed1f06ca6ad4b7f4c5becc1d81c2a5386e54a328d4189d72736dbf7

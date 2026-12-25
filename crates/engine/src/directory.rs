@@ -1,0 +1,816 @@
+//! Trouver un poste par Internet avec son seul identifiant, sans serveur à nous.
+//!
+//! L'annuaire est le réseau public DHT de BitTorrent (BEP 5 et 44) : des millions de machines qui gardent deux heures
+//! de petites fiches signées. L'hôte y dépose l'adresse de sa porte ; l'invité la lit, puis dépose la sienne, que l'hôte
+//! guette. Chacun écrit alors à l'autre, comme avec deux codes d'invitation.
+//!
+//! Les fiches sont chiffrées et signées par une clé tirée de l'identifiant. Qui connaît l'identifiant peut donc lire
+//! l'adresse, ou déposer une fausse fiche : cela empêche d'entrer, mais ne donne ni accès ni mot de passe, vérifié ensuite
+//! dans la connexion chiffrée. Le mot de passe ne sert jamais ici : une fiche permettrait de l'essayer hors ligne.
+
+use crate::{hosting, listen, stun};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use ring::{aead, digest};
+use sha2::{Digest, Sha256};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+#[cfg(not(test))]
+use std::net::ToSocketAddrs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use vifdesk_core::auth::Secret;
+use vifdesk_core::proto::DeskId;
+use vifdesk_core::quic::Bound;
+use vifdesk_core::quinn::Connection;
+
+/// Points d'entrée connus du réseau, quand aucune machine n'a été retenue de la fois d'avant.
+#[cfg(not(test))]
+const ENTRIES: [&str; 4] =
+    ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401"];
+/// Une fiche est gardée par les machines les plus proches de sa clé.
+const NEAR: usize = 8;
+const PARALLEL: usize = 6;
+/// Une machine lente laisse sa place à une autre, puis est abandonnée.
+const SLOW: Duration = Duration::from_millis(400);
+const DEAD: Duration = Duration::from_millis(1500);
+const SEARCH: Duration = Duration::from_secs(10);
+const MAX_PEERS: usize = 400;
+const MAX_ADDRS: usize = 2;
+const KEPT: usize = 40;
+
+/// Les fiches s'effacent au bout de deux heures.
+const REPUBLISH: Duration = Duration::from_secs(40 * 60);
+const REFRESH: Duration = Duration::from_secs(15 * 60);
+/// L'hôte guette les invités : deux questions d'une centaine d'octets à la fois.
+const POLL: Duration = Duration::from_secs(2);
+const POLLED: usize = 2;
+/// Écart toléré entre les horloges des deux postes.
+const FRESH: Duration = Duration::from_secs(600);
+
+type Id = [u8; 20];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Topic {
+    /// Adresses où joindre l'hôte.
+    Host,
+    /// Adresse du dernier invité.
+    Guest,
+}
+
+impl Topic {
+    fn salt(self) -> &'static [u8] {
+        match self {
+            Self::Host => b"hote",
+            Self::Guest => b"invite",
+        }
+    }
+}
+
+/// Clés des fiches d'un poste, tirées de son identifiant. Leur calcul est volontairement coûteux : parcourir tous les
+/// identifiants pour en dresser la carte demanderait des années de processeur.
+struct Key {
+    sign: Ed25519KeyPair,
+    seal: aead::LessSafeKey,
+}
+
+impl Key {
+    async fn new(id: DeskId) -> Result<Self> {
+        let k = tokio::task::spawn_blocking(move || Secret::derive(&id.number().to_string(), *b"vifdesk-annuaire").key).await?;
+        let part = |what: &[u8]| Sha256::new().chain_update(k).chain_update(what).finalize();
+        Ok(Self {
+            sign: Ed25519KeyPair::from_seed_unchecked(&part(b"signature")).map_err(|_| anyhow!("clé de signature refusée"))?,
+            seal: aead::LessSafeKey::new(
+                aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &part(b"chiffrement")).map_err(|_| anyhow!("clé de chiffrement refusée"))?,
+            ),
+        })
+    }
+
+    fn public(&self) -> &[u8] {
+        self.sign.public_key().as_ref()
+    }
+
+    fn target(&self, t: Topic) -> Id {
+        let d = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, &[self.public(), t.salt()].concat());
+        d.as_ref().try_into().expect("SHA-1 fait 20 octets")
+    }
+
+    fn write(&self, t: Topic, seq: i64, at: &[SocketAddrV4]) -> Result<Item> {
+        // Longueur constante : la fiche ne dit pas combien d'adresses elle porte.
+        let mut v = vec![0u8; 6 * MAX_ADDRS];
+        for (b, a) in v.chunks_exact_mut(6).zip(at) {
+            b.copy_from_slice(&compact(*a));
+        }
+        let nonce: [u8; 12] = rand::random();
+        let bound = aead::Aad::from([t.salt(), &seq.to_be_bytes()].concat());
+        self.seal
+            .seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce), bound, &mut v)
+            .map_err(|_| anyhow!("chiffrement impossible"))?;
+        let v = [&nonce[..], &v].concat();
+        let sig = self.sign.sign(&signed(t, seq, &v)).as_ref().to_vec();
+        Ok(Item { seq, sig, v })
+    }
+
+    fn read(&self, t: Topic, i: &Item) -> Option<Vec<SocketAddrV4>> {
+        UnparsedPublicKey::new(&ED25519, self.public()).verify(&signed(t, i.seq, &i.v), &i.sig).ok()?;
+        let (nonce, sealed) = i.v.split_first_chunk::<12>()?;
+        let bound = aead::Aad::from([t.salt(), &i.seq.to_be_bytes()].concat());
+        let mut b = sealed.to_vec();
+        let plain = self.seal.open_in_place(aead::Nonce::assume_unique_for_key(*nonce), bound, &mut b).ok()?;
+        Some(plain.as_chunks::<6>().0.iter().take(MAX_ADDRS).map(expand).filter(usable).collect())
+    }
+}
+
+/// Fiche telle que le réseau la garde.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Item {
+    seq: i64,
+    sig: Vec<u8>,
+    v: Vec<u8>,
+}
+
+/// Texte que couvre la signature (BEP 44).
+fn signed(t: Topic, seq: i64, v: &[u8]) -> Vec<u8> {
+    let mut b = b"4:salt".to_vec();
+    text(&mut b, t.salt());
+    b.extend_from_slice(format!("3:seqi{seq}e1:v").as_bytes());
+    text(&mut b, v);
+    b
+}
+
+fn compact(a: SocketAddrV4) -> [u8; 6] {
+    let ([a, b, c, d], [p, q]) = (a.ip().octets(), a.port().to_be_bytes());
+    [a, b, c, d, p, q]
+}
+
+fn expand(b: &[u8; 6]) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::new(b[0], b[1], b[2], b[3]), u16::from_be_bytes([b[4], b[5]]))
+}
+
+/// Une adresse lue dans l'annuaire ne doit jamais faire écrire sur le réseau local.
+fn usable(a: &SocketAddrV4) -> bool {
+    a.port() != 0 && (hosting::is_public(*a.ip()) || cfg!(test) && a.ip().is_loopback())
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messages du réseau (bencode).
+
+fn text(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(format!("{}:", b.len()).as_bytes());
+    out.extend_from_slice(b);
+}
+
+enum Value<'a> {
+    Int(i64),
+    Text(&'a [u8]),
+    Dict(Vec<(&'a [u8], Value<'a>)>),
+    Other,
+}
+
+impl<'a> Value<'a> {
+    /// Lit une valeur au début de `b` et avance. `depth` borne l'imbrication, un paquet borne le reste.
+    fn read(b: &mut &'a [u8], depth: u8) -> Option<Self> {
+        let first = *b.first()?;
+        if first.is_ascii_digit() {
+            return Self::text(b).map(Self::Text);
+        }
+        *b = &b[1..];
+        let deeper = depth.checked_sub(1);
+        match first {
+            b'i' => {
+                let end = b.iter().position(|c| *c == b'e')?;
+                let n = std::str::from_utf8(&b[..end]).ok()?.parse().ok()?;
+                *b = &b[end + 1..];
+                Some(Self::Int(n))
+            }
+            b'l' => {
+                while *b.first()? != b'e' {
+                    Self::read(b, deeper?)?;
+                }
+                *b = &b[1..];
+                Some(Self::Other)
+            }
+            b'd' => {
+                let mut d = Vec::new();
+                while *b.first()? != b'e' {
+                    d.push((Self::text(b)?, Self::read(b, deeper?)?));
+                }
+                *b = &b[1..];
+                Some(Self::Dict(d))
+            }
+            _ => None,
+        }
+    }
+
+    fn text(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let colon = b.iter().take(6).position(|c| *c == b':')?;
+        let n: usize = std::str::from_utf8(&b[..colon]).ok()?.parse().ok()?;
+        let t = b.get(colon + 1..)?.get(..n)?;
+        *b = &b[colon + 1 + n..];
+        Some(t)
+    }
+
+    fn get(&self, k: &str) -> Option<&Self> {
+        match self {
+            Self::Dict(d) => d.iter().find(|(n, _)| *n == k.as_bytes()).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn bytes(&self, k: &str) -> Option<&'a [u8]> {
+        match self.get(k)? {
+            Self::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// Réponse d'une machine du réseau.
+#[derive(Default)]
+struct Reply {
+    ticket: u16,
+    /// Faux pour un refus.
+    ok: bool,
+    id: Id,
+    token: Option<Vec<u8>>,
+    nodes: Vec<(Id, SocketAddrV4)>,
+    item: Option<Item>,
+}
+
+impl Reply {
+    fn parse(mut b: &[u8]) -> Option<Self> {
+        let m = Value::read(&mut b, 4)?;
+        let ticket = u16::from_be_bytes(m.bytes("t")?.try_into().ok()?);
+        let Some(r) = m.get("r") else { return Some(Self { ticket, ..Self::default() }) };
+        let nodes = r.bytes("nodes").unwrap_or_default().as_chunks::<26>().0.iter().take(16);
+        let item = || {
+            let Value::Int(seq) = r.get("seq")? else { return None };
+            Some(Item { seq: *seq, sig: r.bytes("sig")?.to_vec(), v: r.bytes("v")?.to_vec() })
+        };
+        Some(Self {
+            ticket,
+            ok: true,
+            id: r.bytes("id")?.try_into().ok()?,
+            token: r.bytes("token").filter(|t| t.len() <= 64).map(<[u8]>::to_vec),
+            nodes: nodes.filter_map(|n| Some((*n.first_chunk()?, expand(n.last_chunk()?)))).filter(|(_, a)| usable(a)).collect(),
+            item: item(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    New,
+    Asked(Instant),
+    Answered,
+    Dead,
+}
+
+struct Peer {
+    id: Id,
+    at: SocketAddrV4,
+    state: State,
+    ticket: u16,
+    token: Option<Vec<u8>>,
+}
+
+/// Machine qui garde, ou peut garder, une fiche.
+struct Keeper {
+    at: SocketAddrV4,
+    token: Vec<u8>,
+}
+
+struct Net {
+    sock: UdpSocket,
+    me: Id,
+    ticket: u16,
+    /// Machines par où entrer dans le réseau, et fichier où les retenir.
+    known: Vec<SocketAddrV4>,
+    memo: Option<PathBuf>,
+}
+
+impl Net {
+    async fn open(memo: Option<&Path>) -> Result<Self> {
+        let text = memo.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let known = text.lines().filter_map(|l| l.parse().ok()).filter(usable).take(KEPT).collect();
+        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+        Ok(Self { sock, me: rand::random(), ticket: rand::random(), known, memo: memo.map(Into::into) })
+    }
+
+    /// Envoie une question et rend son numéro. `args` : arguments après `id`, déjà dans l'ordre alphabétique.
+    async fn ask(&mut self, to: SocketAddrV4, what: &str, args: &[u8]) -> u16 {
+        self.ticket = self.ticket.wrapping_add(1);
+        let mut b = b"d1:ad2:id".to_vec();
+        text(&mut b, &self.me);
+        b.extend_from_slice(args);
+        b.extend_from_slice(b"e1:q");
+        text(&mut b, what.as_bytes());
+        // `ro` : ce poste interroge le réseau sans en faire partie, personne ne lui écrira de lui-même.
+        b.extend_from_slice(b"2:roi1e1:t");
+        text(&mut b, &self.ticket.to_be_bytes());
+        b.extend_from_slice(b"1:y1:qe");
+        let _ = self.sock.send_to(&b, to).await;
+        self.ticket
+    }
+
+    async fn get(&mut self, to: SocketAddrV4, target: &Id) -> u16 {
+        let mut args = b"6:target".to_vec();
+        text(&mut args, target);
+        self.ask(to, "get", &args).await
+    }
+
+    async fn reply(&self, until: Instant) -> Option<(SocketAddrV4, Reply)> {
+        let mut b = [0u8; 2048];
+        tokio::time::timeout_at(until.into(), async {
+            loop {
+                match self.sock.recv_from(&mut b).await {
+                    Ok((n, SocketAddr::V4(from))) => {
+                        if let Some(r) = Reply::parse(&b[..n]) {
+                            return (from, r);
+                        }
+                    }
+                    Ok(_) => {}
+                    // Windows signale ici les réponses ICMP d'envois précédents : sans gravité.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
+    /// Avance de proche en proche jusqu'aux machines qui gardent la fiche. Rend la fiche la plus récente et ses gardiens.
+    async fn search(&mut self, key: &Key, t: Topic) -> Result<(Option<(i64, Vec<SocketAddrV4>)>, Vec<Keeper>)> {
+        let target = key.target(t);
+        let far: Id = target.map(|b| !b);
+        let distance = |id: &Id| -> Id { std::array::from_fn(|i| id[i] ^ target[i]) };
+        let new = |id, at| Peer { id, at, state: State::New, ticket: 0, token: None };
+        let mut peers: Vec<Peer> = self.known.iter().map(|a| new(far, *a)).collect();
+        let (start, mut entered) = (Instant::now(), false);
+        let mut best: Option<(i64, Vec<SocketAddrV4>)> = None;
+        while start.elapsed() < SEARCH {
+            let now = Instant::now();
+            for p in &mut peers {
+                if matches!(p.state, State::Asked(at) if now - at >= DEAD) {
+                    p.state = State::Dead;
+                }
+            }
+            let answered = peers.iter().filter(|p| p.state == State::Answered).count();
+            if !entered && answered == 0 && (peers.iter().all(|p| p.state == State::Dead) || start.elapsed() >= DEAD) {
+                // Les machines retenues la dernière fois ont disparu, ou il n'y en avait pas.
+                entered = true;
+                peers.extend(entries().await.into_iter().map(|a| new(far, a)));
+            }
+            // Relue ici : trouver les points d'entrée peut prendre des secondes.
+            let now = Instant::now();
+            peers.sort_by_key(|p| distance(&p.id));
+            let mut busy = peers.iter().filter(|p| matches!(p.state, State::Asked(at) if now - at < SLOW)).count();
+            let near: Vec<usize> = (0..peers.len()).filter(|i| peers[*i].state != State::Dead).take(NEAR).collect();
+            if near.iter().all(|i| peers[*i].state == State::Answered) && (answered > 0 || entered) {
+                break;
+            }
+            for i in near {
+                if busy < PARALLEL && peers[i].state == State::New {
+                    peers[i].ticket = self.get(peers[i].at, &target).await;
+                    peers[i].state = State::Asked(now);
+                    busy += 1;
+                }
+            }
+            let Some((from, r)) = self.reply(now + Duration::from_millis(100)).await else { continue };
+            let Some(p) = peers.iter_mut().find(|p| p.at == from && p.ticket == r.ticket && p.state != State::New) else { continue };
+            if !r.ok {
+                p.state = State::Dead;
+                continue;
+            }
+            (p.state, p.id, p.token) = (State::Answered, r.id, r.token);
+            if let Some(i) = r.item.filter(|i| best.as_ref().is_none_or(|b| i.seq > b.0)) {
+                if let Some(at) = key.read(t, &i) {
+                    best = Some((i.seq, at));
+                }
+            }
+            for (id, at) in r.nodes {
+                if peers.len() < MAX_PEERS && peers.iter().all(|p| p.at != at) {
+                    peers.push(new(id, at));
+                }
+            }
+        }
+        let alive: Vec<Peer> = peers.into_iter().filter(|p| p.state == State::Answered).collect();
+        ensure!(!alive.is_empty(), "l'annuaire public ne répond pas : ce réseau le bloque peut-être, ou Internet est coupé");
+        log::debug!("annuaire : {t:?}, {} réponses en {} ms, fiche : {}", alive.len(), start.elapsed().as_millis(), best.is_some());
+        self.remember(alive.iter().map(|p| p.at));
+        Ok((best, alive.into_iter().take(NEAR).filter_map(|p| Some(Keeper { at: p.at, token: p.token? })).collect()))
+    }
+
+    fn remember(&mut self, seen: impl Iterator<Item = SocketAddrV4>) {
+        let mut all: Vec<_> = seen.take(KEPT).collect();
+        all.extend(self.known.iter().copied().filter(|a| !all.contains(a)).collect::<Vec<_>>());
+        all.truncate(KEPT);
+        self.known = all;
+        if let Some(p) = &self.memo {
+            let text: String = self.known.iter().map(|a| format!("{a}\n")).collect();
+            if let Err(e) = std::fs::write(p, text) {
+                log::debug!("annuaire : machines non retenues : {e}");
+            }
+        }
+    }
+
+    /// Dépose une fiche. Rend ses gardiens.
+    async fn publish(&mut self, key: &Key, t: Topic, at: &[SocketAddrV4]) -> Result<Vec<Keeper>> {
+        let (old, keepers) = self.search(key, t).await?;
+        // Une fiche ne remplace que plus ancienne qu'elle.
+        let item = key.write(t, now().max(old.map_or(0, |o| o.0.saturating_add(1))), at)?;
+        let mut waiting = Vec::new();
+        for k in &keepers {
+            let mut a = b"1:k".to_vec();
+            text(&mut a, key.public());
+            a.extend_from_slice(b"4:salt");
+            text(&mut a, t.salt());
+            a.extend_from_slice(format!("3:seqi{}e3:sig", item.seq).as_bytes());
+            text(&mut a, &item.sig);
+            a.extend_from_slice(b"5:token");
+            text(&mut a, &k.token);
+            a.extend_from_slice(b"1:v");
+            text(&mut a, &item.v);
+            waiting.push((k.at, self.ask(k.at, "put", &a).await));
+        }
+        let (end, mut stored) = (Instant::now() + DEAD, 0);
+        while !waiting.is_empty() && stored < NEAR / 2 {
+            let Some((from, r)) = self.reply(end).await else { break };
+            let before = waiting.len();
+            waiting.retain(|w| *w != (from, r.ticket));
+            stored += (r.ok && waiting.len() < before) as usize;
+        }
+        ensure!(stored > 0, "l'annuaire public n'a pas gardé l'adresse de ce poste");
+        log::debug!("annuaire : {t:?} déposé chez {stored} machines au moins, sur {}", keepers.len());
+        Ok(keepers)
+    }
+
+    /// Redemande une fiche à quelques gardiens. `None` si aucun ne répond.
+    async fn peek(&mut self, key: &Key, t: Topic, at: &[SocketAddrV4]) -> Option<Option<(i64, Vec<SocketAddrV4>)>> {
+        let target = key.target(t);
+        let mut waiting = Vec::new();
+        for a in at {
+            waiting.push((*a, self.get(*a, &target).await));
+        }
+        let (end, mut heard, mut best) = (Instant::now() + DEAD, false, None);
+        while !waiting.is_empty() {
+            let Some((from, r)) = self.reply(end).await else { break };
+            if !waiting.contains(&(from, r.ticket)) {
+                continue;
+            }
+            waiting.retain(|w| *w != (from, r.ticket));
+            heard = true;
+            if let Some(i) = r.item.filter(|i| best.as_ref().is_none_or(|(s, _)| i.seq > *s)) {
+                best = key.read(t, &i).map(|at| (i.seq, at)).or(best);
+            }
+        }
+        heard.then_some(best)
+    }
+}
+
+async fn entries() -> Vec<SocketAddrV4> {
+    #[cfg(test)]
+    return tests::entries();
+    #[cfg(not(test))]
+    {
+        // Sur des threads à part : un nom introuvable peut prendre dix secondes, et l'exécuteur les attendrait à l'arrêt.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<SocketAddrV4>>();
+        for e in ENTRIES {
+            let tx = tx.clone();
+            let ask = move || {
+                let v4 = |a| if let SocketAddr::V4(a) = a { Some(a) } else { None };
+                let _ = tx.send(e.to_socket_addrs().into_iter().flatten().filter_map(v4).filter(usable).take(2).collect());
+            };
+            let _ = std::thread::Builder::new().name("vifdesk-noms".into()).spawn(ask);
+        }
+        drop(tx);
+        // Un nom qui tarde ne retient pas les autres.
+        let mut all = Vec::new();
+        let mut end = Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(r)) = tokio::time::timeout_at(end.into(), rx.recv()).await {
+            all.extend(r);
+            if !all.is_empty() {
+                end = end.min(Instant::now() + Duration::from_millis(150));
+            }
+        }
+        all
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Côté hôte.
+
+/// Où joindre ce poste.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Whereabouts {
+    /// Port ouvert sur la box, sûr ou probable.
+    pub open: Option<SocketAddrV4>,
+    /// Porte des invités : il faut guetter leur adresse pour leur écrire aussi.
+    pub door: Option<SocketAddrV4>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Listing {
+    /// L'identifiant suffit pour trouver ce poste.
+    Listed,
+    Unlisted(String),
+}
+
+/// Tient la fiche à jour et signale les invités par `call`, jusqu'à son abandon.
+pub async fn serve(
+    id: DeskId,
+    memo: Option<PathBuf>,
+    mut at: watch::Receiver<Whereabouts>,
+    call: impl Fn(SocketAddrV4),
+    tell: impl Fn(Listing),
+) -> Result<()> {
+    let key = Key::new(id).await?;
+    let mut net = Net::open(memo.as_deref()).await?;
+    let mut published: Option<(Whereabouts, SystemTime)> = None;
+    let mut keepers: Vec<SocketAddrV4> = Vec::new();
+    let (mut found_at, mut turn, mut silent, mut last) = (SystemTime::UNIX_EPOCH, 0, 0, 0);
+    // L'horloge du système avance aussi pendant la veille : au réveil, tout est refait si besoin.
+    let past = |t: SystemTime, d| t.elapsed().map_or(true, |e| e >= d);
+    let mut retry = Duration::from_secs(5);
+    loop {
+        let w = at.borrow_and_update().clone();
+        let addrs: Vec<_> = [w.door, w.open].into_iter().flatten().collect();
+        if addrs.is_empty() {
+            at.changed().await?;
+            continue;
+        }
+        if published.as_ref().is_none_or(|(p, t)| *p != w || past(*t, REPUBLISH)) {
+            match net.publish(&key, Topic::Host, &addrs).await {
+                Ok(_) => {
+                    published = Some((w.clone(), SystemTime::now()));
+                    retry = Duration::from_secs(5);
+                    tell(Listing::Listed);
+                }
+                Err(e) => {
+                    log::info!("annuaire : {e:#}");
+                    // Une fiche encore valable ne disparaît pas parce que son renouvellement a échoué.
+                    if published.as_ref().is_none_or(|(p, t)| *p != w || past(*t, 2 * REPUBLISH)) {
+                        tell(Listing::Unlisted(format!("{e:#}")));
+                    }
+                    let _ = tokio::time::timeout(retry, at.changed()).await;
+                    retry = (retry * 2).min(Duration::from_secs(120));
+                    continue;
+                }
+            }
+        }
+        if w.door.is_none() {
+            let _ = tokio::time::timeout(Duration::from_secs(60), at.changed()).await;
+            continue;
+        }
+        let seen = if keepers.is_empty() || silent >= 5 || past(found_at, REFRESH) {
+            match net.search(&key, Topic::Guest).await {
+                Ok((seen, k)) => {
+                    keepers = k.iter().map(|k| k.at).collect();
+                    (found_at, silent) = (SystemTime::now(), 0);
+                    seen
+                }
+                Err(_) => None,
+            }
+        } else {
+            let some: Vec<_> = (0..POLLED.min(keepers.len())).map(|i| keepers[(turn + i) % keepers.len()]).collect();
+            turn = (turn + POLLED) % keepers.len();
+            let r = net.peek(&key, Topic::Guest, &some).await;
+            silent = if r.is_some() { 0 } else { silent + 1 };
+            r.flatten()
+        };
+        if let Some((seq, guests)) = seen.filter(|(seq, _)| *seq > last && now().abs_diff(*seq) < FRESH.as_millis() as u64) {
+            last = seq;
+            if let Some(g) = guests.first() {
+                log::info!("annuaire : un invité demande à entrer");
+                call(*g);
+            }
+        }
+        let _ = tokio::time::timeout(POLL, at.changed()).await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Côté invité.
+
+/// Durée des essais une fois l'hôte trouvé.
+const KNOCK: Duration = Duration::from_secs(40);
+/// Recherches avant de conclure que l'hôte n'est pas dans l'annuaire.
+const LOOKS: u32 = 3;
+
+/// Entre chez l'hôte qui porte cet identifiant.
+pub async fn enter(me: DeskId, to: DeskId, memo: Option<PathBuf>) -> Result<(Arc<Bound>, Connection)> {
+    let key = Key::new(to).await?;
+    let net = Arc::new(listen(35000 + (me.number() % 6000) as u16, None)?);
+    let mine = stun::mapped(&net).await;
+    let (found, mut hosts) = watch::channel(Vec::<SocketAddrV4>::new());
+    let look = async {
+        let mut dir = Net::open(memo.as_deref()).await?;
+        for n in 0.. {
+            match dir.search(&key, Topic::Host).await {
+                Ok((Some((_, at)), _)) if !at.is_empty() => {
+                    found.send_if_modified(|f| std::mem::replace(f, at.clone()) != at);
+                }
+                Ok(_) => ensure!(
+                    n + 1 < LOOKS || !found.borrow().is_empty(),
+                    "poste {to} introuvable. Sur ce poste, Vifdesk doit être ouvert, « Héberger l'accès par Internet » coché, \
+                     et indiquer « Joignable par Internet »"
+                ),
+                Err(e) if n + 1 >= LOOKS && found.borrow().is_empty() => return Err(e),
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_secs(if found.borrow().is_empty() { 1 } else { 10 })).await;
+        }
+        Ok(())
+    };
+    let call = async {
+        if let Ok(at) = &mine {
+            let mut dir = Net::open(memo.as_deref()).await?;
+            loop {
+                if let Err(e) = dir.publish(&key, Topic::Guest, &[*at]).await {
+                    log::info!("annuaire : {e:#}");
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        }
+        std::future::pending::<Result<()>>().await
+    };
+    let knock = async {
+        hosts.wait_for(|h| !h.is_empty()).await?;
+        // Sans adresse à donner, seul un port déjà ouvert chez l'hôte peut répondre : inutile d'insister.
+        let end = Instant::now() + if mine.is_ok() { KNOCK } else { KNOCK / 5 };
+        while Instant::now() < end {
+            let all = hosts.borrow().clone();
+            if let Ok(at) = &mine {
+                ensure!(
+                    all.iter().any(|h| h.ip() != at.ip()) || cfg!(test),
+                    "les deux postes sont derrière la même box, mais ne se voient pas sur le réseau local. Vérifiez qu'ils sont \
+                     sur le même Wi-Fi, et pas sur un réseau « invité »"
+                );
+            }
+            let mut tries = JoinSet::new();
+            for h in all {
+                let c = net.connect(h.into())?;
+                // Chaque essai garde aussi notre box ouverte aux paquets de l'hôte.
+                tries.spawn(async move { tokio::time::timeout(Duration::from_secs(2), c).await });
+            }
+            while let Some(r) = tries.join_next().await {
+                if let Ok(Ok(Ok(c))) = r {
+                    return Ok(c);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let why = match &mine {
+            Ok(_) => "une des deux box, ou un pare-feu, bloque la liaison".into(),
+            Err(e) => format!("{e:#}"),
+        };
+        bail!("poste {to} trouvé, mais impossible à joindre : {}", why.trim_end_matches('.'))
+    };
+    let conn = tokio::select! {
+        c = knock => c?,
+        r = look => return Err(r.err().context("recherche interrompue")?),
+        r = call => return Err(r.err().context("appel interrompu")?),
+    };
+    Ok((net, conn))
+}
+
+#[cfg(test)]
+#[path = "../examples/annuaire.rs"]
+mod network;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Réseau commun à tous les tests, sur cette machine.
+    pub fn entries() -> Vec<SocketAddrV4> {
+        static NET: OnceLock<Vec<SocketAddrV4>> = OnceLock::new();
+        NET.get_or_init(|| network::launch(Ipv4Addr::LOCALHOST, 0, 80).unwrap().0)[..1].to_vec()
+    }
+
+    fn at(s: &str) -> SocketAddrV4 {
+        s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn fiche_deposee_puis_retrouvee() {
+        let (key, other) = (Key::new(DeskId::random()).await.unwrap(), Key::new(DeskId::random()).await.unwrap());
+        let addrs = [at("82.65.1.2:41000"), at("82.65.1.2:47110")];
+        let memo = std::env::temp_dir().join(format!("vifdesk-annuaire-{}.txt", rand::random::<u32>()));
+        let mut a = Net::open(Some(&memo)).await.unwrap();
+        let keepers = a.publish(&key, Topic::Host, &addrs[..1]).await.unwrap();
+        assert!(keepers.len() >= NEAR / 2, "{}", keepers.len());
+        a.publish(&key, Topic::Host, &addrs).await.unwrap();
+        // Un autre poste, qui ne connaît que l'identifiant.
+        let mut b = Net::open(None).await.unwrap();
+        assert_eq!(b.search(&key, Topic::Host).await.unwrap().0.unwrap().1, addrs);
+        assert!(b.search(&key, Topic::Guest).await.unwrap().0.is_none());
+        assert!(b.search(&other, Topic::Host).await.unwrap().0.is_none());
+        let some: Vec<_> = keepers.iter().map(|k| k.at).take(POLLED).collect();
+        assert_eq!(b.peek(&key, Topic::Host, &some).await.unwrap().unwrap().1, addrs);
+        // Des machines sont retenues pour la fois suivante.
+        assert!(Net::open(Some(&memo)).await.unwrap().known.len() > NEAR);
+        let _ = std::fs::remove_file(memo);
+    }
+
+    #[tokio::test]
+    async fn l_hote_entend_l_invite() {
+        let id = DeskId::random();
+        let (where_, seen) = watch::channel(Whereabouts { open: None, door: Some(at("82.65.1.2:41000")) });
+        let (calls, listed) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (c, l) = (calls.clone(), listed.clone());
+        let host = tokio::spawn(serve(id, None, seen, move |g| c.lock().unwrap().push(g), move |s| l.lock().unwrap().push(s)));
+        let key = Key::new(id).await.unwrap();
+        let mut guest = Net::open(None).await.unwrap();
+        let until = |what: &'static str, f: Box<dyn Fn() -> bool>| async move {
+            let start = Instant::now();
+            while !f() {
+                assert!(start.elapsed() < Duration::from_secs(15), "{what}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let l = listed.clone();
+        until("inscrit", Box::new(move || !l.lock().unwrap().is_empty())).await;
+        assert_eq!(*listed.lock().unwrap(), [Listing::Listed]);
+        for (n, g) in ["90.1.2.3:35001", "90.1.2.4:35002"].into_iter().enumerate() {
+            guest.publish(&key, Topic::Guest, &[at(g)]).await.unwrap();
+            let c = calls.clone();
+            until(g, Box::new(move || c.lock().unwrap().len() > n)).await;
+        }
+        assert_eq!(*calls.lock().unwrap(), [at("90.1.2.3:35001"), at("90.1.2.4:35002")]);
+        // L'adresse de l'hôte change : la fiche suit.
+        where_.send(Whereabouts { open: Some(at("82.65.1.3:47110")), door: None }).unwrap();
+        let l = listed.clone();
+        until("réinscrit", Box::new(move || l.lock().unwrap().len() == 2)).await;
+        assert_eq!(guest.search(&key, Topic::Host).await.unwrap().0.unwrap().1, [at("82.65.1.3:47110")]);
+        host.abort();
+    }
+
+    #[tokio::test]
+    async fn fiches_falsifiees_refusees() {
+        let (key, other) = (Key::new(DeskId::random()).await.unwrap(), Key::new(DeskId::random()).await.unwrap());
+        let good = key.write(Topic::Host, 5, &[at("82.65.1.2:41000")]).unwrap();
+        assert_eq!(key.read(Topic::Host, &good).unwrap(), [at("82.65.1.2:41000")]);
+        assert!(key.read(Topic::Guest, &good).is_none());
+        assert!(key.read(Topic::Host, &Item { seq: 6, ..good.clone() }).is_none());
+        assert!(other.read(Topic::Host, &good).is_none());
+        for i in 0..good.v.len() {
+            let mut bad = good.clone();
+            bad.v[i] ^= 1;
+            assert!(key.read(Topic::Host, &bad).is_none());
+        }
+        // Une adresse interne ferait envoyer des paquets sur le réseau local.
+        let inside = key.write(Topic::Guest, 5, &[at("192.168.1.1:80"), at("10.0.0.1:53")]).unwrap();
+        assert!(key.read(Topic::Guest, &inside).unwrap().is_empty());
+    }
+
+    /// Exemple de la norme (BEP 44) : même texte signé, même emplacement.
+    #[test]
+    fn conforme_a_la_norme() {
+        let mut b = b"4:salt".to_vec();
+        text(&mut b, b"foobar");
+        b.extend_from_slice(b"3:seqi1e1:v");
+        text(&mut b, b"Hello World!");
+        assert_eq!(b, b"4:salt6:foobar3:seqi1e1:v12:Hello World!");
+        assert_eq!(signed(Topic::Host, 1, b"Hello World!"), b"4:salt4:hote3:seqi1e1:v12:Hello World!");
+        let k = hex::decode("77ff84905a91936367c01360803104f92432fcd904a43511876df5cdf3e7e548").unwrap();
+        let sig = hex::decode("6834284b6b24c3204eb2fea824d82f88883a3d95e8b4a21b8c0ded553d17d17ddf9a8a7104b1258f30bed3787e6cb896fca78c58f8e03b5f18f14951a87d9a08").unwrap();
+        UnparsedPublicKey::new(&ED25519, &k).verify(&b, &sig).unwrap();
+        let d = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, &[&k[..], b"foobar"].concat());
+        assert_eq!(hex::encode(d), "411eba73b6f087ca51a3795d9c8c938d365e32c1");
+    }
+
+    #[test]
+    fn paquets_hostiles() {
+        let good = b"d1:rd2:id20:abcdefghij01234567895:nodes26:abcdefghij0123456789\x52\x41\x01\x02\x1a\xe15:token4:abcde1:t2:xy1:y1:re";
+        let r = Reply::parse(good).unwrap();
+        assert!(r.ok && r.ticket == u16::from_be_bytes(*b"xy") && r.token.as_deref() == Some(b"abcd"));
+        assert_eq!(r.nodes, [(*b"abcdefghij0123456789", at("82.65.1.2:6881"))]);
+        for n in 0..good.len() {
+            assert!(Reply::parse(&good[..n]).is_none(), "{n}");
+        }
+        for b in [&b"d1:t2:xy1:y1:ee"[..], b"d1:eli204e6:refusee1:t2:xy1:y1:ee"] {
+            assert!(!Reply::parse(b).unwrap().ok);
+        }
+        let deep = [b"d1:t2:xy1:r".as_slice(), &[b'l'; 2000]].concat();
+        for b in [&deep[..], b"d99999:", b"i999999999999999999999e", b"d1:t2:xy1:rd2:id3:abcee", b"-1:", b"d1:t0:e", b"ie", b"4294967295:a"] {
+            assert!(Reply::parse(b).is_none());
+        }
+        for _ in 0..20_000 {
+            let mut b = good.to_vec();
+            for _ in 0..rand::random_range(1..6) {
+                let i = rand::random_range(0..b.len());
+                b[i] = rand::random();
+            }
+            let _ = Reply::parse(&b);
+        }
+    }
+}

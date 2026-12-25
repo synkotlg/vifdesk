@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use vifdesk_core::quic::{self, Bound, Identity};
 
 mod clip;
+pub mod directory;
 mod discovery;
 mod flow;
 mod rendezvous;

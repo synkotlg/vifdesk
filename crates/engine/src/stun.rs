@@ -72,7 +72,7 @@ pub async fn mapped(net: &Bound) -> Result<SocketAddrV4> {
     let first = found.next().context("Internet ne répond pas : vérifiez la connexion de ce PC.")?;
     anyhow::ensure!(
         found.all(|a| a == first),
-        "Cette connexion change d'adresse à chaque correspondant (réseau d'entreprise ou 4G) : les codes ne peuvent pas marcher d'ici."
+        "Cette connexion change d'adresse à chaque correspondant (réseau d'entreprise ou 4G) : d'ici, seul un port ouvert sur la box de l'autre poste permet d'entrer."
     );
     Ok(first)
 }

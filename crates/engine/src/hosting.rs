@@ -48,6 +48,21 @@ pub enum Hosting {
     Failed(String),
 }
 
+impl Hosting {
+    fn found(&self) -> Option<&str> {
+        match self {
+            Self::Open(a) | Self::Unsure { address: a, .. } => Some(a),
+            Self::Opening | Self::Failed(_) => None,
+        }
+    }
+
+    /// Adresse Internet de ce poste, sûre ou probable.
+    pub fn address(&self) -> Option<SocketAddrV4> {
+        let a = self.found()?;
+        a.parse().ok().or_else(|| Some(SocketAddrV4::new(a.parse().ok()?, HOST_PORT)))
+    }
+}
+
 /// Comment chercher la box et vérifier l'accès.
 struct Net {
     search: SocketAddr,

@@ -2,7 +2,7 @@
 
 use crate::clip::{Clip, Item};
 use crate::files::{self, Progress, Summary};
-use crate::{clip, discovery, door, rendezvous};
+use crate::{clip, directory, discovery, door, rendezvous};
 use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4};
@@ -82,11 +82,27 @@ pub struct RelayConfig {
     pub key: String,
 }
 
+/// Ce poste, pour la mise en relation.
+#[derive(Clone)]
+pub struct Me {
+    pub id: DeskId,
+    /// Où retenir des machines de l'annuaire public.
+    pub peers: Option<PathBuf>,
+}
+
+/// Ce qu'il faut montrer pendant la mise en relation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hint {
+    /// Code à donner à l'hôte, pour une invitation.
+    GiveCode(String),
+    /// Le poste n'est pas sur le réseau local : recherche par Internet, quelques secondes.
+    Internet,
+}
+
 /// Établit la liaison par le chemin le plus rapide : réseau local, direct à travers les box, relais.
-/// `me` : identifiant de ce poste ; `tell` reçoit le code à donner à l'hôte, si une invitation en demande un.
-pub async fn dial(target: &Target, relay: &RelayConfig, me: DeskId, tell: impl Fn(String)) -> Result<Link> {
+pub async fn dial(target: &Target, relay: &RelayConfig, me: Me, tell: impl Fn(Hint)) -> Result<Link> {
     if let Target::Invite(to) = target {
-        let (net, conn) = door::enter(me, *to, tell).await?;
+        let (net, conn) = door::enter(me.id, *to, |c| tell(Hint::GiveCode(c))).await?;
         return Ok(Link { addr: conn.remote_address(), conn, via: Via::Direct, _net: net });
     }
     let net = Arc::new(quic::bind(0, None)?);
@@ -101,7 +117,14 @@ pub async fn dial(target: &Target, relay: &RelayConfig, me: DeskId, tell: impl F
             ))?;
             (c?, Via::Direct)
         }
-        Target::Id(id) => by_id(&net, *id, relay).await?,
+        Target::Id(id) => match by_id(&net, *id, relay).await {
+            Err(e) if relay.host.is_empty() && e.is::<NotOnLan>() => {
+                tell(Hint::Internet);
+                let (net, conn) = directory::enter(me.id, *id, me.peers).await?;
+                return Ok(Link { addr: conn.remote_address(), conn, via: Via::Direct, _net: net });
+            }
+            r => r?,
+        },
         Target::Invite(_) => unreachable!("traité plus haut"),
     };
     Ok(Link { addr: conn.remote_address(), conn, via, _net: net })
@@ -146,7 +169,7 @@ async fn by_id(net: &Arc<Bound>, id: DeskId, relay: &RelayConfig) -> Result<(Con
             }
         }
         if relay.host.is_empty() {
-            bail!("poste {id} introuvable sur le réseau local ; pour l'atteindre par Internet, saisir son code d'invitation");
+            bail!(NotOnLan);
         }
         Err(why)
     };

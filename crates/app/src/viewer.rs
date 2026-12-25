@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use vifdesk_engine::client::{self, Event, RelayConfig, Session, Target, Via};
+use vifdesk_engine::client::{self, Hint, Me, Event, RelayConfig, Session, Target, Via};
 use vifdesk_engine::config::Config;
 use vifdesk_engine::core::auth::{Credential, LoginError, Secret};
-use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DeskId, DisplayInfo, MouseButton, Quality, Settings, Tool, PEN_COLOR};
+use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DisplayInfo, MouseButton, Quality, Settings, Tool, PEN_COLOR};
 use vifdesk_engine::platform::{self, keygrab};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -27,7 +27,7 @@ enum Msg {
     Picked(Result<Vec<PathBuf>>),
     Connected(Box<Session>),
     /// Code que l'autre poste doit recevoir pour laisser entrer celui-ci.
-    GiveCode(String),
+    Hint(Hint),
     Refused { why: String, ask_password: bool },
     Event(Event),
 }
@@ -135,7 +135,9 @@ pub struct Viewer {
     target: Target,
     relay: RelayConfig,
     /// Identifiant de ce poste, dont dépend le port qu'il reprend à chaque invitation.
-    me: DeskId,
+    me: Me,
+    /// Recherche par Internet en cours.
+    far: bool,
     rt: tokio::runtime::Runtime,
     phase: Phase,
     password: String,
@@ -209,7 +211,8 @@ impl Viewer {
         let k = keys.clone();
         let hook = keygrab::install(move |sc, down| k.key(sc, down));
         Ok(Self {
-            me: cfg.id,
+            me: Me { id: cfg.id, peers: Some(cfg.peers()) },
+            far: false,
             relay: RelayConfig { host: cfg.relay.clone(), key: cfg.relay_key.clone() },
             target,
             rt: vifdesk_engine::runtime()?,
@@ -261,12 +264,13 @@ impl Viewer {
     fn connect(&mut self, cred: Credential, after: Duration) {
         let Some(waker) = self.waker.clone() else { return };
         self.phase = Phase::Connecting;
-        let (target, relay, me, tx) = (self.target.clone(), self.relay.clone(), self.me, self.tx.clone());
+        self.far = false;
+        let (target, relay, me, tx) = (self.target.clone(), self.relay.clone(), self.me.clone(), self.tx.clone());
         self.rt.spawn(async move {
             tokio::time::sleep(after).await;
             let result = async {
-                let link = client::dial(&target, &relay, me, |code| {
-                    let _ = tx.send(Msg::GiveCode(code));
+                let link = client::dial(&target, &relay, me, |h| {
+                    let _ = tx.send(Msg::Hint(h));
                     waker.wake();
                 })
                 .await?;
@@ -323,7 +327,8 @@ impl Viewer {
                     self.phase = Phase::Live;
                     self.bar_until = Instant::now() + Duration::from_secs(4);
                 }
-                Msg::GiveCode(code) => self.phase = Phase::Knocking { code },
+                Msg::Hint(Hint::GiveCode(code)) => self.phase = Phase::Knocking { code },
+                Msg::Hint(Hint::Internet) => self.far = true,
                 Msg::Refused { why, ask_password } => {
                     if ask_password {
                         // Le prochain essai s'ajouterait au mot de passe refusé.
@@ -495,6 +500,7 @@ impl Viewer {
                             ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
                             ui.label(theme::muted(match self.lost {
                                 Some(_) => "Liaison coupée. Nouvelles tentatives en cours",
+                                None if self.far => "Recherche de ce poste par Internet, une dizaine de secondes",
                                 None => "Connexion : recherche du chemin le plus rapide",
                             }));
                         });

@@ -15,7 +15,7 @@ use std::io::BufRead;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use vifdesk_engine::client::{dial, Event, RelayConfig, Session, Step, Target};
+use vifdesk_engine::client::{Me, dial, Event, RelayConfig, Session, Step, Target};
 use vifdesk_engine::core::{auth::{Credential, Secret}, proto::*};
 use vifdesk_engine::{config::Config, host};
 
@@ -39,6 +39,7 @@ fn main() -> Result<()> {
                     relay_key: arg(4),
                     internet: c.internet,
                     memo: None,
+                    peers: Some(c.peers()),
                     guests: c.guests.clone(),
                 },
                 |e| {
@@ -78,8 +79,9 @@ fn main() -> Result<()> {
             let (tx, rx) = channel();
             let t = Instant::now();
             let s = rt.block_on(async {
-                let me = Config::load()?.id;
-                let link = dial(&target, &relay, me, |c| println!("code à donner : {c}")).await?;
+                let c = Config::load()?;
+                let me = Me { id: c.id, peers: Some(c.peers()) };
+                let link = dial(&target, &relay, me, |h| println!("indication : {h:?}")).await?;
                 println!("liaison {:?} vers {} en {:?}", link.via, link.addr, t.elapsed());
                 let tx = Mutex::new(tx);
                 link.login("sonde", Credential::Password(arg(2)), move |e| drop(tx.lock().unwrap().send(e)))

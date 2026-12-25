@@ -14,6 +14,7 @@ use home::options as host_options;
 use std::io::BufRead;
 use std::time::Duration;
 use vifdesk_engine::config::Config;
+use vifdesk_engine::directory::Listing;
 use vifdesk_engine::door::Invite;
 use vifdesk_engine::core::auth::{self, Secret, MIN_PASSWORD};
 use vifdesk_engine::host::{Host, HostEvent};
@@ -191,6 +192,8 @@ fn host() -> Result<()> {
                         }
                     }
                     HostEvent::Invite(Invite::Code(c)) => println!("Code d'invitation, sans toucher à la box : {c}"),
+                    HostEvent::Listing(Listing::Listed) => println!("Prêt pour Internet : l'identifiant et le mot de passe suffisent."),
+                    HostEvent::Listing(Listing::Unlisted(why)) => println!("Pas encore trouvable par son identifiant : {why}"),
                     HostEvent::Guest(at) => drop(Config::update(|c| c.remember_guest(at))),
                     e => log::info!("{e:?}"),
                 })?

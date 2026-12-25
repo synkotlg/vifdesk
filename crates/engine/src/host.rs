@@ -4,6 +4,7 @@ use crate::flow::{Credit, Effort, Flow, Path, Rate};
 use crate::hosting::{self, Hosting};
 use crate::door::{self, Door, Invite};
 use crate::clip::Item;
+use crate::directory::{self, Listing, Whereabouts};
 use crate::{clip, discovery, files, listen, rendezvous};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use vifdesk_core::auth::{self, Secret, Throttle, WrongPassword};
 use vifdesk_core::codec::{EncodeParams, Encoder, FrameRef, Half};
 use vifdesk_core::proto::{
@@ -44,6 +45,8 @@ pub struct HostOptions {
     pub internet: bool,
     /// Où noter l'adresse de ce poste que vise la règle de la box.
     pub memo: Option<PathBuf>,
+    /// Où retenir des machines de l'annuaire public.
+    pub peers: Option<PathBuf>,
     /// Invités déjà venus, qui entrent sans nouveau code.
     pub guests: Vec<SocketAddrV4>,
 }
@@ -54,6 +57,8 @@ pub enum HostEvent {
     Relay { online: bool, detail: String },
     /// Accès par Internet hébergé par ce poste.
     Internet(Hosting),
+    /// L'identifiant suffit pour entrer par Internet, ou non.
+    Listing(Listing),
     /// Code à donner pour entrer sans toucher à la box.
     Invite(Invite),
     /// Invité à garder dans [`HostOptions::guests`].
@@ -89,6 +94,9 @@ struct Shared {
     /// La box a ouvert le port : l'invitation est inutile.
     opened: AtomicBool,
     door: Mutex<Option<OpenDoor>>,
+    /// Adresses à inscrire dans l'annuaire, et ce qui les y tient à jour.
+    places: watch::Sender<Whereabouts>,
+    listing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     guests: Mutex<Vec<SocketAddrV4>>,
     /// Faux avec un serveur de mise en relation : on peut alors entrer sans port ouvert.
     alone: bool,
@@ -104,6 +112,7 @@ pub struct Host {
     /// Empreinte du certificat de ce poste.
     me: [u8; 32],
     memo: Option<PathBuf>,
+    peers: Option<PathBuf>,
     id: DeskId,
     identity: Identity,
     rt: tokio::runtime::Handle,
@@ -130,6 +139,8 @@ impl Host {
             internet: AtomicBool::new(false),
             opened: AtomicBool::new(false),
             door: Mutex::default(),
+            places: watch::Sender::default(),
+            listing: Mutex::default(),
             guests: Mutex::new(o.guests),
             alone: o.relay.is_empty(),
             events: Arc::new(events),
@@ -145,7 +156,7 @@ impl Host {
             tasks.push(tokio::spawn(relay_loop(net.clone(), shared.clone(), o.relay, o.relay_key, id)));
         }
         let wanted = (if o.port == 0 { port } else { o.port }, id);
-        let host = Self { shared, port, wanted, me: o.identity.fingerprint(), memo: o.memo, id, identity: o.identity, rt: tokio::runtime::Handle::current(), tasks, net };
+        let host = Self { shared, port, wanted, me: o.identity.fingerprint(), memo: o.memo, peers: o.peers, id, identity: o.identity, rt: tokio::runtime::Handle::current(), tasks, net };
         host.set_internet(o.internet);
         Ok(host)
     }
@@ -171,6 +182,8 @@ impl Host {
             let (shared, rt, me, identity) = (Arc::downgrade(&self.shared), self.rt.clone(), self.id, self.identity.clone());
             let report = move |s: Hosting| {
                 let Some(shared) = shared.upgrade() else { return };
+                let open = s.address();
+                shared.places.send_if_modified(|p| std::mem::replace(&mut p.open, open) != open);
                 match s {
                     Hosting::Opening => {}
                     Hosting::Open(_) => {
@@ -187,8 +200,23 @@ impl Host {
                 }
                 (shared.events)(HostEvent::Internet(s));
             };
-            if !on {
+            if on {
+                let (w, events) = (Arc::downgrade(&self.shared), self.shared.events.clone());
+                let call = move |at| {
+                    if let Some(d) = w.upgrade().and_then(|s| s.door.lock().unwrap().as_ref().map(|d| d.door.clone())) {
+                        d.call(at);
+                    }
+                };
+                let work = directory::serve(self.id, self.peers.clone(), self.shared.places.subscribe(), call, move |l| events(HostEvent::Listing(l)));
+                let task = self.rt.spawn(async move {
+                    if let Err(e) = work.await {
+                        log::warn!("annuaire arrêté : {e:#}");
+                    }
+                });
+                *self.shared.listing.lock().unwrap() = Some(task);
+            } else {
                 close_door(&self.shared);
+                unlist(&self.shared);
             }
             *h = on.then(|| hosting::Handle::start(self.port, port, id.number(), self.me, self.memo.clone(), report));
         }
@@ -241,6 +269,7 @@ impl Drop for Host {
         self.tasks.iter().for_each(|t| t.abort());
         self.shared.internet.store(false, Ordering::Release);
         close_door(&self.shared);
+        unlist(&self.shared);
         self.net.endpoint.close(0u32.into(), "hôte arrêté".as_bytes());
         // Quitter tout de suite laisserait enfoncées les touches tenues par un client.
         let end = Instant::now() + Duration::from_millis(500);
@@ -280,7 +309,17 @@ fn open_door(shared: &Arc<Shared>, me: DeskId, identity: &Identity) {
         Ok(door) => {
             let door = Arc::new(door);
             let (keeper, events) = (door.clone(), shared.events.clone());
-            let keep = tokio::spawn(async move { keeper.run(|i| events(HostEvent::Invite(i))).await });
+            let weak = Arc::downgrade(shared);
+            let keep = tokio::spawn(async move {
+                let tell = |i: Invite| {
+                    if let Some(shared) = weak.upgrade() {
+                        let at = i.address();
+                        shared.places.send_if_modified(|p| std::mem::replace(&mut p.door, at) != at);
+                    }
+                    events(HostEvent::Invite(i));
+                };
+                keeper.run(tell).await
+            });
             let accept = tokio::spawn(accept_loop(door.net.clone(), shared.clone(), Some(door.clone())));
             *d = Some(OpenDoor { door, tasks: [keep, accept] });
         }
@@ -291,8 +330,16 @@ fn open_door(shared: &Arc<Shared>, me: DeskId, identity: &Identity) {
 fn close_door(shared: &Shared) {
     if let Some(OpenDoor { door, tasks }) = shared.door.lock().unwrap().take() {
         tasks.iter().for_each(|t| t.abort());
+        shared.places.send_if_modified(|p| p.door.take().is_some());
         door.net.endpoint.close(0u32.into(), "accès par Internet arrêté".as_bytes());
     }
+}
+
+fn unlist(shared: &Shared) {
+    if let Some(t) = shared.listing.lock().unwrap().take() {
+        t.abort();
+    }
+    shared.places.send_replace(Whereabouts::default());
 }
 
 /// `door` : entrée par invitation, qui ne dit rien de la box.
@@ -966,6 +1013,7 @@ mod tests {
                 relay_key: String::new(),
                 internet: false,
                 memo: None,
+                peers: None,
                 guests: Vec::new(),
             };
             Host::start(o, |_| {}).unwrap()

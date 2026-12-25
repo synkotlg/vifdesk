@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use vifdesk_engine::client::Target;
 use vifdesk_engine::config::{Config, Recent};
 use vifdesk_engine::core::auth::{self, Secret};
+use vifdesk_engine::directory::Listing;
 use vifdesk_engine::door::Invite;
 use vifdesk_engine::host::{Host, HostEvent, HostOptions};
 use vifdesk_engine::hosting::Hosting;
@@ -35,11 +36,15 @@ pub struct Home {
     relay: Option<(bool, String)>,
     internet: Option<Hosting>,
     invite: Option<Invite>,
+    /// L'identifiant suffit par Internet, ou non.
+    listing: Option<Listing>,
     /// Code affiché par l'autre poste, puis ce qu'il en est advenu.
     guest: String,
     answer: Option<Result<(), String>>,
     /// Réglage de la box déplié.
     by_box: bool,
+    /// Montre aussi les autres façons d'entrer.
+    more: bool,
     target: String,
     error: String,
     settings: Option<SettingsForm>,
@@ -74,9 +79,11 @@ impl Home {
             relay: None,
             internet: None,
             invite: None,
+            listing: None,
             guest: String::new(),
             answer: None,
             by_box: false,
+            more: false,
             target: String::new(),
             error: String::new(),
             settings: None,
@@ -113,6 +120,7 @@ impl Home {
         self.relay = None;
         self.internet = None;
         self.invite = None;
+        self.listing = None;
         self.answer = None;
         let _guard = self.rt.enter();
         let (tx, waker) = (Mutex::new(self.tx.clone()), self.waker.clone());
@@ -198,6 +206,7 @@ impl Home {
         if flip && self.save(|c| c.internet = !on) {
             self.internet = None;
             self.invite = None;
+            self.listing = None;
             self.answer = None;
             self.cfg.note_hosting(None);
             if let Some(h) = &self.host {
@@ -205,8 +214,33 @@ impl Home {
             }
         }
         if !self.cfg.internet {
-            theme::status(ui, theme::MUTED, "Joignable sur le réseau local seulement. L'activer permet d'entrer par Internet, avec le mot de passe.");
+            theme::status(ui, theme::MUTED, "Joignable sur le réseau local seulement. L'activer permet d'entrer par Internet avec l'identifiant et le mot de passe : \
+                 l'adresse de ce PC est alors inscrite, chiffrée, dans un annuaire public (réseau BitTorrent).");
             return;
+        }
+        // Sans chemin d'entrée, l'inscription ne sert à rien : la suite explique alors ce qui manque.
+        let way = matches!(self.invite, Some(Invite::Code(_))) || matches!(self.internet, Some(Hosting::Open(_)));
+        if self.host.is_some() {
+            match &self.listing {
+                Some(Listing::Listed) if way => {
+                    theme::status(ui, theme::ACCENT, "Prêt pour Internet : l'identifiant et le mot de passe ci-dessus suffisent.");
+                    let text = if self.more { "Masquer les autres moyens" } else { "Autres moyens d'entrer" };
+                    if theme::button(ui, icon::SETTINGS, text).clicked() {
+                        self.more = !self.more;
+                    }
+                    if !self.more {
+                        return;
+                    }
+                }
+                Some(Listing::Unlisted(why)) => {
+                    theme::status(ui, theme::MUTED, &format!("Pas encore trouvable par son identifiant : {why}."));
+                }
+                _ if self.internet.is_some() && self.invite.is_none() || way => {
+                    theme::status(ui, theme::MUTED, "Inscription dans l'annuaire public, quelques secondes");
+                    return;
+                }
+                _ => {}
+            }
         }
         // La box n'a rien ouvert d'elle-même : l'invitation d'abord, son réglage pour qui le demande.
         let closed = match self.internet {
@@ -521,6 +555,7 @@ impl View for Home {
                     self.internet = Some(s);
                 }
                 HostEvent::Invite(i) => self.invite = Some(i),
+                HostEvent::Listing(l) => self.listing = Some(l),
                 HostEvent::Guest(at) => drop(self.save(|c| c.remember_guest(at))),
                 HostEvent::SessionStarted { session, name, addr } => {
                     self.answer = None;
@@ -592,6 +627,7 @@ pub fn options(cfg: &Config, secrets: Vec<Secret>) -> HostOptions {
         relay_key: cfg.relay_key.clone(),
         internet: cfg.internet,
         memo: Some(cfg.path().with_file_name("box.txt")),
+        peers: Some(cfg.peers()),
         guests: cfg.guests.clone(),
     }
 }

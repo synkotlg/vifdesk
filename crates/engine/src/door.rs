@@ -28,6 +28,9 @@ const FAST_FOR: Duration = Duration::from_secs(15);
 pub const PATIENCE: Duration = Duration::from_secs(600);
 /// Invités dont l'hôte se souvient.
 pub const MAX_GUESTS: usize = 8;
+/// Invités annoncés par l'annuaire : n'importe qui peut s'y annoncer, ils ont donc peu de place et peu de temps.
+const MAX_CALLS: usize = 3;
+const CALL_FOR: Duration = Duration::from_secs(45);
 
 /// À qui appartient l'adresse que porte un code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,11 +108,23 @@ pub enum Invite {
     Closed(String),
 }
 
+impl Invite {
+    /// Adresse que porte le code.
+    pub fn address(&self) -> Option<SocketAddrV4> {
+        match self {
+            Self::Code(c) => c.parse().ok().map(|c: Code| c.at),
+            Self::Closed(_) => None,
+        }
+    }
+}
+
 struct Guest {
     at: SocketAddrV4,
     /// Fin de l'attente ; `None` pour qui est déjà entré.
     until: Option<Instant>,
     fast: Instant,
+    /// Annoncé par l'annuaire, pas encore entré.
+    called: bool,
 }
 
 /// Porte de l'hôte : une prise à part, car une règle de la box sur le port habituel détournerait les paquets.
@@ -124,7 +139,7 @@ impl Door {
     pub fn open(id: DeskId, identity: &Identity, known: &[SocketAddrV4]) -> Result<Self> {
         let net = Arc::new(listen(41000 + (id.number() % 6000) as u16, Some(identity))?);
         let now = Instant::now();
-        let guests = known.iter().take(MAX_GUESTS).map(|at| Guest { at: *at, until: None, fast: now }).collect();
+        let guests = known.iter().take(MAX_GUESTS).map(|at| Guest { at: *at, until: None, fast: now, called: false }).collect();
         Ok(Self { net, guests: Mutex::new(guests), changed: Notify::new() })
     }
 
@@ -140,6 +155,24 @@ impl Door {
         Ok(())
     }
 
+    /// Laisse entrer un poste qui s'est annoncé dans l'annuaire. Ne prend jamais la place des autres invités.
+    pub fn call(&self, at: SocketAddrV4) {
+        let now = Instant::now();
+        let mut g = self.guests.lock().unwrap();
+        if let Some(g) = g.iter_mut().find(|g| g.at == at) {
+            g.fast = now + FAST_FOR;
+            g.until = g.until.map(|u| u.max(now + CALL_FOR));
+        } else {
+            if g.iter().filter(|g| g.called).count() >= MAX_CALLS {
+                let oldest = g.iter().position(|g| g.called);
+                oldest.map(|i| g.remove(i));
+            }
+            g.push(Guest { at, until: Some(now + CALL_FOR), fast: now + FAST_FOR, called: true });
+        }
+        drop(g);
+        self.changed.notify_one();
+    }
+
     /// Un invité est entré : les prochaines fois, il n'aura plus de code à donner.
     pub fn entered(&self, at: SocketAddrV4) {
         self.keep(at, None);
@@ -150,8 +183,12 @@ impl Door {
         let mut g = self.guests.lock().unwrap();
         let known = g.iter().any(|g| g.at == at && g.until.is_none());
         g.retain(|g| g.at != at);
-        g.insert(0, Guest { at, until: until.filter(|_| !known), fast: if until.is_some() { now + FAST_FOR } else { now } });
-        g.truncate(MAX_GUESTS);
+        g.insert(0, Guest { at, until: until.filter(|_| !known), fast: if until.is_some() { now + FAST_FOR } else { now }, called: false });
+        let mut others = 0;
+        g.retain(|g| {
+            others += !g.called as usize;
+            g.called || others <= MAX_GUESTS
+        });
     }
 
     /// Garde la porte entrouverte. Au repos : un petit paquet par invité toutes les vingt secondes.
@@ -291,5 +328,14 @@ mod tests {
             door.let_in(&code(Side::Guest, &format!("82.65.7.7:{p}")).to_string()).unwrap();
         }
         assert_eq!(list().len(), MAX_GUESTS);
+        // L'annuaire ne chasse personne, et ne grossit pas la liste sans fin.
+        let before = list();
+        for p in 1..20 {
+            door.call(format!("91.2.3.4:{p}").parse().unwrap());
+        }
+        assert_eq!(list()[..MAX_GUESTS], before);
+        assert_eq!(list()[MAX_GUESTS..].iter().map(|g| g.0.port()).collect::<Vec<_>>(), [17, 18, 19]);
+        door.entered("91.2.3.4:19".parse().unwrap());
+        assert_eq!(list()[0], ("91.2.3.4:19".parse().unwrap(), true));
     }
 }

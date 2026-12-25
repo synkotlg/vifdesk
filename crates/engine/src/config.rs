@@ -173,6 +173,11 @@ impl Config {
         self.recent.retain(|r| r.target != target);
     }
 
+    /// Où retenir des machines de l'annuaire public.
+    pub fn peers(&self) -> PathBuf {
+        self.path.with_file_name("annuaire.txt")
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

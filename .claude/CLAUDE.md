@@ -22,6 +22,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut. `stun.rs` : adresse
   Internet du poste, demandée à l'extérieur seulement quand la box ne la donne pas ou pour une invitation.
   `door.rs` : codes d'invitation, connexion directe sans rien ouvrir sur la box (les deux postes s'écrivent en même temps).
+  `directory.rs` : annuaire public (DHT de BitTorrent), pour entrer par Internet avec le seul identifiant.
   `files.rs` : envoi et réception de fichiers, reprise après coupure. `clip.rs` : surveillance du presse-papiers.
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
@@ -37,6 +38,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - Contrôle : `cargo clippy --workspace --all-targets`
 - Mesure du codec seul : `cargo run --profile fast -p vifdesk-core --example banc`
 - Production : `cargo build --release --workspace`
+- Versions : à chaque version livrée, ajouter `versions/0.N/vifdesk.exe` et sa ligne dans `versions/LISEZMOI.md`.
 - Essai réel sans interface et Windows : voir `.claude/skills/`.
 
 `VIFDESK_DIR` change le dossier de réglages (indispensable pour lancer deux postes sur une machine).
@@ -99,6 +101,10 @@ pour mesurer ce qu'il apporte.
   les paquets. Une entrée par la porte ne prouve rien sur la box : ne jamais y appeler `Handle::reached`. Le STUN passe par
   la prise QUIC (`Bound::stun`), sinon l'adresse obtenue serait celle d'un autre port. Ports de l'hôte et de l'invité fixes
   d'une fois sur l'autre, sinon il faudrait de nouveaux codes à chaque connexion.
+- Annuaire : ne jamais y mettre quoi que ce soit tiré du mot de passe, qui pourrait alors être essayé hors ligne. N'importe qui
+  connaissant l'identifiant peut y écrire : un invité annoncé (`Door::call`) a peu de place et de temps, et ne chasse personne.
+  Le vrai réseau est injoignable depuis un conteneur : l'essayer par le workflow `annuaire.yml` (deux machines).
+- Noms Internet : les résoudre sur un thread à part, pas par tokio. Un nom introuvable retarderait la fermeture de 8 secondes.
 - Zones défilantes : `theme::scroll()`. La barre d'egui 0.38 redessine sans fin dès que le contenu dépasse (mesuré : 2,5 cœurs).
 - Deux Vifdesk ouverts (changement de version) : un seul partage. L'autre attend le verrou `host.lock` et prend le
   relais (`Home::wait_turn`), sinon il montrerait une adresse où plus personne ne répond.

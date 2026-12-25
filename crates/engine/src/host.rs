@@ -97,6 +97,9 @@ struct Shared {
     /// Adresses à inscrire dans l'annuaire, et ce qui les y tient à jour.
     places: watch::Sender<Whereabouts>,
     listing: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    listed: Mutex<Option<Listing>>,
+    /// Invités annoncés par l'annuaire.
+    calls: AtomicU32,
     guests: Mutex<Vec<SocketAddrV4>>,
     /// Faux avec un serveur de mise en relation : on peut alors entrer sans port ouvert.
     alone: bool,
@@ -141,6 +144,8 @@ impl Host {
             door: Mutex::default(),
             places: watch::Sender::default(),
             listing: Mutex::default(),
+            listed: Mutex::default(),
+            calls: AtomicU32::new(0),
             guests: Mutex::new(o.guests),
             alone: o.relay.is_empty(),
             events: Arc::new(events),
@@ -201,13 +206,21 @@ impl Host {
                 (shared.events)(HostEvent::Internet(s));
             };
             if on {
-                let (w, events) = (Arc::downgrade(&self.shared), self.shared.events.clone());
+                let (w, w2) = (Arc::downgrade(&self.shared), Arc::downgrade(&self.shared));
                 let call = move |at| {
-                    if let Some(d) = w.upgrade().and_then(|s| s.door.lock().unwrap().as_ref().map(|d| d.door.clone())) {
+                    let Some(shared) = w.upgrade() else { return };
+                    shared.calls.fetch_add(1, Ordering::Relaxed);
+                    let door = shared.door.lock().unwrap().as_ref().map(|d| d.door.clone());
+                    if let Some(d) = door {
                         d.call(at);
                     }
                 };
-                let work = directory::serve(self.id, self.peers.clone(), self.shared.places.subscribe(), call, move |l| events(HostEvent::Listing(l)));
+                let tell = move |l: Listing| {
+                    let Some(shared) = w2.upgrade() else { return };
+                    *shared.listed.lock().unwrap() = Some(l.clone());
+                    (shared.events)(HostEvent::Listing(l));
+                };
+                let work = directory::serve(self.id, self.peers.clone(), self.shared.places.subscribe(), call, tell);
                 let task = self.rt.spawn(async move {
                     if let Err(e) = work.await {
                         log::warn!("annuaire arrêté : {e:#}");
@@ -243,12 +256,19 @@ impl Host {
     pub fn diagnostic(&self) -> String {
         let steps = self.shared.hosting.lock().unwrap().as_ref().map(hosting::Handle::steps).unwrap_or_default();
         format!(
-            "port de ce PC : {} (souhaité : {})\ntentatives reçues d'Internet : {}\ninvitation : {}, {} poste(s) déjà venu(s)\n{}",
+            "port de ce PC : {} (souhaité : {})\ntentatives reçues d'Internet : {}\ninvitation : {}, {} poste(s) déjà venu(s)\n\
+             annuaire : {}, {} demande(s) d'entrée\n{}",
             self.port,
             self.wanted.0,
             self.shared.outside.load(Ordering::Relaxed),
             if self.shared.door.lock().unwrap().is_some() { "prête" } else { "non" },
             self.shared.guests.lock().unwrap().len(),
+            match &*self.shared.listed.lock().unwrap() {
+                Some(Listing::Listed) => "inscrit",
+                Some(Listing::Unlisted(why)) => why,
+                None => "non",
+            },
+            self.shared.calls.load(Ordering::Relaxed),
             steps.join("\n"),
         )
     }
@@ -339,6 +359,7 @@ fn unlist(shared: &Shared) {
     if let Some(t) = shared.listing.lock().unwrap().take() {
         t.abort();
     }
+    *shared.listed.lock().unwrap() = None;
     shared.places.send_replace(Whereabouts::default());
 }
 

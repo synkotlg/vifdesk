@@ -50,6 +50,11 @@ Comparer toujours au résultat obtenu avant le changement, sur la même machine.
 Internet simulé : deux espaces réseau derrière deux NAT (`iptables MASQUERADE`), `vifdesk-relay` au milieu ;
 `--random-fully` empêche la liaison directe et force le relais.
 
+Identifiant par Internet (`directory.rs`) : mêmes deux NAT, avec en plus `annuaire 203.0.113.10 100` (exemple de
+`vifdesk-engine`) à une adresse publique, déclarée sous le nom `router.bittorrent.com` dans `/etc/netns/NOM/hosts`. Attendu : hôte
+inscrit en 2 s, première entrée en moins de 5 s, seconde plus rapide, message clair avec `--random-fully`, processeur de
+l'hôte à 0 % entre deux entrées.
+
 Invitation (`door.rs`) : mêmes deux NAT, sans `miniupnpd` ni règle, avec un faux STUN sur les ports 3478 et 19302 d'une
 adresse publique, déclaré dans `/etc/netns/NOM/hosts` des deux côtés. `sonde hote` lit sur son entrée les codes à laisser
 entrer, `sonde client CODE` affiche celui à donner. Vérifier : première fois avec les deux codes, deuxième fois et hôte

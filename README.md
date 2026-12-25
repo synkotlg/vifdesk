@@ -46,8 +46,17 @@ Les deux postes doivent avoir la même version de Vifdesk ; sinon, un message le
 
 ## Accès par Internet
 
-Sur le poste à contrôler, cocher « Héberger l'accès par Internet » dans la fenêtre d'accueil (ou
-`vifdesk internet on`). Aucun serveur n'est nécessaire. Selon la box, Vifdesk affiche une adresse ou un code.
+Sur le poste à contrôler, cocher « Héberger l'accès par Internet » dans la fenêtre d'accueil (ou `vifdesk internet on`).
+Quand elle affiche « Prêt pour Internet », saisir son identifiant à 9 chiffres et son mot de passe sur l'autre poste, comme
+sur un réseau local. Aucun serveur à louer, aucun compte, rien à régler sur la box. La connexion prend quelques secondes.
+
+**Comment les deux postes se trouvent** : le poste à contrôler inscrit son adresse Internet, chiffrée, dans un annuaire public,
+le réseau DHT de BitTorrent. L'autre l'y lit grâce à l'identifiant, puis chacun ouvre sa propre box vers l'autre. L'image et
+les fichiers passent directement d'un poste à l'autre. Vifdesk n'échange aucun fichier par BitTorrent ; un réseau
+d'entreprise ou d'école peut toutefois bloquer cet annuaire.
+
+Cela ne marche pas depuis certaines connexions (entreprise, 4G) qui changent d'adresse à chaque correspondant : il faut alors
+qu'un port soit ouvert sur la box de l'autre poste. Vifdesk le dit. « Autres moyens d'entrer » donne, en secours :
 
 - **Code d'invitation**, sans rien régler sur la box :
   1. saisir ce code sur l'autre poste, à la place de l'identifiant, puis cliquer sur « Connecter » ;
@@ -82,7 +91,7 @@ Sur le poste à contrôler, cocher « Héberger l'accès par Internet » dans la
   données sans pouvoir les lire.
 
 Pour connaître sa propre adresse Internet, Vifdesk interroge deux serveurs publics (STUN de Cloudflare et de Google),
-qui ne voient que cette adresse. Cela n'arrive que si la case est cochée, ou quand on saisit une invitation.
+qui ne voient que cette adresse. Cela n'arrive que si la case est cochée, ou quand on se connecte à un poste par Internet.
 
 ## Accès sans personne devant le poste
 
@@ -161,6 +170,9 @@ la fibre simulée, une vidéo garde 57 images par seconde ou plus ; son délai p
   intermédiaire est détecté. Les essais sont limités par adresse.
 - Qui contrôle le poste peut y envoyer des fichiers, et récupérer ceux qui y sont copiés. Les noms reçus sont vérifiés :
   rien ne s'écrit hors de Téléchargements.
+- Accès par Internet : qui connaît l'identifiant peut trouver l'adresse Internet du poste dans l'annuaire, ou y déposer une
+  fausse adresse pour empêcher la connexion. Cela ne donne ni le mot de passe, ni l'accès. L'annuaire n'est utilisé que si la
+  case est cochée, ou pour chercher un identifiant absent du réseau local.
 - Un bouton « Déconnecter » reste visible sur le poste contrôlé tant que l'accueil est ouvert.
 - `vifdesk host` et le démarrage automatique partagent le poste sans rien afficher : à réserver à ses
   propres machines.

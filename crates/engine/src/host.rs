@@ -3,7 +3,7 @@
 use crate::flow::{Credit, Effort, Flow, Path, Rate};
 use crate::hosting::{self, Hosting};
 use crate::door::{self, Door, Invite};
-use crate::clip::Item;
+use crate::clip::{Copies, Item};
 use crate::directory::{self, Listing, Whereabouts};
 use crate::{clip, discovery, files, listen, rendezvous};
 use anyhow::{Context, Result};
@@ -523,8 +523,17 @@ struct Open {
     permit: Arc<watch::Sender<Permit>>,
 }
 
-/// Fichiers copiés sur ce poste, que le client peut demander, et leur numéro.
-type Copied = Arc<Mutex<(u32, Vec<PathBuf>)>>;
+/// Ce qui est copié sur ce poste et que le client peut demander.
+#[derive(Default)]
+struct Shelf {
+    /// Change à chaque nouvelle copie.
+    id: u32,
+    files: Vec<PathBuf>,
+    /// Image compressée.
+    image: Option<Arc<Vec<u8>>>,
+}
+
+type Copied = Arc<Mutex<Shelf>>;
 
 /// Ce qui ne tourne que pour un contrôle : capture et injection.
 struct Control {
@@ -591,16 +600,26 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
     }
 
     let copied = Copied::default();
+    let copies = Copies::default();
     let clip = {
-        let (ctl, copied, permit) = (ctl.clone(), copied.clone(), permit.clone());
+        let (ctl, copied, permit, copies) = (ctl.clone(), copied.clone(), permit.clone(), copies.clone());
         clip::spawn(move |i| {
             let may = permit.borrow().now();
+            copies.another();
+            let image = match &i {
+                Item::Image(p) if may.clipboard => p.pack().inspect_err(|e| log::info!("{p:?} non partagée : {e:#}")).ok(),
+                _ => None,
+            };
             let mut c = copied.lock().unwrap();
-            let had = !std::mem::take(&mut c.1).is_empty();
+            let had = !c.files.is_empty();
+            *c = Shelf { id: c.id + 1, files: Vec::new(), image: image.map(Arc::new) };
+            if c.image.is_some() {
+                let _ = ctl.send(HostMsg::Image(c.id));
+            }
             let files = match i {
                 Item::Files(f) => {
-                    *c = (c.0 + 1, f);
-                    may.files.then(|| files::offer(c.0, &c.1))
+                    c.files = f;
+                    may.files.then(|| files::offer(c.id, &c.files))
                 }
                 Item::Text(t) => {
                     if may.clipboard {
@@ -608,7 +627,7 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
                     }
                     None
                 }
-                Item::Other => None,
+                Item::Image(_) | Item::Other => None,
             };
             if files.is_some() || had {
                 let _ = ctl.send(HostMsg::Files(files));
@@ -661,7 +680,7 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
             }
             if now.files != was.files {
                 let c = copied.lock().unwrap();
-                let offer = (now.files && !c.1.is_empty()).then(|| files::offer(c.0, &c.1));
+                let offer = (now.files && !c.files.is_empty()).then(|| files::offer(c.id, &c.files));
                 let _ = ctl.send(HostMsg::Files(offer));
             }
             was = now;
@@ -693,7 +712,10 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
                     }
                 }
                 ClientMsg::ClearDrawing => *board.lock().unwrap() = None,
-                ClientMsg::Clipboard(t) if may.clipboard && t.len() <= MAX_CLIPBOARD => clip.text(t),
+                ClientMsg::Clipboard(t) if may.clipboard && t.len() <= MAX_CLIPBOARD => {
+                    copies.another();
+                    clip.text(t);
+                }
                 ClientMsg::Draw { .. } | ClientMsg::Clipboard(_) => {}
                 ClientMsg::Control => {
                     let Some(c) = parts.take() else { continue };
@@ -723,7 +745,7 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
     let transfers = async {
         loop {
             let (tx, rx) = conn.accept_bi().await?;
-            tokio::spawn(transfer(tx, rx, copied.clone(), clip.clone(), session, permit.subscribe(), shared.clone()));
+            tokio::spawn(transfer(tx, rx, copied.clone(), copies.clone(), clip.clone(), session, permit.subscribe(), shared.clone()));
         }
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())
@@ -748,11 +770,13 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
     (shared.events)(HostEvent::SessionEnded { session });
 }
 
-/// Un échange de fichiers, sur son propre flux.
+/// Un échange de fichiers, ou une image copiée, sur son propre flux.
+#[allow(clippy::too_many_arguments)]
 async fn transfer(
     mut tx: SendStream,
     mut rx: RecvStream,
     copied: Copied,
+    copies: Copies,
     clip: clip::Clip,
     session: u32,
     permit: watch::Receiver<Permit>,
@@ -760,8 +784,23 @@ async fn transfer(
 ) {
     let _ = tx.set_priority(files::PRIORITY);
     let discard = Arc::new(AtomicBool::new(false));
+    let Ok(ask) = files::get::<FileAsk>(&mut rx, 64).await else { return };
+    let image = matches!(ask, FileAsk::PushImage | FileAsk::PullImage(_));
     let work = async {
-        match files::get(&mut rx, 64).await? {
+        match ask {
+            FileAsk::PushImage => {
+                let mine = copies.another();
+                let p = tokio::select! {
+                    p = files::take_image(&mut rx) => p?,
+                    () = mine.replaced() => return Ok(()),
+                };
+                log::info!("session {session} : {p:?} reçue");
+                clip.image(p);
+            }
+            FileAsk::PullImage(id) => {
+                let image = Some(copied.lock().unwrap()).filter(|c| c.id == id).and_then(|c| c.image.clone());
+                files::give_image(&mut tx, &image.context("image déjà remplacée")?).await?;
+            }
             FileAsk::Push => {
                 let s = files::receive(&mut tx, &mut rx, downloads(), discard.clone(), |_| {}).await?;
                 let first = s.paths[0].clone();
@@ -776,7 +815,7 @@ async fn transfer(
             FileAsk::Pull { offer } => {
                 let paths = {
                     let c = copied.lock().unwrap();
-                    if c.0 == offer { c.1.clone() } else { Vec::new() }
+                    if c.id == offer { c.files.clone() } else { Vec::new() }
                 };
                 if paths.is_empty() {
                     files::refuse(&mut tx, "ces fichiers ne sont plus copiés sur l'autre poste").await?;
@@ -790,7 +829,7 @@ async fn transfer(
     };
     let mut watched = permit.clone();
     let withdrawn = async {
-        if watched.wait_for(|p| !p.now().files).await.is_err() {
+        if watched.wait_for(|p| if image { !p.now().clipboard } else { !p.now().files }).await.is_err() {
             std::future::pending::<()>().await;
         }
     };
@@ -801,11 +840,11 @@ async fn transfer(
     };
     match end {
         Some(Ok(())) => {}
-        Some(Err(e)) => log::info!("session {session}, échange de fichiers : {e:#}"),
+        Some(Err(e)) => log::info!("session {session}, échange : {e:#}"),
         None => {
             // Rien ne reste de ce qui n'est plus permis.
             discard.store(true, Ordering::Release);
-            log::info!("session {session} : échange de fichiers refusé");
+            log::info!("session {session} : échange refusé");
             let _ = tx.reset(files::REFUSED);
             let _ = rx.stop(files::REFUSED);
         }

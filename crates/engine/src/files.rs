@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Notify};
 use vifdesk_core::proto::{self, FileAck, FileEntry, FileList, Offer, MAX_CONTROL_MSG};
-use vifdesk_core::quinn::{ReadError, VarInt, WriteError};
+use vifdesk_core::picture::{self, Picture};
+use vifdesk_core::quinn::{ReadError, RecvStream, SendStream, VarInt, WriteError};
 use vifdesk_platform::files::free_space;
 
 const MAX_ENTRIES: usize = 20_000;
@@ -271,6 +272,17 @@ pub fn refused(e: &anyhow::Error) -> bool {
     // Selon ce qui arrive en premier, c'est la lecture ou l'écriture qui l'apprend.
     matches!(cause.downcast_ref::<ReadError>(), Some(ReadError::Reset(c)) if *c == REFUSED)
         || matches!(cause.downcast_ref::<WriteError>(), Some(WriteError::Stopped(c)) if *c == REFUSED)
+}
+
+/// Envoie une image du presse-papiers déjà compressée.
+pub async fn give_image(tx: &mut SendStream, packed: &[u8]) -> Result<()> {
+    tx.write_all(&(packed.len() as u32).to_le_bytes()).await?;
+    Ok(tx.write_all(packed).await?)
+}
+
+pub async fn take_image(rx: &mut RecvStream) -> Result<Picture> {
+    let packed = proto::recv_bytes(rx, picture::MAX_PACKED).await?;
+    tokio::task::spawn_blocking(move || Picture::unpack(&packed)).await?
 }
 
 /// Répond à une demande qu'on ne peut pas satisfaire.

@@ -1,13 +1,16 @@
-//! Presse-papiers : texte et fichiers.
+//! Presse-papiers : texte, images et fichiers.
 
 use anyhow::Result;
 use std::path::PathBuf;
+use std::sync::Arc;
+use vifdesk_core::picture::Picture;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Text(String),
     Files(Vec<PathBuf>),
-    /// Une image, ou rien.
+    Image(Arc<Picture>),
+    /// Rien que l'on sache partager.
     Other,
 }
 
@@ -27,7 +30,22 @@ impl Clipboard {
         if !self.watch.changed() {
             return None;
         }
-        Some(self.files().unwrap_or_else(|| self.inner.get_text().map_or(Item::Other, Item::Text)))
+        Some(self.read())
+    }
+
+    pub fn read(&mut self) -> Item {
+        self.files().or_else(|| self.text()).or_else(|| self.image()).unwrap_or(Item::Other)
+    }
+
+    fn text(&mut self) -> Option<Item> {
+        // Le texte d'abord : un tableur donne aussi une image des cellules copiées.
+        self.inner.get_text().ok().filter(|t| !t.is_empty()).map(Item::Text)
+    }
+
+    fn image(&mut self) -> Option<Item> {
+        let i = self.inner.get_image().ok()?;
+        let (width, height) = (i.width.try_into().ok()?, i.height.try_into().ok()?);
+        Some(Item::Image(Arc::new(Picture { width, height, rgba: i.bytes.into_owned() })))
     }
 
     /// Fichiers déjà copiés, même avant la création de cette valeur.
@@ -42,6 +60,10 @@ impl Clipboard {
             Item::Files(f) => crate::imp::set_files(f)?,
             #[cfg(not(windows))]
             Item::Files(f) => self.inner.set().file_list(f)?,
+            Item::Image(p) => {
+                let (width, height) = (p.width as usize, p.height as usize);
+                self.inner.set_image(arboard::ImageData { width, height, bytes: (&p.rgba).into() })?
+            }
             Item::Other => {}
         }
         Ok(())

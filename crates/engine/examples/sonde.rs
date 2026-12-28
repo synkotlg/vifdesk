@@ -6,6 +6,8 @@
 //!   sonde adresse                dit si un serveur STUN public donne l'adresse Internet, sans l'afficher
 //!   sonde joue [secondes]        joue un la sur ce poste
 //!   sonde ecoute [secondes]      analyse ce que joue ce poste
+//!   sonde copie LARGEUR HAUTEUR  copie une image d'essai et la garde dans le presse-papiers jusqu'à la fin de l'entrée
+//!   sonde colle                  décrit ce que contient le presse-papiers
 //!   sonde parefeu                dit si le pare-feu Windows refuse les connexions vers ce programme
 //!
 //! L'hôte lit sur son entrée standard un code à laisser entrer, ou « droits SESSION ecran souris clavier... », seuls permis.
@@ -23,6 +25,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vifdesk_engine::client::{Me, dial, Event, RelayConfig, Session, Step, Target};
 use vifdesk_engine::core::{auth::{Credential, Secret}, proto::*};
+use vifdesk_engine::core::picture::Picture;
+use vifdesk_engine::platform::clipboard::{Clipboard, Item};
 use vifdesk_engine::platform::sound::{Recorder, Speaker};
 use vifdesk_engine::{config::Config, host};
 
@@ -84,6 +88,27 @@ fn main() -> Result<()> {
             std::future::pending::<()>().await;
             Ok(())
         }),
+        "copie" => {
+            let (width, height): (u32, u32) = (arg(1).parse()?, arg(2).parse()?);
+            // Un dégradé, du bruit, et une moitié transparente.
+            let pixel = |i: u32| {
+                let (x, y) = (i % width, i / width);
+                [(x * 255 / width) as u8, (y * 255 / height) as u8, (i.wrapping_mul(2_654_435_761) >> 28) as u8, if x < width / 2 { 255 } else { 128 }]
+            };
+            let p = Picture { width, height, rgba: (0..width * height).flat_map(pixel).collect() };
+            println!("copié : {}", describe(&Item::Image(Arc::new(p.clone()))));
+            // Sous X11, le contenu disparaît avec cette valeur.
+            let mut clip = Clipboard::new()?;
+            clip.set(&Item::Image(Arc::new(p)))?;
+            let _ = std::io::stdin().lock().lines().count();
+            Ok(())
+        }
+        "colle" => {
+            let t = Instant::now();
+            let i = Clipboard::new()?.read();
+            println!("collé : {} en {:.0?}", describe(&i), t.elapsed());
+            Ok(())
+        }
         "parefeu" => {
             println!("bloqué : {}", vifdesk_engine::platform::firewall_blocks(47110));
             Ok(())
@@ -215,6 +240,17 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!("usage : voir l'en-tête du fichier"),
+    }
+}
+
+/// Contenu, avec de quoi comparer deux images.
+fn describe(i: &Item) -> String {
+    match i {
+        Item::Image(p) => {
+            let sum = p.rgba.iter().fold(0u32, |a, b| a.rotate_left(5).wrapping_add(*b as u32));
+            format!("image {}x{}, somme {sum:08x}", p.width, p.height)
+        }
+        i => format!("{i:?}"),
     }
 }
 

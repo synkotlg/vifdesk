@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod codec;
 mod congestion;
+pub mod picture;
 pub mod proto;
 pub mod quic;
 pub mod rescue;

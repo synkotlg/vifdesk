@@ -9,7 +9,7 @@ vifdesk-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

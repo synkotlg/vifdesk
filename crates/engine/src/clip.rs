@@ -1,10 +1,12 @@
-//! Synchronisation du presse-papiers, identique des deux côtés. Le texte part de lui-même ; les fichiers sont
-//! seulement signalés, car leur contenu ne doit quitter un poste qu'à la demande.
+//! Synchronisation du presse-papiers, identique des deux côtés. Le texte et les images partent d'eux-mêmes ; les fichiers
+//! sont seulement signalés, car leur contenu ne doit quitter un poste qu'à la demande.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use std::sync::Arc;
+use tokio::sync::{oneshot, watch};
+use vifdesk_core::picture::Picture;
 use vifdesk_core::proto::MAX_CLIPBOARD;
 use vifdesk_platform::clipboard::Clipboard;
 pub use vifdesk_platform::clipboard::Item;
@@ -20,11 +22,49 @@ impl Clip {
         let _ = self.0.send((Item::Text(t), None));
     }
 
+    pub fn image(&self, p: Picture) {
+        let _ = self.0.send((Item::Image(Arc::new(p)), None));
+    }
+
     /// Rend la main quand les fichiers peuvent être collés.
     pub async fn files(&self, f: Vec<PathBuf>) {
         let (tx, rx) = oneshot::channel();
         if self.0.send((Item::Files(f), Some(tx))).is_ok() {
             let _ = rx.await;
+        }
+    }
+}
+
+/// Compte ce qui est copié, d'un côté ou de l'autre : une image encore en route ne doit pas remplacer ce qui a été copié
+/// après elle.
+#[derive(Clone)]
+pub struct Copies(Arc<watch::Sender<u64>>);
+
+impl Default for Copies {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+}
+
+impl Copies {
+    /// Quelque chose vient d'être copié.
+    pub fn another(&self) -> Copy {
+        let mut mine = 0;
+        self.0.send_modify(|n| {
+            *n += 1;
+            mine = *n;
+        });
+        Copy(self.0.subscribe(), mine)
+    }
+}
+
+pub struct Copy(watch::Receiver<u64>, u64);
+
+impl Copy {
+    /// Rend la main quand autre chose a été copié depuis.
+    pub async fn replaced(mut self) {
+        if self.0.wait_for(|n| *n != self.1).await.is_err() {
+            std::future::pending::<()>().await;
         }
     }
 }
@@ -87,6 +127,8 @@ fn run(rx: Receiver<Order>, f: impl Fn(Item)) {
 fn same(a: &Item, b: &Item) -> bool {
     match (a, b) {
         (Item::Files(a), Item::Files(b)) => a.iter().map(|p| p.file_name()).eq(b.iter().map(|p| p.file_name())),
+        // Le système peut arrondir les couleurs d'une image transparente.
+        (Item::Image(a), Item::Image(b)) => (a.width, a.height) == (b.width, b.height),
         _ => a == b,
     }
 }

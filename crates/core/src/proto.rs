@@ -277,6 +277,8 @@ pub enum HostMsg {
     Rights(Rights),
     /// L'hôte sait aussi montrer l'écran de connexion et transmettre Ctrl+Alt+Suppr.
     Secure(bool),
+    /// Une image vient d'être copiée sur l'hôte, à demander par [`FileAsk::PullImage`].
+    Image(u32),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -299,6 +301,10 @@ pub enum FileAsk {
     Push,
     /// Le client demande les fichiers d'une [`Offer`].
     Pull { offer: u32 },
+    /// Le client envoie l'image qu'il vient de copier : longueur sur 4 octets, puis [`crate::picture::Picture::pack`].
+    PushImage,
+    /// Le client demande l'image annoncée par [`HostMsg::Image`], qui arrive sous la même forme.
+    PullImage(u32),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

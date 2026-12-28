@@ -1,6 +1,6 @@
 //! Côté poste qui prend le contrôle.
 
-use crate::clip::{Clip, Item};
+use crate::clip::{Clip, Copies, Copy, Item};
 use crate::files::{self, Progress, Summary};
 use crate::sound::Ear;
 use crate::{clip, directory, discovery, door, rendezvous};
@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinSet;
 use vifdesk_core::auth::{self, Credential, LoginError, Secret};
 use vifdesk_core::codec::{Decoder, Rect};
+use vifdesk_core::picture::Picture;
 use vifdesk_core::proto::{
     self, ClientMsg, CursorShape, DeskId, DisplayInfo, FileAsk, HostMsg, Offer, Purpose, Rights, HOST_PORT, MAX_CLIPBOARD, MAX_CONTROL_MSG,
     MAX_VIDEO_MSG,
@@ -343,6 +344,42 @@ impl Transfers {
     }
 }
 
+/// Envoie l'image qui vient d'être copiée ici, sauf si autre chose est copié entre-temps.
+async fn push_image(conn: Connection, p: Arc<Picture>, copy: Copy) {
+    let work = async {
+        let packed = tokio::task::spawn_blocking(move || p.pack()).await??;
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        let _ = tx.set_priority(files::PRIORITY);
+        let mut cancel = Cancel(&mut tx, &mut rx, true);
+        files::put(cancel.0, &FileAsk::PushImage).await?;
+        files::give_image(cancel.0, &packed).await?;
+        cancel.0.finish()?;
+        cancel.2 = cancel.0.stopped().await?.is_some();
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        r = work => if let Err(e) = r { log::info!("image non envoyée : {e:#}") },
+        () = copy.replaced() => {}
+    }
+}
+
+/// Récupère l'image qui vient d'être copiée sur l'hôte.
+async fn pull_image(conn: Connection, id: u32, clip: Clip, copy: Copy) {
+    let work = async {
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        let mut cancel = Cancel(&mut tx, &mut rx, true);
+        files::put(cancel.0, &FileAsk::PullImage(id)).await?;
+        let p = files::take_image(cancel.1).await?;
+        cancel.2 = false;
+        clip.image(p);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        r = work => if let Err(e) = r { log::info!("image non reçue : {e:#}") },
+        () = copy.replaced() => {}
+    }
+}
+
 /// Un échange abandonné le dit à l'autre poste, qui efface alors ce qu'il a reçu.
 struct Cancel<'a>(&'a mut SendStream, &'a mut RecvStream, bool);
 
@@ -462,21 +499,24 @@ impl Link {
         let copied = Arc::new(Mutex::new(None));
         let share = Arc::new(Share::default());
         let ear = Ear::default();
+        let copies = Copies::default();
         share.control.store(purpose != Purpose::Files, Ordering::Relaxed);
         let clip = {
-            let (out, copied, share) = (out.downgrade(), copied.clone(), share.clone());
+            let (out, copied, share, copies) = (out.downgrade(), copied.clone(), share.clone(), copies.clone());
+            let (conn, rt) = (self.conn.clone(), tokio::runtime::Handle::current());
             clip::spawn(move |i| {
-                let (files, text) = match i {
-                    Item::Files(f) => (Some(f), None),
-                    Item::Text(t) => (None, Some(t)),
-                    Item::Other => (None, None),
-                };
-                *copied.lock().unwrap() = files;
-                if !share.control.load(Ordering::Relaxed) || !share.clipboard.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let (Some(t), Some(out)) = (text, out.upgrade()) {
-                    let _ = out.send(ClientMsg::Clipboard(t));
+                let copy = copies.another();
+                *copied.lock().unwrap() = None;
+                let may = share.control.load(Ordering::Relaxed) && share.clipboard.load(Ordering::Relaxed);
+                match i {
+                    Item::Files(f) => *copied.lock().unwrap() = Some(f),
+                    Item::Text(t) if may => {
+                        if let Some(out) = out.upgrade() {
+                            let _ = out.send(ClientMsg::Clipboard(t));
+                        }
+                    }
+                    Item::Image(p) if may => drop(rt.spawn(push_image(conn.clone(), p, copy))),
+                    Item::Text(_) | Item::Image(_) | Item::Other => {}
                 }
             })
         };
@@ -487,7 +527,7 @@ impl Link {
             turn: Semaphore::new(1),
             stops: Default::default(),
         });
-        tokio::spawn(run(self.conn.clone(), tx, rx, out.clone(), out_rx, screen.clone(), events, clip, copied.clone(), share.clone(), ear.clone()));
+        tokio::spawn(run(self.conn.clone(), tx, rx, out.clone(), out_rx, screen.clone(), events, clip, copied.clone(), copies, share.clone(), ear.clone()));
         Ok(Session {
             host_name,
             secret,
@@ -519,6 +559,7 @@ async fn run(
     events: Events,
     clip: Clip,
     copied: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    copies: Copies,
     share: Arc<Share>,
     ear: Ear,
 ) {
@@ -581,9 +622,14 @@ async fn run(
                 HostMsg::CursorPos { x, y } => events(Event::CursorPos { x, y }),
                 HostMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => {
                     *copied.lock().unwrap() = None;
+                    copies.another();
                     clip.text(t);
                 }
                 HostMsg::Clipboard(_) => {}
+                HostMsg::Image(id) => {
+                    *copied.lock().unwrap() = None;
+                    tokio::spawn(pull_image(conn.clone(), id, clip.clone(), copies.another()));
+                }
                 HostMsg::Files(o) => {
                     *copied.lock().unwrap() = None;
                     let shown = |n: &String| n.chars().filter(|c| !c.is_control()).take(100).collect();

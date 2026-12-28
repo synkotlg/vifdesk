@@ -16,17 +16,20 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `congestion.rs` : contrôle de congestion, fondé sur l'allongement du trajet et non sur les pertes.
   `rescue.rs` : morceaux de secours (Reed-Solomon) envoyés en datagrammes, pour les images et les commandes du client.
   `sound.rs` : tranches Opus, reprise de l'ordre et réserve contre la gigue. Pur, essayé sur un réseau imaginaire.
+  `picture.rs` : image du presse-papiers, compressée sans perte.
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
   `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
   `sound.rs` : écoute de ce que joue le poste et lecture (WASAPI, PulseAudio). `guard.rs` : fenêtre qui ignore l'invité.
   `agent.rs` et `windows/service.rs` : accès complet (écran de connexion, UAC, Ctrl+Alt+Suppr), service et agent.
-  `files.rs` : dossier de réception, choix de fichiers, espace libre. `clipboard.rs` : texte ou fichiers copiés.
+  `files.rs` : dossier de réception, choix de fichiers, espace libre. `clipboard.rs` : texte, fichiers ou image copiés.
+  `together.rs` : tous les écrans en une seule image, un thread de capture par écran.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
   `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut. `stun.rs` : adresse
   Internet du poste, demandée à l'extérieur seulement quand la box ne la donne pas ou pour une invitation.
   `door.rs` : codes d'invitation, connexion directe sans rien ouvrir sur la box (les deux postes s'écrivent en même temps).
   `directory.rs` : annuaire public (DHT de BitTorrent), pour entrer par Internet avec le seul identifiant.
   `files.rs` : envoi et réception de fichiers, reprise après coupure. `clip.rs` : surveillance du presse-papiers.
+  `discovery.rs` : recherche d'un identifiant sur le réseau local, et rallumage d'un poste (`wake`).
   `sound.rs` : threads du son, d'un côté et de l'autre.
   `agent.rs` : partage l'écran de connexion quand personne n'a ouvert de session Windows, puis passe la main.
 - `crates/relay` : serveur `vifdesk-relay`.
@@ -134,10 +137,15 @@ pour mesurer ce qu'il apporte.
 - Bureau sécurisé : pour l'hôte, `OpenInputDesktop` y est refusé (`input_desktop`), ce qui bascule la capture sur l'agent, et la
   ramène ensuite. Un thread ne suit pas le bureau de lui-même : `follow_input_desktop` avant chaque geste, une capture rouverte sinon.
 - Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.
-- Toute modification du format des messages impose d'augmenter `VERSION` dans `proto.rs`.
+- Format des messages (`proto.rs`) : un message ajouté à la fin d'une énumération demande d'augmenter `VERSION` seulement. Modifier
+  un message existant change aussi `OLDEST`, donc le groupe : les deux postes sont alors à mettre à jour ensemble. À éviter.
+- Images du presse-papiers : une image en chemin ne doit pas remplacer ce qui a été copié depuis (`Copy::replaced`). Entre deux
+  Vifdesk d'un même poste, elle tournerait en rond sans l'empreinte gardée par `clip.rs`. Ne pas l'essayer avec `xclip`, qui donne
+  du PNG pour tout format demandé : `sonde copie L H` et `sonde colle`.
+- Rallumage : aucun accusé de réception. Ne dire « allumé » qu'après une réponse du poste à `discovery::find`.
 
 ## Limites assumées
 
 Un programme du poste contrôlé qui simule des clics (AutoHotkey) compte comme la personne sur place.
-IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de micro, pas d'image dans le presse-papiers. Sous
+IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de micro, pas de rallumage par Internet. Sous
 Windows, l'écran UAC et l'écran de connexion demandent « Accès complet ». Devant eux, la priorité à la personne sur place n'est pas garantie.

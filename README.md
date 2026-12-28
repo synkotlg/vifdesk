@@ -19,7 +19,13 @@ Pendant le contrôle, amener la souris en haut de la fenêtre affiche la barre d
 bascule en plein écran ; sous Windows, `Alt+Tab` et la touche Windows partent alors vers le poste distant.
 
 **Plusieurs écrans** : si le poste contrôlé en a plusieurs, la barre d'outils montre « Écran 1 », « Écran 2 », etc. Un clic change
-celui qu'on voit et contrôle, un seul à la fois.
+celui qu'on voit et contrôle ; « Tous » les montre ensemble, à leur place. Le choix est gardé après une coupure.
+
+**Copier et coller** passe d'un poste à l'autre dans les deux sens : textes, images et captures d'écran.
+
+**Postes récents** : le crayon leur donne un nom ou les oublie. Le bouton d'allumage rallume un poste éteint ou en veille, s'il est
+sur le même réseau local que celui qui le demande et si sa carte réseau l'accepte (« Wake-on-LAN », à activer dans son BIOS et dans
+les propriétés de la carte ; sur un portable, souvent par câble seulement). Le bouton apparaît après une première connexion.
 
 **La personne sur place passe en premier.** Dès qu'elle bouge sa souris ou touche son clavier, l'autre perd
 la main, et la retrouve 3 secondes après son dernier geste. Un message le lui indique.
@@ -58,7 +64,7 @@ entre-temps, il reprend aussi quand on renvoie les mêmes fichiers dans les 7 jo
 **Changer de version** : si l'ancienne est encore ouverte, la nouvelle attend et prend le relais dès qu'on la ferme.
 Un fichier placé ailleurs ou renommé est un nouveau programme pour le pare-feu Windows, qui redemande l'autorisation.
 
-Les deux postes doivent avoir la même version de Vifdesk ; sinon, un message le signale.
+Les deux postes doivent avoir des versions du même groupe (voir [versions](versions/LISEZMOI.md)) ; sinon, un message le signale.
 
 ## Accès par Internet
 
@@ -232,7 +238,7 @@ Ce code n'a pas fait l'objet d'un audit de sécurité externe.
   virtuelle, bureau à distance), `vifdesk host` reste utilisable pour être contrôlé.
 - Pas de macOS ni de Wayland. Le micro n'est pas transmis.
 - La fenêtre d'accueil de Vifdesk ne se règle pas à distance, même sur ses propres postes.
-- Une image copiée (sans fichier) ne passe pas par le presse-papiers.
+- Le rallumage à distance ne passe pas par Internet : il faut un autre poste allumé sur le même réseau.
 - IPv4 et UDP seulement : un réseau qui bloque l'UDP empêche la connexion.
 
 ## Compiler

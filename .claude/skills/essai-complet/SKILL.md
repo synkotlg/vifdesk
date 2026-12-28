@@ -79,4 +79,11 @@ détour depuis l'intérieur (`masquerade` de lan vers lan). Le serveur STUN se r
 
 Plusieurs écrans : `Xvfb :62 -noreset -screen 0 1600x600x24` (sans `-noreset`, le réglage s'oublie entre deux commandes), puis
 `xrandr --setmonitor gauche 800/210x600/160+0+0 screen` et `xrandr --setmonitor droite 800/210x600/160+800+0 none`. Attendu :
-« Écran 1 » et « Écran 2 » dans la barre d'outils, et la souris de l'hôte sur l'écran choisi.
+« Écran 1 », « Écran 2 » et « Tous » dans la barre d'outils, et la souris de l'hôte sur l'écran choisi. Sans interface : `ECRAN=tous`
+et l'action `ecran N|tous` de `sonde client`. Arrêter puis relancer l'hôte : la visionneuse doit revenir sur le même choix.
+
+Images du presse-papiers : `sonde copie L H` d'un côté (à garder ouvert, le contenu disparaît avec lui sous X11), `sonde colle` de
+l'autre, comparer les sommes. Dans les deux sens, en 3840x2160, suivie d'un texte, avec l'autorisation retirée, et avec l'hôte et le
+client sur le même écran virtuel (une seule image reçue).
+
+Rallumage : écouter le port UDP 9 pendant le clic sur le bouton d'un poste récent ; 102 octets, dont seize fois l'adresse.

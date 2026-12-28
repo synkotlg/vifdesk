@@ -1,10 +1,13 @@
 use super::h264::{luma, VideoEncoder};
+use super::hardware::{Bench, Cards};
 use super::scroll::{self, Column};
 use super::tile::{self, Outcome, Scratch};
 use super::{copy_rect, op, Rect, HEADER_LEN, MAX_DIM, MAX_PIXELS, TILE, ZSTD_WINDOW_LOG};
 use anyhow::{anyhow, ensure, Result};
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::time::Instant;
 use zstd::zstd_safe::{zstd_sys::ZSTD_EndDirective, CCtx, CParameter, InBuffer, OutBuffer};
 
 /// Au-delà, le travail est réparti sur plusieurs coeurs ; en dessous, réveiller des threads coûte plus cher.
@@ -86,6 +89,8 @@ pub struct EncoderStats {
     pub refined_tiles: usize,
     pub video: bool,
     pub half: bool,
+    /// Vidéo encodée par la carte graphique.
+    pub hard: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -109,6 +114,21 @@ struct Video {
     last_change_ms: u64,
     /// Part moyenne de la zone modifiée à chaque image.
     activity: f32,
+    since_ms: u64,
+    /// Temps moyen d'une image, en ms, et ce qu'il était avec le processeur.
+    spent: f32,
+    soft: f32,
+}
+
+impl Video {
+    fn new(enc: VideoEncoder, now_ms: u64) -> Self {
+        Self { enc, last_change_ms: now_ms, activity: 1.0, since_ms: now_ms, spent: 0.0, soft: 0.0 }
+    }
+
+    fn replace(&mut self, enc: VideoEncoder, now_ms: u64) {
+        self.soft = if enc.is_hard() { self.spent } else { 0.0 };
+        (self.enc, self.since_ms, self.spent) = (enc, now_ms, 0.0);
+    }
 }
 
 pub struct Encoder {
@@ -124,6 +144,8 @@ pub struct Encoder {
     raw: Vec<u8>,
     seq: u32,
     video: Option<Video>,
+    /// Carte graphique, si l'appelant sait s'en servir.
+    bench: Option<Bench>,
     /// Dernière attente sensible du réseau et son heure.
     wait: (u64, u64),
     changed_ms: u64,
@@ -159,11 +181,25 @@ impl Encoder {
             raw: Vec::new(),
             seq: 0,
             video: None,
+            bench: None,
             wait: (0, 0),
             changed_ms: 0,
             last_len: 0,
             stats: EncoderStats::default(),
         })
+    }
+
+    /// Permet de confier la vidéo à la carte graphique, si elle fait ses preuves. `None` la rend au processeur.
+    pub fn use_hardware(&mut self, cards: Option<Arc<dyn Cards>>) {
+        self.bench = cards.map(Bench::new);
+        if self.bench.is_none() && self.video.as_ref().is_some_and(|v| v.enc.is_hard()) {
+            self.video = None;
+        }
+    }
+
+    /// Ce qu'a donné le dernier essai de la carte graphique, une seule fois.
+    pub fn verdict(&mut self) -> Option<String> {
+        self.bench.as_mut()?.verdict.take()
     }
 
     pub fn stats(&self) -> EncoderStats {
@@ -207,6 +243,9 @@ impl Encoder {
         }
         if self.video.as_ref().is_some_and(|v| now_ms > v.last_change_ms + VIDEO_IDLE_MS + p.waited_ms) {
             self.video = None;
+            if let Some(b) = &mut self.bench {
+                b.cancel();
+            }
         }
         // Tant que ça bouge sur une liaison saturée, tout le débit va au mouvement.
         if !busy || now_ms >= self.changed_ms + REFINE_DELAY_MS + p.waited_ms {
@@ -487,7 +526,7 @@ impl Encoder {
             let total = area.w.div_ceil(TILE) * area.h.div_ceil(TILE);
             if hot.len() * if tight { 5 } else { 2 } >= total {
                 match VideoEncoder::new(area, p.video_kbps, wants_half(p, area, None)) {
-                    Ok(enc) => self.video = Some(Video { enc, last_change_ms: now_ms, activity: 1.0 }),
+                    Ok(enc) => self.video = Some(Video::new(enc, now_ms)),
                     Err(e) => log::warn!("H.264 indisponible, la vidéo reste en JPEG : {e}"),
                 }
             }
@@ -535,12 +574,28 @@ impl Encoder {
         if half != v.enc.half {
             // Seul un changement de définition impose de recommencer le flux.
             if let Ok(enc) = VideoEncoder::new(area, p.video_kbps, half) {
-                v.enc = enc;
+                v.replace(enc, now_ms);
             }
-        } else if v.enc.kbps.abs_diff(p.video_kbps) * 10 > v.enc.kbps {
+        } else if let Some(b) = &mut self.bench {
+            if !v.enc.is_hard() {
+                if let Some(enc) = b.offer(&v.enc, v.spent, now_ms - v.since_ms, now_ms, p.waited_ms <= BUSY_MS) {
+                    v.replace(enc, now_ms);
+                }
+            } else if now_ms > v.since_ms + 1000 && b.drags(v.spent, v.soft) {
+                if let Ok(enc) = VideoEncoder::new(area, p.video_kbps, half) {
+                    b.refuse(now_ms, format!("devenu trop lent : {:.1} ms par image, processeur : {:.1} ms", v.spent, v.soft));
+                    v.replace(enc, now_ms);
+                }
+            }
+        }
+        if v.enc.kbps.abs_diff(p.video_kbps) * 10 > v.enc.kbps {
             v.enc.set_kbps(p.video_kbps);
         }
-        match v.enc.encode(&self.prev, stride) {
+        let start = Instant::now();
+        let encoded = v.enc.encode(&self.prev, stride);
+        let ms = start.elapsed().as_secs_f32() * 1000.0;
+        v.spent = if v.spent == 0.0 { ms } else { v.spent * 0.95 + ms * 0.05 };
+        match encoded {
             Ok((fresh, bands)) => {
                 for (i, (rect, data)) in bands.iter().enumerate() {
                     self.raw.push(op::H264);
@@ -552,13 +607,17 @@ impl Encoder {
                 }
                 self.stats.video = true;
                 self.stats.half = v.enc.half;
+                self.stats.hard = v.enc.is_hard();
                 for t in self.tiles_in(area).collect::<Vec<_>>() {
                     self.tiles[t].fidelity = Fidelity::Lossy;
                     self.tiles[t].changed_ms = now_ms;
                 }
             }
             Err(e) => {
-                log::warn!("échec H.264, retour au JPEG : {e}");
+                log::warn!("échec H.264, retour au JPEG : {e:#}");
+                if let Some(b) = self.bench.as_mut().filter(|_| v.enc.is_hard()) {
+                    b.refuse(now_ms, format!("arrêté en cours de route : {e:#}"));
+                }
                 self.video = None;
                 changes.extend(inside);
                 changes.sort_unstable_by_key(|(t, _)| *t);

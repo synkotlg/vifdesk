@@ -17,12 +17,14 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `rescue.rs` : morceaux de secours (Reed-Solomon) envoyés en datagrammes, pour les images et les commandes du client.
   `sound.rs` : tranches Opus, reprise de l'ordre et réserve contre la gigue. Pur, essayé sur un réseau imaginaire.
   `picture.rs` : image du presse-papiers, compressée sans perte.
+  `codec/hardware.rs` : essai d'une carte graphique avant de lui confier la vidéo, et retour au processeur.
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
   `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
   `sound.rs` : écoute de ce que joue le poste et lecture (WASAPI, PulseAudio). `guard.rs` : fenêtre qui ignore l'invité.
   `agent.rs` et `windows/service.rs` : accès complet (écran de connexion, UAC, Ctrl+Alt+Suppr), service et agent.
   `files.rs` : dossier de réception, choix de fichiers, espace libre. `clipboard.rs` : texte, fichiers ou image copiés.
   `together.rs` : tous les écrans en une seule image, un thread de capture par écran.
+  `windows/encoder.rs` : encodeurs H.264 des cartes graphiques (Media Foundation), chacun sur son thread.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
   `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut. `stun.rs` : adresse
   Internet du poste, demandée à l'extérieur seulement quand la box ne la donne pas ou pour une invitation.
@@ -63,6 +65,11 @@ pour mesurer ce qu'il apporte.
   liaison lente fait passer une vidéo pour des images isolées et le H.264 ne démarre jamais.
 - Débit : essayer tout changement avec `lien` (pertes, gigue, débit), pas seulement en local. Une réduction de la
   fenêtre qui ne raccourcit pas le trajet doit être annulée, sinon la gigue du Wi-Fi étouffe l'image.
+- Carte graphique : ne jamais la croire sur parole. Elle ne sert qu'après un essai relu par notre décodeur (image rendue aussitôt,
+  fidèle, pas plus de 3 ms de retard sur le processeur) ; un défaut en service rend la main au processeur pour 5 minutes. Garder une
+  session par bande : un seul flux ferait passer le décodage de 4 à 12 ms en 1920x1080. Profil de base seulement : pour les autres,
+  OpenH264 peut retenir une image au décodage. `mfplat.dll` se charge à la demande, car Windows « N » ne l'a pas.
+  `VIFDESK_ENCODEUR=logiciel` et `sonde carte` l'essaient sans carte. Aucune vraie carte n'a été essayée : GitHub n'en a pas.
 - H.264 : ne pas réactiver `skip_frames`. OpenH264 tiendrait mieux le débit, mais figerait des bandes entières (37 % de
   l'image à 2,5 Mb/s). C'est la demi-définition (`Half`) qui fait baisser le débit. Changer le débit par `set_kbps`,
   jamais par un nouvel encodeur : chaque nouveau flux coûte une image complète.

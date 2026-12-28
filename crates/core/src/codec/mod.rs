@@ -14,6 +14,7 @@
 mod decoder;
 mod encoder;
 mod h264;
+pub mod hardware;
 mod scroll;
 mod tile;
 

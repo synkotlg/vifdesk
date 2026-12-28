@@ -9,6 +9,7 @@
 //!   sonde copie LARGEUR HAUTEUR  copie une image d'essai et la garde dans le presse-papiers jusqu'à la fin de l'entrée
 //!   sonde colle                  décrit ce que contient le presse-papiers
 //!   sonde ensemble               capture tous les écrans en une image, deux fois de suite
+//!   sonde carte [L H]            essai de chaque carte graphique pour la vidéo, comparée au processeur
 //!   sonde cartes                 cartes réseau de ce poste, sans leurs adresses
 //!   sonde parefeu                dit si le pare-feu Windows refuse les connexions vers ce programme
 //!
@@ -127,6 +128,22 @@ fn main() -> Result<()> {
                     frames += seen as u32;
                 }
                 println!("capture {n} : {}, {frames} images en 2 s, {lit} % de points non noirs", cap.method());
+            }
+            Ok(())
+        }
+        "carte" => {
+            use vifdesk_engine::core::codec::hardware::survey;
+            let (w, h) = match &a[1..] {
+                [w, h] => (w.parse()?, h.parse()?),
+                _ => (1920, 1080),
+            };
+            let cards = vifdesk_engine::platform::video_cards().context("rien de prévu sur ce système")?;
+            println!("{} encodeur(s) de carte graphique", cards.count());
+            for r in survey(&*cards, w, h, 8000) {
+                match r {
+                    Ok((name, ms)) => println!("{name} : {ms:.1} ms par image de {w}x{h}"),
+                    Err(e) => println!("refusé : {e:#}"),
+                }
             }
             Ok(())
         }

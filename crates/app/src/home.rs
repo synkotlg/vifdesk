@@ -17,7 +17,7 @@ use vifdesk_engine::core::proto::Rights;
 use vifdesk_engine::directory::Listing;
 use vifdesk_engine::discovery;
 use vifdesk_engine::door::Invite;
-use vifdesk_engine::host::{Host, HostEvent};
+use vifdesk_engine::host::{Host, HostEvent, CARD};
 use vifdesk_engine::hosting::Hosting;
 use vifdesk_engine::platform;
 use winit::event::WindowEvent;
@@ -645,6 +645,32 @@ impl Home {
         }
     }
 
+    /// Encodage de la vidéo par la carte graphique.
+    fn card(&mut self, ui: &mut egui::Ui) {
+        if platform::video_cards().is_none() {
+            return;
+        }
+        ui.separator();
+        let on = !self.cfg.no_card;
+        let mut flip = false;
+        ui.horizontal(|ui| {
+            ui.label(theme::glyph(icon::MONITOR, 16.0, theme::ACCENT));
+            ui.label(theme::strong("Vidéo par la carte graphique", 15.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                flip = theme::switch(ui, on, "Vidéo par la carte graphique");
+            });
+        });
+        let verdict = CARD.verdict();
+        ui.label(theme::muted(match (on, verdict.is_empty()) {
+            (false, _) => "Le processeur encode seul les vidéos que l'autre poste regarde.".into(),
+            (true, true) => "Elle soulage le processeur quand l'autre poste regarde une vidéo. Essayée d'abord, et gardée seulement si elle suit.".into(),
+            (true, false) => format!("Dernier essai : {verdict}."),
+        }));
+        if flip && self.save(|c| c.no_card = on) {
+            CARD.allow(!on);
+        }
+    }
+
     /// Suite donnée à [`Self::full_access`].
     fn changed(&mut self) {
         let Some(r) = self.changing.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
@@ -713,6 +739,7 @@ impl Home {
                     }
                 }
                 self.full_access(ui, &mut f);
+                self.card(ui);
                 ui.separator();
                 theme::section(
                     ui,

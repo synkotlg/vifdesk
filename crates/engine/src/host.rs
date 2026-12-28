@@ -271,7 +271,7 @@ impl Host {
         let steps = self.shared.hosting.lock().unwrap().as_ref().map(hosting::Handle::steps).unwrap_or_default();
         format!(
             "port de ce PC : {} (souhaité : {})\ntentatives reçues d'Internet : {}\ninvitation : {}, {} poste(s) déjà venu(s)\n\
-             annuaire : {}, {} demande(s) d'entrée\n{}",
+             annuaire : {}, {} demande(s) d'entrée\ncarte graphique : {}\n{}",
             self.port,
             self.wanted.0,
             self.shared.outside.load(Ordering::Relaxed),
@@ -283,6 +283,7 @@ impl Host {
                 None => "non",
             },
             self.shared.calls.load(Ordering::Relaxed),
+            Some(CARD.verdict()).filter(|v| !v.is_empty()).unwrap_or("pas encore essayée".into()),
             steps.join("\n"),
         )
     }
@@ -1067,6 +1068,7 @@ impl Screen {
         let _awake = platform::KeepAwake::new();
         let start = Instant::now();
         let mut enc = Encoder::new()?;
+        let mut card = false;
         let mut rate = Rate::new();
         let mut effort = Effort::new();
         let mut cursor = platform::cursor().ok();
@@ -1153,6 +1155,13 @@ impl Screen {
                     params.half = Half::Always;
                 }
                 params.waited_ms = std::mem::take(&mut waited).as_millis() as u64;
+                let allowed = CARD.allowed.load(Ordering::Relaxed);
+                if std::mem::replace(&mut card, allowed) != allowed {
+                    enc.use_hardware(allowed.then(platform::video_cards).flatten());
+                }
+                if let Some(v) = enc.verdict() {
+                    *CARD.verdict.lock().unwrap() = v;
+                }
 
                 let gap = Duration::from_secs_f64(1.0 / (settings.max_fps.clamp(1, 240) as f64 * 1.05));
                 std::thread::sleep((due - gap).saturating_duration_since(Instant::now()));
@@ -1234,6 +1243,25 @@ enum Step {
     Idle,
     Reopen,
     Closed,
+}
+
+/// Encodage de la vidéo par la carte graphique : permis ou non, et ce qu'a donné le dernier essai.
+pub struct CardUse {
+    allowed: AtomicBool,
+    verdict: Mutex<String>,
+}
+
+pub static CARD: CardUse = CardUse { allowed: AtomicBool::new(true), verdict: Mutex::new(String::new()) };
+
+impl CardUse {
+    pub fn allow(&self, on: bool) {
+        self.allowed.store(on, Ordering::Relaxed);
+    }
+
+    /// Vide tant qu'aucune vidéo n'a été encodée assez longtemps pour un essai.
+    pub fn verdict(&self) -> String {
+        self.verdict.lock().unwrap().clone()
+    }
 }
 
 /// Compteurs globaux, pour les mesures.

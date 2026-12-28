@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod board;
 mod dxgi;
+pub mod encoder;
 mod gdi;
 pub mod presence;
 pub mod service;

@@ -3,6 +3,8 @@
 use anyhow::Result;
 use std::collections::BTreeSet;
 use std::time::Duration;
+use std::sync::Arc;
+use vifdesk_core::codec::hardware::Cards;
 use vifdesk_core::codec::{FrameRef, Rect};
 use vifdesk_core::proto::{Card, CursorShape, MouseButton, MAX_CARDS};
 
@@ -163,6 +165,14 @@ pub fn network_cards() -> Vec<Card> {
     all.retain(|c| *c != [0; 6]);
     all.truncate(MAX_CARDS);
     all
+}
+
+/// Cartes graphiques capables d'encoder la vidéo, si ce système sait les employer.
+pub fn video_cards() -> Option<Arc<dyn Cards>> {
+    #[cfg(windows)]
+    return Some(Arc::new(imp::encoder::Gpus));
+    #[cfg(not(windows))]
+    None
 }
 
 /// Capture d'un écran. À créer et utiliser depuis un seul thread.

@@ -340,6 +340,30 @@ foreach ($reglage in 'avec', 'sans') {
 }
 $env:VIFDESK_SANS_PRIORITE = $null
 
+"`n== carte graphique"
+$r = & "$bin/examples/sonde.exe" carte 2>&1 | ForEach-Object { "$_" }
+$r | ForEach-Object { "    $_" }
+Verifier (@($r -match '^\d+ encodeur').Count -eq 1) "recherche des cartes graphiques"
+# Ces machines n'ont pas de carte : l'encodeur logiciel de Windows passe par le même code, sauf l'attente des événements.
+$env:VIFDESK_ENCODEUR = 'logiciel'
+$r = & "$bin/examples/sonde.exe" carte 1280 720 2>&1 | ForEach-Object { "$_" }
+$r | ForEach-Object { "    $_" }
+Verifier (@($r -match 'ms par image').Count -ge 1) "encodeur logiciel de Windows accepté à l'essai"
+$env:VIFDESK_DIR = "$tmp/hote"
+$h = Start-Process "$bin/examples/sonde.exe" "hote essai-local 47215" -PassThru -NoNewWindow -RedirectStandardOutput "$out/carte-hote.txt" -RedirectStandardError "$out/carte-hote.log"
+$v = Start-Process "$bin/examples/mire.exe" "960 600 60 12 video" -PassThru -WindowStyle Hidden
+Start-Sleep 2
+$env:VIFDESK_DIR = "$tmp/client"
+$r = '' | & "$bin/examples/sonde.exe" client 127.0.0.1:47215 essai-local 7 2>"$out/carte-client.log" | Select-String 'mire|gularit|kb/s'
+"    $($r -join ' ; ')"
+foreach ($q in $v, $h) { if (-not $q.HasExited) { $q.Kill() } }
+$env:VIFDESK_ENCODEUR = $null
+Start-Sleep 1
+$l = @(Select-String -Path "$out/carte-hote.log" 'carte graphique')
+$l | ForEach-Object { "    $($_.Line)" }
+Verifier (@($l -match "à l'essai").Count -eq 1 -and $l.Count -eq 1) "vidéo confiée à cet encodeur pendant une session, sans retour au processeur"
+Verifier (@($r -match ' images différentes/s').Count -ge 1) "la vidéo arrive toujours"
+
 function Photo($nom) {
     $image = New-Object Drawing.Bitmap $ecran.Width, $ecran.Height
     [Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $image.Size)

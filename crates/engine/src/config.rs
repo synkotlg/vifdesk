@@ -41,6 +41,9 @@ pub struct Config {
     /// Le son des postes contrôlés est coupé ici.
     #[serde(default)]
     pub muted: bool,
+    /// Encoder la vidéo par le processeur seulement, sans la carte graphique.
+    #[serde(default)]
+    pub no_card: bool,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -123,6 +126,7 @@ impl Config {
                     recent: Vec::new(),
                     rights: Rights::default(),
                     muted: false,
+                    no_card: false,
                     path,
                 };
                 c.save()?;
@@ -166,6 +170,7 @@ impl Config {
 
     /// De quoi partager ce poste.
     pub fn host_options(&self, secrets: Vec<Secret>) -> HostOptions {
+        crate::host::CARD.allow(!self.no_card);
         HostOptions {
             name: platform::hostname(),
             id: self.id,

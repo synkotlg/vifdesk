@@ -1,7 +1,8 @@
 //! Zone vidéo : H.264 (OpenH264) et conversions de couleurs, BT.601 pleine échelle.
 
+use super::hardware::{stands_alone, Hardware, LATE};
 use super::Rect;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use openh264::decoder::Decoder;
 use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType,
@@ -10,9 +11,10 @@ use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 use openh264_sys2::{SBitrateInfo, ENCODER_OPTION, ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, ENCODER_OPTION_TRACE_LEVEL, SPATIAL_LAYER_0, SPATIAL_LAYER_ALL};
 use rayon::prelude::*;
+use std::time::Duration;
 
 #[derive(Default)]
-struct I420 {
+pub(super) struct I420 {
     w: usize,
     h: usize,
     y: Vec<u8>,
@@ -44,9 +46,15 @@ pub const MAX_BANDS: usize = 4;
 /// Sous cette surface par bande, le découpage coûte plus en compression qu'il ne rapporte en temps.
 const BAND_PIXELS: usize = 200_000;
 
+enum Engine {
+    Soft(Box<Encoder>),
+    /// Encodeur, et place de l'image NV12 qu'on lui confie.
+    Hard(Box<dyn Hardware>, Vec<u8>),
+}
+
 struct Band {
     rect: Rect,
-    enc: Encoder,
+    enc: Engine,
     yuv: I420,
     /// Image réduite de moitié, en mode demi-définition.
     small: Vec<u8>,
@@ -77,6 +85,15 @@ pub struct VideoEncoder {
 impl VideoEncoder {
     /// Les dimensions de `rect` doivent être paires.
     pub fn new(rect: Rect, kbps: u32, half: bool) -> Result<Self> {
+        Self::with(rect, kbps, half, |_, _, bps| Ok(Engine::Soft(Box::new(software(bps)?))))
+    }
+
+    /// Un encodeur de la carte graphique par bande : le client, lui, décode toujours les bandes en parallèle.
+    pub(super) fn hard(rect: Rect, kbps: u32, half: bool, open: &dyn Fn(usize, usize, u32) -> Result<Box<dyn Hardware>>) -> Result<Self> {
+        Self::with(rect, kbps, half, |w, h, bps| Ok(Engine::Hard(open(w, h, bps)?, Vec::new())))
+    }
+
+    fn with(rect: Rect, kbps: u32, half: bool, engine: impl Fn(usize, usize, u32) -> Result<Engine>) -> Result<Self> {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let (w, h) = coded(rect, half);
         let n = (w * h / if half { BAND_PIXELS / 2 } else { BAND_PIXELS }).clamp(1, MAX_BANDS.min(cores));
@@ -85,9 +102,48 @@ impl VideoEncoder {
         let bands = (0..n)
             .map(|i| Rect::new(rect.x, rect.y + (i * step).min(rect.h), rect.w, step.min(rect.h.saturating_sub(i * step))))
             .filter(|r| !r.is_empty())
-            .map(|r| Band::new(r, share(kbps, r, rect), half))
+            .map(|r| {
+                let (w, h) = coded(r, half);
+                Ok(Band::new(r, share(kbps, r, rect), half, engine(w, h, share(kbps, r, rect))?))
+            })
             .collect::<Result<_>>()?;
         Ok(Self { rect, kbps, half, bands, fresh: true })
+    }
+
+    /// Nom de l'encodeur de la carte graphique, vide si c'est le processeur.
+    pub(super) fn name(&self) -> &str {
+        match &self.bands[0].enc {
+            Engine::Hard(h, _) => h.name(),
+            Engine::Soft(_) => "",
+        }
+    }
+
+    pub fn is_hard(&self) -> bool {
+        matches!(self.bands[0].enc, Engine::Hard(..))
+    }
+
+    /// Dimensions des flux.
+    pub(super) fn sizes(&self) -> Vec<(usize, usize)> {
+        self.bands.iter().map(|b| (b.yuv.w, b.yuv.h)).collect()
+    }
+
+    pub(super) fn coded_area(&self) -> usize {
+        self.sizes().iter().map(|(w, h)| w * h).sum()
+    }
+
+    /// La prochaine image commencera un nouveau flux.
+    pub(super) fn restart(&mut self) {
+        self.fresh = true;
+    }
+
+    /// Encode des images NV12 toutes prêtes, une par bande, par la carte graphique.
+    pub(super) fn encode_ready(&mut self, images: &[Vec<u8>], key: bool, wait: Duration) -> Result<Vec<Vec<u8>>> {
+        for (b, img) in self.bands.iter_mut().zip(images) {
+            if let Engine::Hard(h, _) = &mut b.enc {
+                h.submit(img, key)?;
+            }
+        }
+        self.bands.iter_mut().map(|b| b.collect(key, wait)).collect()
     }
 
     /// Change le débit visé sans recommencer le flux : une image complète coûterait cher à une liaison lente.
@@ -100,8 +156,8 @@ impl VideoEncoder {
 
     /// Renvoie `(première image du flux, données de chaque bande)`. Les données peuvent être vides.
     pub fn encode(&mut self, img: &[u8], stride: usize) -> Result<(bool, Vec<BandData>)> {
-        let half = self.half;
-        let out = self
+        let (half, key) = (self.half, self.fresh);
+        let mut out: Vec<BandData> = self
             .bands
             .par_iter_mut()
             .map(|b| {
@@ -112,9 +168,19 @@ impl VideoEncoder {
                 } else {
                     to_i420(img, stride, b.rect, &mut b.yuv);
                 }
-                Ok((b.rect, b.enc.encode(&b.yuv)?.to_vec()))
+                match &mut b.enc {
+                    Engine::Soft(e) => Ok((b.rect, e.encode(&b.yuv)?.to_vec())),
+                    Engine::Hard(h, nv12) => {
+                        b.yuv.to_nv12(nv12);
+                        h.submit(nv12, key)?;
+                        Ok((b.rect, Vec::new()))
+                    }
+                }
             })
             .collect::<Result<_>>()?;
+        for (b, (_, data)) in self.bands.iter_mut().zip(&mut out).filter(|(b, _)| matches!(b.enc, Engine::Hard(..))) {
+            *data = b.collect(key, LATE)?;
+        }
         Ok((std::mem::take(&mut self.fresh), out))
     }
 }
@@ -124,50 +190,88 @@ fn share(kbps: u32, band: Rect, all: Rect) -> u32 {
     (kbps as usize * band.area() / all.area()).max(100) as u32 * 1000
 }
 
-impl Band {
-    fn new(rect: Rect, bps: u32, half: bool) -> Result<Self> {
-        let cfg = EncoderConfig::new()
-            .usage_type(UsageType::CameraVideoRealTime)
-            .rate_control_mode(RateControlMode::Bitrate)
-            .bitrate(BitRate::from_bps(bps))
-            .max_frame_rate(FrameRate::from_hz(60.0))
-            .complexity(Complexity::Low)
-            // Sauter des images tiendrait mieux le débit, mais figerait des bandes entières : la fluidité passe avant.
-            .skip_frames(false)
-            .scene_change_detect(false)
-            .adaptive_quantization(false)
-            .background_detection(false)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(0))
-            .num_threads(1);
-        let enc = Encoder::with_api_config(OpenH264API::from_source(), cfg)?;
-        let (w, h) = coded(rect, half);
-        let yuv = I420 { w, h, y: vec![0; w * h], u: vec![0; w * h / 4], v: vec![0; w * h / 4] };
-        let mut band = Self { rect, enc, yuv, small: Vec::new(), bps };
-        // OpenH264 écrit sinon un avertissement à chaque flux.
-        band.set(ENCODER_OPTION_TRACE_LEVEL, &mut 0i32);
-        Ok(band)
+/// Encodeur du processeur.
+pub(super) fn software(bps: u32) -> Result<Encoder> {
+    let cfg = EncoderConfig::new()
+        .usage_type(UsageType::CameraVideoRealTime)
+        .rate_control_mode(RateControlMode::Bitrate)
+        .bitrate(BitRate::from_bps(bps))
+        .max_frame_rate(FrameRate::from_hz(60.0))
+        .complexity(Complexity::Low)
+        // Sauter des images tiendrait mieux le débit, mais figerait des bandes entières : la fluidité passe avant.
+        .skip_frames(false)
+        .scene_change_detect(false)
+        .adaptive_quantization(false)
+        .background_detection(false)
+        .intra_frame_period(IntraFramePeriod::from_num_frames(0))
+        .num_threads(1);
+    let mut enc = Encoder::with_api_config(OpenH264API::from_source(), cfg)?;
+    // OpenH264 écrit sinon un avertissement à chaque flux.
+    set(&mut enc, ENCODER_OPTION_TRACE_LEVEL, &mut 0i32);
+    Ok(enc)
+}
+
+fn set<T>(enc: &mut Encoder, option: ENCODER_OPTION, value: &mut T) {
+    // SAFETY: chaque appel de ce fichier passe le type attendu par l'option ; OpenH264 le copie aussitôt.
+    let r = unsafe { enc.raw_api().set_option(option, std::ptr::from_mut(value).cast()) };
+    if r != 0 {
+        log::warn!("réglage H.264 {option} refusé : {r}");
+    }
+}
+
+impl I420 {
+    #[cfg(test)]
+    pub(super) fn from_nv12(w: usize, h: usize, nv12: &[u8]) -> Self {
+        let (y, uv) = nv12.split_at(w * h);
+        let part = |n| uv.iter().skip(n).step_by(2).copied().collect();
+        Self { w, h, y: y.to_vec(), u: part(0), v: part(1) }
     }
 
-    fn set<T>(&mut self, option: ENCODER_OPTION, value: &mut T) {
-        // SAFETY: chaque appel de ce fichier passe le type attendu par l'option ; OpenH264 le copie aussitôt.
-        let r = unsafe { self.enc.raw_api().set_option(option, std::ptr::from_mut(value).cast()) };
-        if r != 0 {
-            log::warn!("réglage H.264 {option} refusé : {r}");
+    fn new(w: usize, h: usize) -> Self {
+        Self { w, h, y: vec![0; w * h], u: vec![0; w * h / 4], v: vec![0; w * h / 4] }
+    }
+
+    /// Luminance, puis couleurs entrelacées : le format des cartes graphiques.
+    fn to_nv12(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&self.y);
+        out.resize(self.w * self.h * 3 / 2, 0);
+        for ((o, u), v) in out[self.y.len()..].as_chunks_mut::<2>().0.iter_mut().zip(&self.u).zip(&self.v) {
+            *o = [*u, *v];
         }
+    }
+}
+
+impl Band {
+    fn new(rect: Rect, bps: u32, half: bool, enc: Engine) -> Self {
+        let (w, h) = coded(rect, half);
+        Self { rect, enc, yuv: I420::new(w, h), small: Vec::new(), bps }
+    }
+
+    /// Flux de l'image confiée à la carte graphique.
+    fn collect(&mut self, key: bool, wait: Duration) -> Result<Vec<u8>> {
+        let Engine::Hard(h, _) = &mut self.enc else { return Ok(Vec::new()) };
+        let data = h.collect(wait)?;
+        ensure!(!key || stands_alone(&data), "image complète refusée");
+        Ok(data)
     }
 
     fn set_bps(&mut self, bps: u32) {
+        let old = std::mem::replace(&mut self.bps, bps);
+        let enc = match &mut self.enc {
+            Engine::Soft(e) => e,
+            Engine::Hard(h, _) => return h.set_bps(bps),
+        };
         // Le plafond d'abord quand le débit monte, en dernier quand il baisse : il doit toujours rester au-dessus.
         let mut order = [ENCODER_OPTION_MAX_BITRATE, ENCODER_OPTION_BITRATE];
-        if self.bps > bps {
+        if old > bps {
             order.reverse();
         }
         for option in order {
             for layer in [SPATIAL_LAYER_ALL, SPATIAL_LAYER_0] {
-                self.set(option, &mut SBitrateInfo { iLayer: layer, iBitrate: bps as i32 });
+                set(enc, option, &mut SBitrateInfo { iLayer: layer, iBitrate: bps as i32 });
             }
         }
-        self.bps = bps;
     }
 }
 
@@ -188,13 +292,22 @@ impl VideoDecoder {
     pub fn new() -> Result<Self> {
         Ok(Self { dec: Decoder::new()? })
     }
+
+    /// Décode une image et rend l'écart moyen de luminance avec sa source NV12.
+    pub(super) fn compare(&mut self, data: &[u8], nv12: &[u8], (w, h): (usize, usize)) -> Result<f32> {
+        let Some(yuv) = self.dec.decode(data)? else { anyhow::bail!("rien à montrer") };
+        ensure!(yuv.dimensions() == (w, h), "dimensions {:?} au lieu de {w}x{h}", yuv.dimensions());
+        let rows = yuv.y().chunks(yuv.strides().0).zip(nv12[..w * h].chunks_exact(w));
+        let gap: u64 = rows.flat_map(|(a, b)| a.iter().zip(b)).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+        Ok(gap as f32 / (w * h) as f32)
+    }
 }
 
 pub fn decode_all(jobs: Vec<Job>, stride: usize) -> Result<()> {
     jobs.into_par_iter().try_for_each(|j| {
         let r = j.rect;
         let Some(yuv) = j.dec.dec.decode(j.data)? else { return Ok(()) };
-        anyhow::ensure!(yuv.dimensions() == coded(r, j.half), "dimensions vidéo inattendues");
+        ensure!(yuv.dimensions() == coded(r, j.half), "dimensions vidéo inattendues");
         let (sy, su, sv) = yuv.strides();
         let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
         if j.half {

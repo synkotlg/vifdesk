@@ -21,6 +21,10 @@ bascule en plein écran ; sous Windows, `Alt+Tab` et la touche Windows partent a
 **Plusieurs écrans** : si le poste contrôlé en a plusieurs, la barre d'outils montre « Écran 1 », « Écran 2 », etc. Un clic change
 celui qu'on voit et contrôle ; « Tous » les montre ensemble, à leur place. Le choix est gardé après une coupure.
 
+**Vidéo par la carte graphique**, sous Windows : quand l'autre poste regarde une vidéo depuis plus d'une seconde, Vifdesk essaie la
+carte graphique du poste contrôlé et lui confie l'encodage si elle suit. Les Réglages et « Copier le diagnostic » donnent les temps
+mesurés sur ce poste, et permettent de s'en passer.
+
 **Copier et coller** passe d'un poste à l'autre dans les deux sens : textes, images et captures d'écran.
 
 **Postes récents** : le crayon leur donne un nom ou les oublie. Le bouton d'allumage rallume un poste éteint ou en veille, s'il est

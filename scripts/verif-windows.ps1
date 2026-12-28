@@ -173,10 +173,10 @@ function Conforme($dossier) {
     (Test-Path "$dossier/gros fichier.bin") -and (Get-FileHash "$dossier/gros fichier.bin").Hash -eq $empreinte -and
         (Get-Content "$dossier/Dossier été/note.txt") -eq 'bonjour' -and (Test-Path "$dossier/Dossier été/vide")
 }
-function Echange($nom, $actions, $port = 47216, $duree = 0) {
+function Echange($nom, $actions, $port = 47216, $duree = 0, $verbe = 'client') {
     [IO.File]::WriteAllLines("$tmp/fichiers-$nom.actions", [string[]]$actions)
     $env:VIFDESK_DIR = "$tmp/client"; $env:VIFDESK_RECUS = "$recus/client"
-    $c = Start-Process "$bin/examples/sonde.exe" "client 127.0.0.1:$port essai-local $duree" -PassThru -NoNewWindow `
+    $c = Start-Process "$bin/examples/sonde.exe" "$verbe 127.0.0.1:$port essai-local $duree" -PassThru -NoNewWindow `
         -RedirectStandardInput "$tmp/fichiers-$nom.actions" -RedirectStandardOutput "$out/fichiers-$nom.txt" -RedirectStandardError "$out/fichiers-$nom.log"
     [void]$c.WaitForExit(120000)
     if (-not $c.HasExited) { $c.Kill() }
@@ -196,6 +196,11 @@ for ($i = 0; $i -lt 40 -and (Test-Path "$recus/hote/gros fichier.bin"); $i++) { 
 Start-Sleep 1
 Verifier (Conforme $colle) "Windows colle les fichiers reçus"
 Verifier (-not (Test-Path "$recus/hote/gros fichier.bin")) "ils sont déplacés, sans seconde copie"
+# Session ouverte pour des fichiers : l'hôte n'ouvre la capture qu'à la demande de l'écran.
+Echange 'sans-ecran' @("envoie $source\Dossier été", 'listen 500', 'controle', 'listen 2000') 47216 0 'fichiers'
+Verifier ((Test-Path "$recus/hote/Dossier été/note.txt") -and -not (Test-Path "$recus/hote/gros fichier.bin")) "envoi sans contrôle de l'écran"
+$journal = (Get-Content -Raw "$out/fichiers-hote.log") -replace '(?s)^.*(?=, Files)', ''
+Verifier ($journal -match '(?s)^, Files(?:(?!capture de).)*demande l.*capture de') "écran ouvert seulement à la demande"
 $copies = New-Object Collections.Specialized.StringCollection
 [void]$copies.Add("$source\gros fichier.bin"); [void]$copies.Add("$source\Dossier été")
 [Windows.Forms.Clipboard]::SetFileDropList($copies)
@@ -339,6 +344,46 @@ if ($env:MESA) {
     Start-Sleep 1
     Get-Content "$out/accueil.log", "$out/visionneuse.log" | ForEach-Object { "    $_" }
     Verifier ((Get-Content -Raw "$out/accueil.log") -match 'capture de') "la visionneuse a ouvert une session"
+
+    # L'invité tient la souris, mais ne doit pas pouvoir s'accorder lui-même des autorisations.
+    "`n== boutons d'autorisation"
+    $env:VIFDESK_DIR = "$tmp/appli"
+    $accueil = Start-Process "$logiciel/vifdesk.exe" -PassThru -RedirectStandardError "$out/boutons.log"
+    Start-Sleep 4
+    $fen = Add-Type -Name Cadre -Namespace Essai -PassThru -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)] public struct P { public int X, Y; }
+[DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref P p);
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+'@
+    $accueil.Refresh()
+    $p = New-Object Essai.Cadre+P
+    $cadre = $fen | Where-Object Name -eq 'Cadre'
+    [void]$cadre::ClientToScreen($accueil.MainWindowHandle, [ref]$p)
+    $sx = $p.X + 172; $sy = $p.Y + 137
+    "    bouton Souris attendu en $sx,$sy"
+    $u = "$([int]($sx * 65535 / ($ecran.Width - 1))) $([int]($sy * 65535 / ($ecran.Height - 1)))"
+    $env:VIFDESK_DIR = "$tmp/client"
+    # Clic, puis Tab et Espace au clavier.
+    [IO.File]::WriteAllLines("$tmp/boutons.actions", [string[]]@('wait 1500', "move $u", 'wait 200', 'down', 'wait 80', 'up', 'listen 800',
+        'key F', 'key 39', 'key F', 'key 39', 'listen 5000'))
+    $c = Start-Process "$bin/examples/sonde.exe" 'client 127.0.0.1 essai-local 0' -PassThru -NoNewWindow `
+        -RedirectStandardInput "$tmp/boutons.actions" -RedirectStandardOutput "$out/boutons-client.txt" -RedirectStandardError "$out/boutons-client.log"
+    Start-Sleep 5
+    Photo 'boutons-invite'
+    $apres = @(Get-Content "$out/boutons-client.txt" | Select-String 'permis :').Count
+    # Sans la marque de Vifdesk, ce clic compte comme celui de la personne sur place.
+    [void]$cadre::SetCursorPos($sx, $sy); Start-Sleep -Milliseconds 200
+    [Main]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [Main]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    [void]$c.WaitForExit(20000)
+    Photo 'boutons-sur-place'
+    foreach ($q in $c, $accueil) { if (-not $q.HasExited) { $q.Kill() } }
+    Start-Sleep 1
+    Get-Content "$out/boutons-client.txt", "$out/boutons.log" | ForEach-Object { "    $_" }
+    $dit = Get-Content -Raw "$out/boutons-client.txt"
+    Verifier ($apres -eq 1) "les boutons ignorent l'invité : $apres état(s) reçu(s)"
+    Verifier ($dit -match "n'ob.*sur place") "l'invité en est averti"
+    Verifier ($dit -match 'mouse: false') "les boutons obéissent à la personne sur place"
 
     # Remplacement de l'ancienne version : la seconde fenêtre, même réduite, prend le relais de la première.
     "`n== relais entre deux fenêtres"

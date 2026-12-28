@@ -181,6 +181,8 @@ fn datagram(conn: &Connection, mut data: Vec<u8>, kind: u8) {
     let _ = conn.send_datagram(data.into());
 }
 
+type Aside = Box<dyn FnMut(&[u8]) + Send>;
+
 /// Envoie ce qui ne vaut que tout de suite, le son : jamais renvoyé, perdu si la liaison est pleine.
 pub fn aside(conn: &Connection, data: Vec<u8>) {
     datagram(conn, data, ASIDE);
@@ -192,7 +194,7 @@ pub struct Rx {
     /// Absent tant que l'autre poste n'y a rien envoyé.
     stream: Option<RecvStream>,
     join: Joiner,
-    aside: Box<dyn FnMut(&[u8]) + Send>,
+    aside: Aside,
 }
 
 impl Rx {

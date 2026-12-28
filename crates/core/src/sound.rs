@@ -275,7 +275,7 @@ impl Listener {
         }
         self.low = self.low.min(self.waiting.len());
         self.seen += 1;
-        if self.excess > 0 && self.seen % PACE == 0 && self.waiting.len() >= 2 {
+        if self.excess > 0 && self.seen.is_multiple_of(PACE) && self.waiting.len() >= 2 {
             if let Some((data, last)) = self.waiting.remove(&next.wrapping_add(1)) {
                 let after = self.dec.frame(Some(&data));
                 for (i, (a, b)) in pcm.iter_mut().zip(after).enumerate() {
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn reseau_irregulier() {
         let mut rnd = random(4);
-        let r = play(30, false, 0, |_| Some(5 + if rnd() % 10 == 0 { rnd() % 60 } else { rnd() % 15 }));
+        let r = play(30, false, 0, |_| Some(5 + if rnd().is_multiple_of(10) { rnd() % 60 } else { rnd() % 15 }));
         let p = power(&r.pcm);
         let holes = p[500..].iter().filter(|p| **p < 0.1).count();
         assert!(holes < 15, "{holes} trous de 10 ms en 25 s");

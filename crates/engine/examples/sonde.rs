@@ -4,6 +4,8 @@
 //!   sonde client <cible> <mot de passe> [secondes] [serveur] [clé] < actions
 //!   sonde fichiers <cible> <mot de passe> < actions      sans voir ni contrôler l'écran
 //!   sonde adresse                dit si un serveur STUN public donne l'adresse Internet, sans l'afficher
+//!   sonde joue [secondes]        joue un la sur ce poste
+//!   sonde ecoute [secondes]      analyse ce que joue ce poste
 //!   sonde parefeu                dit si le pare-feu Windows refuse les connexions vers ce programme
 //!
 //! L'hôte lit sur son entrée standard un code à laisser entrer, ou « droits SESSION ecran souris clavier... », seuls permis.
@@ -21,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vifdesk_engine::client::{Me, dial, Event, RelayConfig, Session, Step, Target};
 use vifdesk_engine::core::{auth::{Credential, Secret}, proto::*};
+use vifdesk_engine::platform::sound::{Recorder, Speaker};
 use vifdesk_engine::{config::Config, host};
 
 fn main() -> Result<()> {
@@ -91,6 +94,44 @@ fn main() -> Result<()> {
             let std::net::IpAddr::V4(local) = s.local_addr()?.ip() else { anyhow::bail!("IPv4 seulement") };
             let ip = vifdesk_engine::stun::public_ip(local).context("adresse Internet non trouvée")?;
             println!("adresse Internet trouvée, publique : {}", vifdesk_engine::hosting::is_public(ip));
+            Ok(())
+        }
+        "joue" => {
+            let mut out = Speaker::open()?;
+            let (end, mut n) = (Instant::now() + Duration::from_secs_f64(arg(1).parse().unwrap_or(3.0)), 0u32);
+            while Instant::now() < end {
+                out.play(|b| {
+                    for f in b.chunks_mut(2) {
+                        f.fill((n as f32 * 440.0 / 48_000.0 * std::f32::consts::TAU).sin() * 0.3);
+                        n = (n + 1) % 48_000;
+                    }
+                })?;
+            }
+            Ok(())
+        }
+        "ecoute" => {
+            let mut rec = Recorder::open()?;
+            let end = Instant::now() + Duration::from_secs_f64(arg(1).parse().unwrap_or(3.0));
+            let mut left = Vec::new();
+            while Instant::now() < end {
+                left.extend(rec.read(Duration::from_millis(200))?.iter().step_by(2));
+            }
+            let loud = |c: &[f32]| c.iter().any(|s| s.abs() > 0.05);
+            let parts: Vec<bool> = left.chunks(480).map(loud).collect();
+            let (first, last) = (parts.iter().position(|l| *l), parts.iter().rposition(|l| *l));
+            let Some((first, last)) = first.zip(last) else {
+                println!("écoute : silence, {} ms reçues", parts.len() * 10);
+                return Ok(());
+            };
+            let heard = &left[first * 480..(last * 480).max(first * 480 + 480).min(left.len())];
+            let ups = heard.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+            println!(
+                "écoute : {} ms de son, {:.0} Hz, {} trous, {} ms reçues",
+                (last - first + 1) * 10,
+                ups as f64 * 48_000.0 / heard.len() as f64,
+                parts[first..=last].iter().filter(|l| !**l).count(),
+                parts.len() * 10
+            );
             Ok(())
         }
         "client" | "fichiers" => {
@@ -164,6 +205,10 @@ fn main() -> Result<()> {
                     (a.decode - before.decode).as_secs_f64() * 1000.0 / n.max(1) as f64,
                     s.rtt(),
                 );
+            }
+            let (packets, wait) = s.sound();
+            if packets > 0 {
+                println!("son : {packets} paquets, réserve {wait} ms");
             }
             drop(s);
             std::thread::sleep(Duration::from_millis(100));

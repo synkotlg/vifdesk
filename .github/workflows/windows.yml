@@ -10,35 +10,81 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  windows:
+  compile:
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             target
           key: win-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-          restore-keys: win-${{ hashFiles('Cargo.lock') }}-
+          restore-keys: |
+            win-${{ hashFiles('Cargo.lock') }}-
+            win-
       # Sans NASM, OpenH264 se compile sans ses routines rapides.
       - run: |
           choco install nasm -y --no-progress
           "C:\Program Files\NASM" >> $env:GITHUB_PATH
+      - run: rustup toolchain install stable --profile minimal --no-self-update; rustup default stable
+      - run: cargo build --release --workspace --bins --examples
+      - run: |
+          New-Item -ItemType Directory -Force essais/examples, essais/tests | Out-Null
+          $sortie = cargo test --release -p vifdesk-core -p vifdesk-engine --lib --no-run --message-format=json
+          if ($LASTEXITCODE) { throw "compilation des tests" }
+          $sortie | ConvertFrom-Json | Where-Object executable | ForEach-Object { Copy-Item $_.executable essais/tests }
+          if ((Get-ChildItem essais/tests).Count -ne 2) { throw "tests introuvables" }
+          Copy-Item target/release/vifdesk.exe essais
+          Copy-Item target/release/examples/*.exe essais/examples
+          Copy-Item scripts/verif-son.ps1 essais
+      # Gardé même si un essai échoue ensuite : la compilation suivante ne reprend que ce qui a changé.
+      - uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: win-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: essais
+          path: essais
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vifdesk-windows
+          path: |
+            target/release/vifdesk.exe
+            target/release/vifdesk-relay.exe
+
+  tests:
+    needs: compile
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: essais
+      - run: |
+          $rate = $false
+          foreach ($t in Get-ChildItem tests/*.exe) { & $t; if ($LASTEXITCODE) { $rate = $true } }
+          if ($rate) { throw "un test a échoué" }
+
+  bureau:
+    needs: compile
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: essais
+          path: target/release
       # OpenGL logiciel, seulement pour l'essai : ces machines n'ont pas de carte graphique.
       - run: |
           C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-mesa"
           if (-not (Test-Path C:\msys64\ucrt64\bin\opengl32.dll)) { throw "opengl32.dll absent" }
-      - run: rustup toolchain install stable --profile minimal --no-self-update; rustup default stable
-      - run: cargo build --release --workspace --bins --examples
-      - run: cargo test --release -p vifdesk-core -p vifdesk-engine --lib
-      - uses: actions/upload-artifact@v4
-        with:
-          name: essais
-          path: |
-            target/release/examples/sonde.exe
-            scripts/verif-son.ps1
       - run: ./scripts/verif-windows.ps1
         env:
           MESA: C:\msys64\ucrt64\bin
@@ -47,18 +93,11 @@ jobs:
         with:
           name: preuves
           path: preuves
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vifdesk-windows
-          path: |
-            target/release/vifdesk.exe
-            target/release/vifdesk-relay.exe
 
   # Ces machines n'ont pas de carte son : une carte virtuelle est installée. Poste à part, sans accès au dépôt et sans
   # rien produire, car ce pilote vient d'ailleurs.
   son:
-    needs: windows
-    if: ${{ !cancelled() }}
+    needs: compile
     runs-on: windows-latest
     timeout-minutes: 10
     permissions: {}
@@ -67,4 +106,4 @@ jobs:
         with:
           name: essais
       - uses: LABSN/sound-ci-helpers@v1.0.6
-      - run: ./scripts/verif-son.ps1
+      - run: ./verif-son.ps1 -bin examples

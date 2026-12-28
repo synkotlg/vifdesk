@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Notify};
 use vifdesk_core::proto::{self, FileAck, FileEntry, FileList, Offer, MAX_CONTROL_MSG};
-use vifdesk_core::quinn::{ReadError, VarInt};
+use vifdesk_core::quinn::{ReadError, VarInt, WriteError};
 use vifdesk_platform::files::free_space;
 
 const MAX_ENTRIES: usize = 20_000;
@@ -267,8 +267,10 @@ fn read_blocks(tree: &Tree, from: u64, out: &mpsc::Sender<Vec<u8>>) -> Result<()
 /// Vrai si l'échange s'est arrêté parce que l'hôte ne l'autorise pas.
 pub fn refused(e: &anyhow::Error) -> bool {
     let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>());
-    let cause = io.and_then(|e| e.get_ref()?.downcast_ref::<ReadError>());
-    matches!(cause, Some(ReadError::Reset(c)) if *c == REFUSED)
+    let Some(cause) = io.and_then(|e| e.get_ref()) else { return false };
+    // Selon ce qui arrive en premier, c'est la lecture ou l'écriture qui l'apprend.
+    matches!(cause.downcast_ref::<ReadError>(), Some(ReadError::Reset(c)) if *c == REFUSED)
+        || matches!(cause.downcast_ref::<WriteError>(), Some(WriteError::Stopped(c)) if *c == REFUSED)
 }
 
 /// Répond à une demande qu'on ne peut pas satisfaire.

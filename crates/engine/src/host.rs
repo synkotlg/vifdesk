@@ -766,6 +766,7 @@ async fn transfer(
             discard.store(true, Ordering::Release);
             log::info!("session {session} : échange de fichiers refusé");
             let _ = tx.reset(files::REFUSED);
+            let _ = rx.stop(files::REFUSED);
         }
     }
     // Laisse partir le dernier message avant de fermer le flux.

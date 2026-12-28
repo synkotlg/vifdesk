@@ -8,6 +8,7 @@
 //!   sonde ecoute [secondes]      analyse ce que joue ce poste
 //!   sonde copie LARGEUR HAUTEUR  copie une image d'essai et la garde dans le presse-papiers jusqu'à la fin de l'entrée
 //!   sonde colle                  décrit ce que contient le presse-papiers
+//!   sonde ensemble               capture tous les écrans en une image, deux fois de suite
 //!   sonde cartes                 cartes réseau de ce poste, sans leurs adresses
 //!   sonde parefeu                dit si le pare-feu Windows refuse les connexions vers ce programme
 //!
@@ -108,6 +109,25 @@ fn main() -> Result<()> {
             let t = Instant::now();
             let i = Clipboard::new()?.read();
             println!("collé : {} en {:.0?}", describe(&i), t.elapsed());
+            Ok(())
+        }
+        "ensemble" => {
+            use vifdesk_engine::platform::{capture_all, displays, whole};
+            let list = displays()?;
+            let all = whole(&list).context("aucun écran")?;
+            println!("{} écrans, image de {}x{}", list.len(), all.width, all.height);
+            // La seconde ne marche que si la première a tout rendu.
+            for n in 1..=2 {
+                let mut cap = capture_all(&list)?;
+                let (mut frames, mut lit, t) = (0, 0, Instant::now());
+                while t.elapsed() < Duration::from_secs(2) {
+                    let seen = cap.next(Duration::from_millis(250), &mut |f| {
+                        lit = f.data.chunks_exact(4).step_by(97).filter(|p| p[..3] != [0; 3]).count() * 9700 / (f.width * f.height).max(1);
+                    })?;
+                    frames += seen as u32;
+                }
+                println!("capture {n} : {}, {frames} images en 2 s, {lit} % de points non noirs", cap.method());
+            }
             Ok(())
         }
         "cartes" => {

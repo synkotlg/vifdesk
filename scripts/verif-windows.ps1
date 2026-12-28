@@ -223,6 +223,45 @@ $env:VIFDESK_RECUS = $null
 Remove-Item $source, $recus, $colle -Recurse -Force -ErrorAction SilentlyContinue
 
 # Adresse Internet demandée à un vrai serveur public. Indicatif : dépend d'un service extérieur.
+"`n== tous les écrans ensemble"
+$r = & "$bin/examples/sonde.exe" ensemble 2>&1 | ForEach-Object { "$_" }
+$r | ForEach-Object { "    $_" }
+Verifier (@($r -match '^capture \d').Count -eq 2 -and @($r -match ', 0 images').Count -eq 0 -and @($r -match ', 0 % de').Count -eq 0) "deux captures de suite, avec une image"
+
+"`n== carte réseau"
+$r = & "$bin/examples/sonde.exe" cartes
+"    $r"
+Verifier ($r -match '^[1-4] cartes') "carte réseau trouvée, pour l'allumage à distance"
+
+"`n== images du presse-papiers"
+function Dessin($l, $h, $couleur) {
+    $b = New-Object Drawing.Bitmap $l, $h
+    $g = [Drawing.Graphics]::FromImage($b); $g.Clear($couleur); $g.Dispose()
+    [Windows.Forms.Clipboard]::SetImage($b)
+}
+Dessin 640 360 ([Drawing.Color]::Teal)
+$r = & "$bin/examples/sonde.exe" colle 2>&1 | Out-String
+"    $r"
+Verifier ($r -match 'image 640x360') "image copiée par un autre programme, lue"
+$env:VIFDESK_DIR = "$tmp/hote"
+$h = Start-Process "$bin/examples/sonde.exe" 'hote essai-local 47230' -PassThru -NoNewWindow -RedirectStandardOutput "$out/image-hote.txt" -RedirectStandardError "$out/image-hote.log"
+Start-Sleep 2
+$env:VIFDESK_DIR = "$tmp/client"
+[IO.File]::WriteAllLines("$tmp/image.actions", [string[]]@('wait 11000'))
+$c = Start-Process "$bin/examples/sonde.exe" 'client 127.0.0.1:47230 essai-local 0' -PassThru -NoNewWindow `
+    -RedirectStandardInput "$tmp/image.actions" -RedirectStandardOutput "$out/image-client.txt" -RedirectStandardError "$out/image-client.log"
+Start-Sleep 3
+Dessin 500 300 ([Drawing.Color]::Crimson)
+Start-Sleep 5
+# Les deux postes partagent ici le même presse-papiers : l'image ne doit passer qu'une fois.
+$n = @(Select-String -Path "$out/image-hote.log" 'image 500x300 reçue').Count
+Verifier ($n -eq 1) "image envoyée à l'autre poste une seule fois ($n)"
+$i = [Windows.Forms.Clipboard]::GetImage()
+$p = if ($i) { $i.GetPixel(250, 150) }
+Verifier ($i -and $i.Width -eq 500 -and $i.Height -eq 300 -and $p.R -eq 220 -and $p.G -eq 20 -and $p.B -eq 60) "image reçue lisible par un autre programme : $($i.Width) x $($i.Height), $p"
+foreach ($q in $c, $h) { if (-not $q.HasExited) { $q.Kill() } }
+Get-Content "$out/image-hote.log", "$out/image-client.log" | ForEach-Object { "    $_" }
+
 "`n== adresse Internet"
 $r = & "$bin/examples/sonde.exe" adresse 2>$null
 "    $(if ($r) { $r } else { 'non trouvée' })"

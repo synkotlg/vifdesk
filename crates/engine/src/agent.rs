@@ -4,10 +4,8 @@
 use crate::config::Config;
 use crate::host::{Host, HostEvent, HostOptions};
 use crate::platform::agent::Duty;
-use crate::PORT_WAIT;
 use anyhow::Result;
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -115,13 +113,7 @@ impl Duty for Keeper {
         let Some(new) = settings else { return };
         if let Some(h) = s.host.take() {
             log::info!("le Vifdesk de la session prend la suite");
-            let port = h.port();
             h.hand_over();
-            // Le port se libère une fois les invités prévenus : le Vifdesk de la session en prendrait un autre d'ici là.
-            let end = Instant::now() + PORT_WAIT;
-            while UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_err() && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(10));
-            }
         }
         if s.settings != new {
             match Config::adopt(&self.dir, new) {
@@ -180,7 +172,7 @@ mod tests {
         assert!(k.port().is_some());
         k.shared(Some(&cfg.settings().unwrap()));
         assert_eq!(k.port(), None);
-        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).expect("port rendu");
+        std::net::UdpSocket::bind(("0.0.0.0", port)).expect("port rendu");
         k.shared(Some(b"{"));
         assert!(Config::load_from(&tmp.join("agent")).is_ok(), "des réglages illisibles n'effacent rien");
 

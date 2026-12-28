@@ -303,9 +303,16 @@ impl Host {
         }
     }
 
-    /// S'arrête en disant aux clients de revenir : un autre programme partage ce poste à partir de maintenant.
+    /// S'arrête en disant aux clients de revenir : un autre programme partage ce poste à partir de maintenant. Au retour, les
+    /// clients sont prévenus et le port est libre ; sans cette attente, le suivant en prendrait un autre.
     pub fn hand_over(mut self) {
         self.end = (HANDED_OVER, "le poste change de session Windows");
+        let port = self.port;
+        drop(self);
+        let end = Instant::now() + crate::PORT_WAIT;
+        while std::net::UdpSocket::bind(("0.0.0.0", port)).is_err() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn disconnect(&self, session: u32) {
@@ -1235,6 +1242,59 @@ mod tests {
             drop(host);
             drop(conn);
         }
+    }
+
+    /// L'invité apprend qu'il doit revenir, et retrouve le suivant au même endroit.
+    #[test]
+    fn passage_de_relais() {
+        use crate::client::{self, Event, Target};
+        let rt = crate::runtime().unwrap();
+        let _guard = rt.enter();
+        let start = |port| {
+            let o = HostOptions {
+                name: "essai".into(),
+                id: DeskId::random(),
+                identity: Identity::generate().unwrap(),
+                port,
+                secrets: vec![Secret::new("mot de passe")],
+                relay: String::new(),
+                relay_key: String::new(),
+                internet: false,
+                memo: None,
+                peers: None,
+                guests: Vec::new(),
+                rights: Rights::default(),
+            };
+            Host::start(o, |_| {}).unwrap()
+        };
+        let enter = |port: u16| {
+            let (tx, events) = std::sync::mpsc::channel();
+            let tx = Mutex::new(tx);
+            let s = rt.block_on(async {
+                let me = client::Me { id: DeskId::random(), peers: None };
+                let link = client::dial(&Target::Addr(format!("127.0.0.1:{port}")), &Default::default(), me, |_| {}).await.unwrap();
+                let password = auth::Credential::Password("mot de passe".into());
+                link.login("invité", password, Purpose::Files, move |e| drop(tx.lock().unwrap().send(e))).await.ok().unwrap()
+            });
+            (s, events)
+        };
+        let end = |events: std::sync::mpsc::Receiver<Event>| loop {
+            if let Event::Closed { lost, .. } = events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                break lost;
+            }
+        };
+        let first = start(0);
+        let port = first.port();
+        let (_s, events) = enter(port);
+        let begun = Instant::now();
+        first.hand_over();
+        assert!(begun.elapsed() < Duration::from_secs(1), "{:?}", begun.elapsed());
+        let second = start(port);
+        assert_eq!(second.port(), port);
+        assert!(end(events), "l'invité doit revenir");
+        let (_s, events) = enter(port);
+        drop(second);
+        assert!(!end(events), "un arrêt voulu n'invite pas à revenir");
     }
 
     /// Une session de fichiers n'ouvre ni l'écran ni les commandes, et l'hôte peut lui retirer les fichiers à tout moment.

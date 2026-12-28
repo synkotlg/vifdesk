@@ -144,6 +144,10 @@ Start-Sleep 12
 & query.exe session | ForEach-Object { "    $_" }
 Verifier ([Vue]::Affichee() -ne $avant) "autre session affichée"
 Verifier ((Get-Content -Raw "$out/hote.txt" -Encoding UTF8) -match 'prend la suite') "l'hôte de la session a cédé la place"
+# Personne n'est devant ce poste : ni l'arrivée ni Ctrl+Alt+Suppr ne doivent passer pour un geste sur place, qui arrêterait l'invité.
+Client 'arrivee' @('listen 2500')
+Client 'suppr' @('attention', 'listen 4500')
+foreach ($n in 'arrivee', 'suppr') { Verifier ((Get-Content -Raw "$out/$n.txt") -notmatch 'prise sur place') "l'invité garde la main : $n" }
 Client 'connexion' @('wait 2000', "shot $tmp/connexion.ppm", 'attention', 'wait 3000', 'key 39', 'wait 1500', 'key E', "shot $tmp/connexion-saisie.ppm", "type $secret",
     'wait 500', 'key 1C', 'listen 9000')
 Voir 'connexion'
@@ -174,3 +178,5 @@ Verifier ($null -eq $regle.SoftwareSASGeneration) "réglage de Ctrl+Alt+Suppr re
 
 if ($echecs) { throw "$($echecs.Count) vérification(s) en échec" }
 "`nTout est conforme."
+# Sinon, le code de `query.exe`, qui n'est pas nul même en cas de succès, serait celui de l'essai.
+exit 0

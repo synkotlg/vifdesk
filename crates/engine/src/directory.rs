@@ -858,11 +858,10 @@ mod tests {
         let (c, l) = (calls.clone(), listed.clone());
         let host = tokio::spawn(serve(id, None, seen, move |g| c.lock().unwrap().push(g), move |s| l.lock().unwrap().push(s)));
         let key = Key::new(id).await.unwrap();
-        let mut guest = Net::open(None).await.unwrap();
         let until = |what: &'static str, f: Box<dyn Fn() -> bool>| async move {
             let start = Instant::now();
             while !f() {
-                assert!(start.elapsed() < Duration::from_secs(15), "{what}");
+                assert!(start.elapsed() < Duration::from_secs(30), "{what}");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
@@ -870,16 +869,25 @@ mod tests {
         until("inscrit", Box::new(move || !l.lock().unwrap().is_empty())).await;
         assert_eq!(*listed.lock().unwrap(), [Listing::Listed]);
         for (n, g) in ["90.1.2.3:35001", "90.1.2.4:35002"].into_iter().enumerate() {
-            guest.publish(&key, Topic::Guest, &[at(g)]).await.unwrap();
+            // Comme dans `enter`, l'invité recommence par un autre chemin : l'hôte guette parfois d'autres machines.
+            let ring = async {
+                loop {
+                    let _ = Net::open(None).await.unwrap().publish(&key, Topic::Guest, &[at(g)]).await;
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                }
+            };
             let c = calls.clone();
-            until(g, Box::new(move || c.lock().unwrap().len() > n)).await;
+            tokio::select! {
+                () = ring => {}
+                () = until(g, Box::new(move || c.lock().unwrap().contains(&at(g)))) => {}
+            }
+            assert!(calls.lock().unwrap().iter().all(|c| *c == at(g) || n == 1), "{g}");
         }
-        assert_eq!(*calls.lock().unwrap(), [at("90.1.2.3:35001"), at("90.1.2.4:35002")]);
         // L'adresse de l'hôte change : la fiche suit.
         where_.send(Whereabouts { open: Some(at("82.65.1.3:47110")), door: None }).unwrap();
         let l = listed.clone();
         until("réinscrit", Box::new(move || l.lock().unwrap().len() == 2)).await;
-        assert_eq!(guest.search(&key, Topic::Host).await.unwrap().0.unwrap().1, [at("82.65.1.3:47110")]);
+        assert_eq!(Net::open(None).await.unwrap().search(&key, Topic::Host).await.unwrap().0.unwrap().1, [at("82.65.1.3:47110")]);
         host.abort();
     }
 

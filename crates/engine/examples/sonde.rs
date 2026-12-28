@@ -239,6 +239,7 @@ fn wait_frame(rx: &std::sync::mpsc::Receiver<Event>, max: Duration) -> Result<bo
             Ok(Event::Closed { why: w, .. }) => anyhow::bail!("fermé : {w}"),
             Ok(Event::Notice(n)) => println!("avis : {n}"),
             Ok(Event::Rights(r)) => println!("permis : {r:?}"),
+            Ok(Event::Secure(on)) => println!("accès complet : {on}"),
             Ok(Event::Offer(o)) => println!("copiés sur l'hôte : {o:?}"),
             Ok(Event::LocalControl(on)) => println!("main {}", if on { "prise sur place" } else { "rendue" }),
             Ok(_) => {}
@@ -263,6 +264,21 @@ fn act(s: &Session, rx: &std::sync::mpsc::Receiver<Event>, line: &str) -> Result
             let scancode = u16::from_str_radix(rest, 16)?;
             s.send(ClientMsg::Key { scancode, down: true });
             s.send(ClientMsg::Key { scancode, down: false });
+        }
+        "attention" => s.send(ClientMsg::SecureAttention),
+        // Lettres et chiffres, sur un clavier américain.
+        "type" => {
+            const ROWS: [(&str, u16); 4] = [("1234567890", 0x02), ("qwertyuiop", 0x10), ("asdfghjkl", 0x1E), ("zxcvbnm", 0x2C)];
+            for c in rest.chars() {
+                let at = |(row, first): &(&str, u16)| Some(first + row.find(c.to_ascii_lowercase())? as u16);
+                let scancode = ROWS.iter().find_map(at).context("caractère non prévu")?;
+                let shift = |down| c.is_uppercase().then(|| s.send(ClientMsg::Key { scancode: 0x2A, down }));
+                shift(true);
+                s.send(ClientMsg::Key { scancode, down: true });
+                s.send(ClientMsg::Key { scancode, down: false });
+                shift(false);
+                std::thread::sleep(Duration::from_millis(40));
+            }
         }
         // Envoie des fichiers, séparés par « | », ou récupère ceux qui sont copiés sur l'hôte. Durée et débit affichés.
         "envoie" | "recupere" => {

@@ -39,6 +39,8 @@ pub struct WindowSpec {
     pub min: (f64, f64),
     /// N'obéit qu'à la personne sur place, pas à l'invité qui contrôle ce poste.
     pub local_only: bool,
+    /// Ouverte dans la barre des tâches.
+    pub minimized: bool,
 }
 
 pub trait View {
@@ -189,6 +191,9 @@ impl<V: View> ApplicationHandler<Ev> for Shell<V> {
                 crate::theme::apply(&g.egui.egui_ctx);
                 self.view.start(&g.egui.egui_ctx, self.waker.clone());
                 g.win.set_visible(true);
+                if self.spec.minimized {
+                    g.win.set_minimized(true);
+                }
                 g.win.request_redraw();
                 self.gfx = Some(g);
             }

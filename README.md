@@ -112,6 +112,22 @@ qui ne voient que cette adresse. Cela n'arrive que si la case est cochée, ou qu
 
 `vifdesk --help` donne toutes les commandes.
 
+### Accès complet, sous Windows
+
+Windows cache aux programmes ordinaires l'écran de connexion, les demandes d'autorisation (UAC), et ignore leurs clics dans les
+fenêtres d'administrateur. « Accès complet », dans les Réglages du poste à contrôler, lève ces trois limites et ajoute un bouton
+`Ctrl+Alt+Suppr` à la barre d'outils de l'autre poste. Windows demande une confirmation, puis Vifdesk :
+
+- se copie dans `C:\Program Files\Vifdesk`, avec un raccourci dans le menu Démarrer et une règle dans le pare-feu ;
+- installe un service, qui démarre avec Windows ;
+- s'ouvre, réduit dans la barre des tâches, à chaque ouverture de session.
+
+Avec un mot de passe permanent, le poste peut alors être rejoint dès son démarrage, avant que quelqu'un y ouvre sa session : l'autre
+voit l'écran de connexion et peut s'y connecter. Les fichiers, le presse-papiers, le dessin et le son n'y sont pas disponibles ; ils
+le deviennent quand le Vifdesk de la session prend la suite, ce que l'autre poste suit de lui-même.
+
+« Retirer », au même endroit, enlève tout. Pour une nouvelle version de Vifdesk, la lancer puis choisir « Mettre à jour ».
+
 ## Pourquoi c'est rapide
 
 - Seules les zones modifiées sont envoyées, sans perte pour le texte. Un défilement est transmis comme un
@@ -197,11 +213,16 @@ la fibre simulée, une vidéo garde 57 images par seconde ou plus ; son délai p
   propres machines.
 
 Ce code n'a pas fait l'objet d'un audit de sécurité externe.
+- « Accès complet » sépare les droits : le réseau, les fichiers et le presse-papiers restent dans le programme ordinaire de la
+  session. Un second, qui a les droits du système, se borne à montrer l'écran et à transmettre les gestes ; il n'obéit qu'au Vifdesk
+  installé dans `Program Files`. Il n'utilise lui-même le réseau que devant l'écran de connexion, quand personne n'a de session.
+- En contrepartie, une autorisation d'administrateur peut être acceptée à distance. Un logiciel malveillant déjà présent dans la
+  session pourrait chercher à en profiter : n'activer « Accès complet » que là où il sert.
 
 ## Limites
 
-- Windows : l'écran de connexion et les demandes d'autorisation administrateur (UAC) ne sont pas
-  contrôlables. Pour piloter une application lancée en administrateur, lancer aussi Vifdesk en administrateur.
+- Windows : sans « Accès complet », l'écran de connexion, les demandes d'autorisation (UAC) et les fenêtres d'administrateur ne
+  sont pas contrôlables. Devant l'écran de connexion, la personne sur place n'a pas la priorité de 3 secondes.
 - L'affichage demande OpenGL 3.1, présent sur tout PC doté de son pilote graphique. Sans lui (machine
   virtuelle, bureau à distance), `vifdesk host` reste utilisable pour être contrôlé.
 - Pas de macOS ni de Wayland. Le micro n'est pas transmis.

@@ -1,0 +1,588 @@
+//! Service de l'accès complet : installation, puis surveillance de la session affichée pour y tenir un agent.
+//! Voir `crate::agent`.
+
+use super::agent::{image, same_path, zero};
+use anyhow::{bail, ensure, Context, Result};
+use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use windows::core::{s, w, Interface, BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::*;
+use windows::Win32::Storage::FileSystem::{CreateDirectoryW, MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+use windows::Win32::System::Com::*;
+use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::Services::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+const NAME: PCWSTR = w!("Vifdesk");
+/// Nom de la règle de pare-feu.
+const RULE: &str = "Vifdesk (accès complet)";
+/// Un agent qui s'arrête sans cesse ne doit pas occuper le processeur.
+const RETRY: Duration = Duration::from_secs(3);
+
+fn folder(id: &windows::core::GUID) -> Result<PathBuf> {
+    // SAFETY: la chaîne rendue est copiée puis libérée.
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
+        let s = p.to_string();
+        CoTaskMemFree(Some(p.0.cast()));
+        Ok(s?.into())
+    }
+}
+
+/// Dossier du programme installé, où seul un administrateur peut écrire.
+fn home() -> Result<PathBuf> {
+    Ok(folder(&FOLDERID_ProgramFiles)?.join("Vifdesk"))
+}
+
+pub fn program() -> Result<PathBuf> {
+    Ok(home()?.join("vifdesk.exe"))
+}
+
+/// Réglages de l'agent, que seuls le système et les administrateurs lisent : ils contiennent l'identité du poste.
+pub fn settings_dir() -> Result<PathBuf> {
+    Ok(home()?.join("poste"))
+}
+
+/// Version installée, si l'accès complet est activé.
+pub fn installed() -> Option<String> {
+    let _service = Scm::open(SC_MANAGER_CONNECT).ok()?.service(SERVICE_QUERY_STATUS).ok()?;
+    std::fs::read_to_string(home().ok()?.join("version.txt")).ok()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gestionnaire de services
+
+struct Scm(SC_HANDLE);
+
+impl Drop for Scm {
+    fn drop(&mut self) {
+        // SAFETY: ouvert par le gestionnaire de services, fermé une seule fois.
+        let _ = unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+impl Scm {
+    fn open(access: u32) -> Result<Self> {
+        // SAFETY: appel sans pointeur.
+        Ok(Self(unsafe { OpenSCManagerW(None, None, access) }.context("gestionnaire de services")?))
+    }
+
+    fn service(&self, access: u32) -> Result<Self> {
+        // SAFETY: `self` est un gestionnaire ouvert.
+        Ok(Self(unsafe { OpenServiceW(self.0, NAME, access) }?))
+    }
+
+    fn state(&self) -> Result<SERVICE_STATUS_CURRENT_STATE> {
+        let mut s = SERVICE_STATUS::default();
+        // SAFETY: `self` est un service ouvert.
+        unsafe { QueryServiceStatus(self.0, &mut s) }?;
+        Ok(s.dwCurrentState)
+    }
+
+    fn wait(&self, wanted: SERVICE_STATUS_CURRENT_STATE) -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.state()? != wanted {
+            ensure!(Instant::now() < end, "le service ne répond pas");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<()> {
+        if self.state()? != SERVICE_STOPPED {
+            let mut s = SERVICE_STATUS::default();
+            // SAFETY: `self` est un service ouvert. Il peut s'être arrêté entre-temps : seule compte l'attente.
+            let _ = unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut s) };
+        }
+        self.wait(SERVICE_STOPPED)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Installation
+
+/// Relance ce programme avec les droits d'administrateur, que Windows fait confirmer, et attend la fin.
+pub fn elevate(arguments: &str) -> Result<()> {
+    let exe = zero(&std::env::current_exe()?.to_string_lossy());
+    let arguments = zero(arguments);
+    let mut i = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(arguments.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: chaînes vivantes pendant l'appel ; le processus rendu nous appartient.
+    unsafe {
+        let started = ShellExecuteExW(&mut i);
+        if started.as_ref().is_err_and(|e| e.code() == ERROR_CANCELLED.to_hresult()) {
+            bail!("Windows n'a pas donné son accord.");
+        }
+        started?;
+        let p = OwnedHandle::from_raw_handle(i.hProcess.0);
+        let p = HANDLE(p.as_raw_handle());
+        WaitForSingleObject(p, INFINITE);
+        let mut code = 1;
+        GetExitCodeProcess(p, &mut code)?;
+        // La raison a été montrée par le programme lancé.
+        ensure!(code == 0, "l'opération n'a pas abouti.");
+    }
+    Ok(())
+}
+
+/// Copie le programme à l'abri, crée le service et le démarre. Demande les droits d'administrateur. `asking` est le Vifdesk
+/// qui l'a demandé : il se fermera de lui-même.
+pub fn install(version: &str, asking: Option<u32>) -> Result<()> {
+    let scm = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE).context("droits d'administrateur nécessaires")?;
+    let (dir, exe) = (home()?, program()?);
+    let old = scm.service(SERVICE_ALL_ACCESS).ok();
+    if let Some(s) = &old {
+        s.stop()?;
+    }
+    std::fs::create_dir_all(&dir)?;
+    let me = std::env::current_exe()?;
+    if !same_path(&me, &exe) {
+        put_aside(&exe, asking)?;
+        std::fs::copy(&me, &exe).with_context(|| format!("copie dans {}", dir.display()))?;
+        // La marque « venu d'Internet » suit la copie : Windows demanderait une seconde confirmation à chaque ouverture.
+        let _ = std::fs::remove_file(format!("{}:Zone.Identifier", exe.display()));
+    }
+    private_dir(&settings_dir()?)?;
+    std::fs::write(dir.join("version.txt"), version)?;
+
+    let line = zero(&format!("\"{}\" service run", exe.display()));
+    let line = PCWSTR(line.as_ptr());
+    let label = w!("Vifdesk, accès complet");
+    let service = match old {
+        Some(s) => {
+            let (kind, start) = (SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START);
+            // SAFETY: service ouvert avec tous les droits, chaînes vivantes pendant l'appel.
+            unsafe { ChangeServiceConfigW(s.0, kind, start, SERVICE_ERROR_NORMAL, line, None, None, None, None, None, label) }?;
+            s
+        }
+        // SAFETY: comme ci-dessus.
+        None => Scm(unsafe {
+            CreateServiceW(scm.0, NAME, label, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, line, None, None, None, None, None)
+        }
+        .context("création du service")?),
+    };
+    let mut about = zero("Permet à Vifdesk de montrer l'écran de connexion et les demandes d'autorisation, et d'y agir.");
+    let about = SERVICE_DESCRIPTIONW { lpDescription: PWSTR(about.as_mut_ptr()) };
+    let mut again = [SC_ACTION { Type: SC_ACTION_RESTART, Delay: 2000 }];
+    let failure = SERVICE_FAILURE_ACTIONSW { dwResetPeriod: 86400, cActions: 1, lpsaActions: again.as_mut_ptr(), ..Default::default() };
+    // SAFETY: structures vivantes pendant les appels.
+    unsafe {
+        ChangeServiceConfig2W(service.0, SERVICE_CONFIG_DESCRIPTION, Some((&raw const about).cast()))?;
+        ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS, Some((&raw const failure).cast()))?;
+    }
+    // Personne ne pourra répondre à la question du pare-feu devant un écran de connexion.
+    forget_rule();
+    let program = format!("program={}", exe.display());
+    let name = format!("name={RULE}");
+    let rule = ["advfirewall", "firewall", "add", "rule", &name, "dir=in", "action=allow", "protocol=udp", "profile=any", &program];
+    if let Err(e) = tool("netsh.exe", &rule) {
+        log::warn!("pare-feu : {e:#}");
+    }
+    if let Err(e) = shortcut(&exe) {
+        log::warn!("menu Démarrer : {e:#}");
+    }
+    // SAFETY: service ouvert.
+    unsafe { StartServiceW(service.0, None) }.context("démarrage du service")?;
+    service.wait(SERVICE_RUNNING)
+}
+
+/// Retire tout ce que [`install`] a posé.
+pub fn remove(asking: Option<u32>) -> Result<()> {
+    let scm = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE).context("droits d'administrateur nécessaires")?;
+    if let Ok(s) = scm.service(SERVICE_ALL_ACCESS) {
+        s.stop()?;
+        // SAFETY: service ouvert avec tous les droits.
+        unsafe { DeleteService(s.0) }?;
+    }
+    forget_rule();
+    let _ = std::fs::remove_file(menu()?);
+    let dir = home()?;
+    put_aside(&program()?, asking)?;
+    let _ = std::fs::remove_file(dir.join("version.txt"));
+    if settings_dir()?.exists() {
+        std::fs::remove_dir_all(settings_dir()?)?;
+    }
+    if std::fs::remove_dir(&dir).is_err() {
+        at_reboot(&dir);
+    }
+    Ok(())
+}
+
+/// Libère la place du programme installé : ferme ceux qui tournent, sauf `keep`, et met l'ancien fichier de côté.
+fn put_aside(exe: &Path, keep: Option<u32>) -> Result<()> {
+    let Some(dir) = exe.parent() else { return Ok(()) };
+    for f in std::fs::read_dir(dir)?.flatten() {
+        if f.path().extension().is_some_and(|e| e == "ancien") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    if !exe.exists() {
+        return Ok(());
+    }
+    for pid in running(exe)? {
+        if Some(pid) == keep || pid == std::process::id() {
+            continue;
+        }
+        // SAFETY: processus de ce programme, trouvé à l'instant.
+        unsafe {
+            if let Ok(p) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
+                let p = OwnedHandle::from_raw_handle(p.0);
+                let _ = TerminateProcess(HANDLE(p.as_raw_handle()), 0);
+                WaitForSingleObject(HANDLE(p.as_raw_handle()), 5000);
+            }
+        }
+    }
+    if std::fs::remove_file(exe).is_ok() {
+        return Ok(());
+    }
+    // Windows ne supprime pas un programme qui tourne, mais accepte de le renommer.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let aside = dir.join(format!("vifdesk-{stamp}.ancien"));
+    std::fs::rename(exe, &aside).context("l'ancien programme est encore utilisé")?;
+    at_reboot(&aside);
+    Ok(())
+}
+
+fn at_reboot(p: &Path) {
+    let p = zero(&p.to_string_lossy());
+    // SAFETY: chaîne terminée par zéro.
+    if let Err(e) = unsafe { MoveFileExW(PCWSTR(p.as_ptr()), None, MOVEFILE_DELAY_UNTIL_REBOOT) } {
+        log::warn!("suppression au prochain démarrage : {e}");
+    }
+}
+
+/// Processus de ce programme, dans toutes les sessions.
+fn running(exe: &Path) -> Result<Vec<u32>> {
+    let (mut list, mut n) = (std::ptr::null_mut(), 0);
+    let mut found = Vec::new();
+    // SAFETY: la liste rendue compte `n` entrées et est libérée ensuite.
+    unsafe {
+        WTSEnumerateProcessesW(None, 0, 1, &mut list, &mut n)?;
+        for p in std::slice::from_raw_parts(list, n as usize) {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.ProcessId) else { continue };
+            let h = OwnedHandle::from_raw_handle(h.0);
+            if image(HANDLE(h.as_raw_handle())).is_ok_and(|i| same_path(&i, exe)) {
+                found.push(p.ProcessId);
+            }
+        }
+        WTSFreeMemory(list.cast());
+    }
+    Ok(found)
+}
+
+fn private_dir(dir: &Path) -> Result<()> {
+    if dir.exists() {
+        return Ok(());
+    }
+    let path = zero(&dir.to_string_lossy());
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: chaînes terminées par zéro ; la description est libérée après l'appel qui la copie.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(w!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"), SDDL_REVISION_1, &mut sd, None)?;
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
+        let r = CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&sa));
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        r.with_context(|| format!("création de {}", dir.display()))
+    }
+}
+
+/// Outil de Windows, par son chemin complet : jamais un programme du même nom posé à côté.
+fn tool(name: &str, arguments: &[&str]) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let out = Command::new(folder(&FOLDERID_System)?.join(name)).args(arguments).creation_flags(CREATE_NO_WINDOW.0).output()?;
+    ensure!(out.status.success(), "{name} : {}", String::from_utf8_lossy(&out.stdout).trim());
+    Ok(())
+}
+
+fn forget_rule() {
+    // Absente, l'outil se plaint : c'est sans importance.
+    let _ = tool("netsh.exe", &["advfirewall", "firewall", "delete", "rule", &format!("name={RULE}")]);
+}
+
+fn menu() -> Result<PathBuf> {
+    Ok(folder(&FOLDERID_CommonPrograms)?.join("Vifdesk.lnk"))
+}
+
+fn shortcut(exe: &Path) -> Result<()> {
+    let (exe, link) = (zero(&exe.to_string_lossy()), zero(&menu()?.to_string_lossy()));
+    // SAFETY: COM est ouvert pour ce thread, les chaînes vivent pendant les appels.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        l.SetPath(PCWSTR(exe.as_ptr()))?;
+        l.cast::<IPersistFile>()?.Save(PCWSTR(link.as_ptr()), true)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Service
+
+/// Événements du service : arrêt, changement de session, Ctrl+Alt+Suppr.
+static EVENTS: OnceLock<[isize; 3]> = OnceLock::new();
+
+/// Point d'entrée du service, lancé par Windows.
+pub fn run() -> Result<()> {
+    let mut name = zero("Vifdesk");
+    let table = [
+        SERVICE_TABLE_ENTRYW { lpServiceName: PWSTR(name.as_mut_ptr()), lpServiceProc: Some(service_main) },
+        SERVICE_TABLE_ENTRYW::default(),
+    ];
+    // SAFETY: table terminée par une entrée vide, vivante pendant tout l'appel.
+    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.context("commande réservée au gestionnaire de services de Windows")
+}
+
+unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
+    let Some([stop, change, _]) = EVENTS.get() else { return NO_ERROR.0 };
+    let event = match code {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => stop,
+        SERVICE_CONTROL_SESSIONCHANGE => change,
+        SERVICE_CONTROL_INTERROGATE => return NO_ERROR.0,
+        _ => return ERROR_CALL_NOT_IMPLEMENTED.0,
+    };
+    let _ = SetEvent(HANDLE(*event as _));
+    NO_ERROR.0
+}
+
+unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
+    let Ok(status) = RegisterServiceCtrlHandlerExW(NAME, Some(control), None) else { return };
+    let say = |state, code: u32| {
+        let s = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE,
+            dwWin32ExitCode: code,
+            ..Default::default()
+        };
+        // SAFETY: structure complète, vivante pendant l'appel.
+        let _ = unsafe { SetServiceStatus(status, &s) };
+    };
+    match watch(|| say(SERVICE_RUNNING, 0)) {
+        Ok(()) => say(SERVICE_STOPPED, 0),
+        Err(e) => {
+            log::error!("service arrêté : {e:#}");
+            say(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR.0);
+        }
+    }
+}
+
+struct Agent {
+    process: OwnedHandle,
+    session: u32,
+    since: Instant,
+}
+
+/// Tient un agent dans la session affichée, jusqu'à l'arrêt du service.
+fn watch(ready: impl FnOnce()) -> Result<()> {
+    // Transmis à l'agent par héritage, donc sans nom qu'un autre programme pourrait prendre.
+    let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, bInheritHandle: true.into(), ..Default::default() };
+    // SAFETY: événements gardés jusqu'à la fin du processus ; le groupe ferme l'agent si le service disparaît.
+    let (stop, change, keys, job) = unsafe {
+        let stop = CreateEventW(Some(&sa), true, false, None)?;
+        let change = CreateEventW(None, false, false, None)?;
+        let keys = CreateEventW(Some(&sa), false, false, None)?;
+        let job = CreateJobObjectW(None, None)?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32)?;
+        (stop, change, keys, job)
+    };
+    let _ = EVENTS.set([stop.0 as isize, change.0 as isize, keys.0 as isize]);
+    ready();
+    let mut agent: Option<Agent> = None;
+    let mut last: Option<Instant> = None;
+    loop {
+        // SAFETY: appel sans pointeur.
+        let shown = unsafe { WTSGetActiveConsoleSessionId() };
+        if let Some(a) = agent.take_if(|a| a.session != shown) {
+            // L'agent s'en aperçoit aussi et s'arrête proprement ; au-delà de deux secondes, on l'arrête.
+            log::info!("session affichée : {shown}, fin de l'agent de la session {}", a.session);
+            finish(&a, 2000);
+        }
+        let mut wait = INFINITE;
+        if agent.is_none() && shown != u32::MAX {
+            let pause = last.map_or(Duration::ZERO, |t| RETRY.saturating_sub(t.elapsed()));
+            if pause.is_zero() {
+                last = Some(Instant::now());
+                match launch(shown, stop, keys, job) {
+                    Ok(process) => {
+                        log::info!("agent lancé dans la session {shown}");
+                        agent = Some(Agent { process, session: shown, since: Instant::now() });
+                    }
+                    Err(e) => {
+                        log::warn!("agent non lancé dans la session {shown} : {e:#}");
+                        wait = RETRY.as_millis() as u32;
+                    }
+                }
+            } else {
+                wait = pause.as_millis() as u32 + 1;
+            }
+        }
+        let mut on = vec![stop, change, keys];
+        on.extend(agent.as_ref().map(|a| HANDLE(a.process.as_raw_handle())));
+        // SAFETY: objets ouverts pendant toute l'attente.
+        match unsafe { WaitForMultipleObjects(&on, false, wait) }.0 {
+            0 => {
+                if let Some(a) = &agent {
+                    finish(a, 3000);
+                }
+                return Ok(());
+            }
+            2 => {
+                if let Err(e) = attention() {
+                    log::warn!("Ctrl+Alt+Suppr : {e:#}");
+                }
+            }
+            3 => {
+                if let Some(a) = agent.take() {
+                    log::warn!("l'agent s'est arrêté après {:?}", a.since.elapsed());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn finish(a: &Agent, wait_ms: u32) {
+    let p = HANDLE(a.process.as_raw_handle());
+    // SAFETY: processus que ce service a lancé, encore ouvert.
+    unsafe {
+        if WaitForSingleObject(p, wait_ms) != WAIT_OBJECT_0 {
+            let _ = TerminateProcess(p, 1);
+        }
+    }
+}
+
+/// Lance l'agent sous l'identité de ce service, dans la session affichée.
+fn launch(session: u32, stop: HANDLE, keys: HANDLE, job: HANDLE) -> Result<OwnedHandle> {
+    let exe = std::env::current_exe()?;
+    let mut line = zero(&format!("\"{}\" service agent {} {}", exe.display(), stop.0 as usize, keys.0 as usize));
+    let mut desktop = zero(r"winsta0\default");
+    // SAFETY: les jetons sont fermés par `OwnedHandle`, les chaînes vivent pendant l'appel qui les lit.
+    unsafe {
+        let mut own = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut own)?;
+        let own = OwnedHandle::from_raw_handle(own.0);
+        let mut token = HANDLE::default();
+        DuplicateTokenEx(HANDLE(own.as_raw_handle()), TOKEN_ALL_ACCESS, None, SecurityIdentification, TokenPrimary, &mut token)?;
+        let token = OwnedHandle::from_raw_handle(token.0);
+        let token = HANDLE(token.as_raw_handle());
+        SetTokenInformation(token, TokenSessionId, (&raw const session).cast(), 4)?;
+        let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desktop.as_mut_ptr()), ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        CreateProcessAsUserW(Some(token), None, Some(PWSTR(line.as_mut_ptr())), None, None, true, CREATE_SUSPENDED, None, None, &si, &mut pi)?;
+        let (process, thread) = (OwnedHandle::from_raw_handle(pi.hProcess.0), OwnedHandle::from_raw_handle(pi.hThread.0));
+        AssignProcessToJobObject(job, HANDLE(process.as_raw_handle()))?;
+        ResumeThread(HANDLE(thread.as_raw_handle()));
+        Ok(process)
+    }
+}
+
+/// Windows ne laisse un service simuler Ctrl+Alt+Suppr que si un réglage du poste l'y autorise : il l'est le temps de le
+/// faire, puis retrouve sa valeur.
+fn attention() -> Result<()> {
+    const KEY: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+    const VALUE: PCWSTR = w!("SoftwareSASGeneration");
+    let set = |v: u32| {
+        // SAFETY: valeur de 4 octets, vivante pendant l'appel.
+        unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, KEY, VALUE, REG_DWORD.0, Some((&raw const v).cast()), 4) }.ok()
+    };
+    let (mut before, mut size) = (0u32, 4u32);
+    // SAFETY: `before` a la taille annoncée ; la bibliothèque du système reste chargée.
+    unsafe {
+        let known = RegGetValueW(HKEY_LOCAL_MACHINE, KEY, VALUE, RRF_RT_REG_DWORD, None, Some((&raw mut before).cast()), Some(&mut size)).is_ok();
+        let allowed = known && before & 1 == 1;
+        if !allowed {
+            set(before | 1)?;
+        }
+        let lib = LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+        let send = GetProcAddress(lib, s!("SendSAS")).context("sas.dll")?;
+        let send: extern "system" fn(BOOL) = std::mem::transmute(send);
+        send(false.into());
+        if !allowed {
+            // La demande est traitée par un autre processus, qui lit ce réglage à son tour.
+            std::thread::sleep(Duration::from_millis(300));
+            if known {
+                set(before)?;
+            } else {
+                RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, KEY, VALUE).ok()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Voir `crate::agent::displaced`. Appelé chaque seconde : le service n'est cherché que si notre session n'est pas affichée.
+pub fn displaced() -> bool {
+    // SAFETY: appel sans pointeur.
+    let shown = unsafe { WTSGetActiveConsoleSessionId() };
+    // Pendant un changement de session, aucune n'est affichée : attendre de savoir laquelle vient.
+    shown != u32::MAX && own_session().is_ok_and(|own| own != shown) && !super::agent::here() && installed().is_some()
+}
+
+fn own_session() -> Result<u32> {
+    let mut session = 0;
+    // SAFETY: `session` est une variable locale.
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }?;
+    Ok(session)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Agent
+
+/// Ce que le service a transmis à l'agent.
+pub struct Leash {
+    stop: isize,
+    keys: isize,
+    session: u32,
+}
+
+impl Leash {
+    /// `stop` et `keys` : arguments donnés par le service.
+    pub fn new(stop: &str, keys: &str) -> Result<Self> {
+        Ok(Self { stop: stop.parse::<usize>()? as isize, keys: keys.parse::<usize>()? as isize, session: own_session()? })
+    }
+
+    /// Attend au plus `wait`. Faux quand l'agent doit s'arrêter : fin du service, ou session qui n'est plus affichée.
+    pub fn holds(&self, wait: Duration) -> bool {
+        // SAFETY: événement hérité du service, ouvert pendant toute la vie de l'agent.
+        unsafe { WaitForSingleObject(HANDLE(self.stop as _), wait.as_millis() as u32) == WAIT_TIMEOUT && WTSGetActiveConsoleSessionId() == self.session }
+    }
+
+    pub fn attention(&self) {
+        // SAFETY: comme ci-dessus.
+        let _ = unsafe { SetEvent(HANDLE(self.keys as _)) };
+    }
+
+    /// Quelqu'un a ouvert une session Windows sur l'écran affiché.
+    pub fn occupied(&self) -> bool {
+        let (mut p, mut n) = (PWSTR::null(), 0);
+        // SAFETY: la chaîne rendue est lue puis libérée.
+        unsafe {
+            if WTSQuerySessionInformationW(None, self.session, WTSUserName, &mut p, &mut n).is_err() {
+                return false;
+            }
+            let some = !p.is_null() && *p.0 != 0;
+            WTSFreeMemory(p.0.cast());
+            some
+        }
+    }
+}

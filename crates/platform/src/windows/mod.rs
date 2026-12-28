@@ -1,9 +1,11 @@
 //! Windows 8 et suivants : Desktop Duplication pour l'image (repli sur GDI), SendInput pour agir.
 
+pub mod agent;
 pub mod board;
 mod dxgi;
 mod gdi;
 pub mod presence;
+pub mod service;
 
 use crate::firewall::{self, Profile, Rule};
 use crate::{Capture, Cursor, CursorUpdate, Display, Inject};
@@ -13,7 +15,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use vifdesk_core::proto::{CursorShape, MouseButton};
 use windows::core::{Interface, BOOL};
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::NetworkManagement::WindowsFirewall::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
@@ -173,6 +175,33 @@ fn attach_input_desktop() {
     }
 }
 
+/// Nom du bureau affiché : `Default` d'ordinaire, `Winlogon` pour la connexion et les autorisations. Une erreur veut dire
+/// que Windows le cache à ce programme.
+fn input_desktop() -> Result<String> {
+    let mut name = [0u16; 64];
+    // SAFETY: bureau ouvert puis refermé ici ; la taille annoncée est celle de `name`.
+    unsafe {
+        let d = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)?;
+        let r = GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(name.as_mut_ptr().cast()), size_of_val(&name) as u32, None);
+        let _ = CloseDesktop(d);
+        r?;
+    }
+    Ok(wide(&name))
+}
+
+/// L'agent peut agir sur tous les bureaux, à condition d'y rattacher son thread chaque fois que Windows en change.
+fn follow_input_desktop() {
+    thread_local!(static ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+    if let Ok(now) = input_desktop() {
+        ON.with_borrow_mut(|on| {
+            if *on != now {
+                attach_input_desktop();
+                *on = now;
+            }
+        });
+    }
+}
+
 fn wide(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(s.len())])
 }
@@ -211,6 +240,9 @@ pub fn capture(d: &Display) -> Result<Box<dyn Capture>> {
     /// mais certaines machines ne l'ont jamais.
     static FAILURES: AtomicU32 = AtomicU32::new(0);
     attach_input_desktop();
+    if input_desktop().is_err_and(|e| e.downcast_ref::<windows::core::Error>().is_some_and(|e| e.code() == E_ACCESSDENIED)) {
+        return agent::capture(d);
+    }
     if std::env::var_os("VIFDESK_GDI").is_some() {
         return Ok(Box::new(gdi::GdiCapture::new(d, None)?));
     }
@@ -350,15 +382,22 @@ fn bitmap_info(w: usize, h: usize) -> BITMAPINFO {
 
 // ---------------------------------------------------------------------------------------------
 
-struct SendInputs {
+pub struct SendInputs {
     desk: Option<(i32, i32, i32, i32)>,
 }
 
 pub fn inject() -> Result<Box<dyn Inject>> {
-    Ok(Box::new(SendInputs { desk: None }))
+    let own = SendInputs { desk: None };
+    if agent::here() {
+        return Ok(Box::new(own));
+    }
+    Ok(Box::new(agent::Hands { link: agent::Link::connect().ok(), own }))
 }
 
 fn send(i: INPUT) -> Result<()> {
+    if agent::here() {
+        follow_input_desktop();
+    }
     // SAFETY: une seule structure, taille exacte.
     let post = || unsafe { SendInput(&[i], size_of::<INPUT>() as i32) } == 1;
     if !post() {
@@ -496,7 +535,6 @@ impl ClipboardWatch {
 /// copie de plusieurs gigaoctets ne servirait à rien.
 pub fn set_files(paths: &[std::path::PathBuf]) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_MOVE};

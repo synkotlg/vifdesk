@@ -1,5 +1,6 @@
 //! Fenêtre d'accueil : partager ce poste, se connecter à un autre.
 
+use crate::full;
 use crate::shell::{icon_rgba, View, Waker};
 use crate::theme::{self, icon};
 use crate::rights;
@@ -8,16 +9,18 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
+use std::time::Duration;
 use vifdesk_engine::client::Target;
 use vifdesk_engine::config::{Config, Recent};
 use vifdesk_engine::core::auth::{self, Secret};
 use vifdesk_engine::core::proto::Rights;
 use vifdesk_engine::directory::Listing;
 use vifdesk_engine::door::Invite;
-use vifdesk_engine::host::{Host, HostEvent, HostOptions};
+use vifdesk_engine::host::{Host, HostEvent};
 use vifdesk_engine::hosting::Hosting;
 use vifdesk_engine::platform;
 use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 pub struct Home {
@@ -50,6 +53,14 @@ pub struct Home {
     target: String,
     error: String,
     settings: Option<SettingsForm>,
+    /// Accès complet, et le changement en cours : il attend la confirmation demandée par Windows.
+    full: full::State,
+    changing: Option<Receiver<Result<bool, String>>>,
+    /// Le programme installé prend la suite.
+    leaving: bool,
+    /// Une autre session Windows est affichée : son agent partage le poste à notre place.
+    away: bool,
+    moves: Option<Receiver<bool>>,
     logo: Option<egui::TextureHandle>,
 }
 
@@ -97,6 +108,11 @@ impl Home {
             target: String::new(),
             error: String::new(),
             settings: None,
+            full: full::state(),
+            changing: None,
+            leaving: false,
+            away: false,
+            moves: None,
             logo: None,
         })
     }
@@ -117,12 +133,31 @@ impl Home {
         });
     }
 
+    /// Guette les changements de session Windows.
+    fn follow(&mut self) {
+        let Some(waker) = self.waker.clone() else { return };
+        let (tx, rx) = channel();
+        self.moves = Some(rx);
+        let mut away = self.away;
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = platform::agent::displaced();
+            if now != away {
+                away = now;
+                if tx.send(now).is_err() {
+                    return;
+                }
+                waker.wake();
+            }
+        });
+    }
+
     fn secrets(&self) -> Vec<Secret> {
         std::iter::once(Secret::new(&self.temporary)).chain(self.cfg.password()).collect()
     }
 
     fn share(&mut self) {
-        if self.lock.is_none() {
+        if self.lock.is_none() || self.away {
             return;
         }
         self.host = None;
@@ -132,9 +167,10 @@ impl Home {
         self.invite = None;
         self.listing = None;
         self.answer = None;
+        crate::announce(&self.cfg);
         let _guard = self.rt.enter();
         let (tx, waker) = (Mutex::new(self.tx.clone()), self.waker.clone());
-        let host = Host::start(crate::host_options(&self.cfg, self.secrets()), move |e| {
+        let host = Host::start(self.cfg.host_options(self.secrets()), move |e| {
             let _ = tx.lock().unwrap().send(e);
             if let Some(w) = &waker {
                 w.wake();
@@ -464,12 +500,80 @@ impl Home {
         match Config::update(f) {
             Ok(c) => {
                 self.cfg = c;
+                if self.host.is_some() {
+                    crate::announce(&self.cfg);
+                }
                 true
             }
             Err(e) => {
                 self.error = format!("Réglage non enregistré : {e:#}");
                 false
             }
+        }
+    }
+
+    /// Écran de connexion, autorisations et fenêtres d'administrateur : Windows les cache à un programme ordinaire.
+    fn full_access(&mut self, ui: &mut egui::Ui, f: &mut SettingsForm) {
+        if self.full == full::State::Impossible {
+            return;
+        }
+        ui.separator();
+        theme::section(
+            ui,
+            icon::MONITOR,
+            "Accès complet",
+            "L'autre poste voit et utilise aussi l'écran de connexion, les autorisations d'administrateur et Ctrl+Alt+Suppr. Vifdesk \
+             s'installe alors sur ce PC et s'ouvre, réduit, en même temps que Windows.",
+        );
+        if self.changing.is_some() {
+            theme::status(ui, theme::MUTED, "En attente de la confirmation de Windows");
+            return;
+        }
+        let mut wanted = None;
+        ui.horizontal(|ui| {
+            match self.full {
+                full::State::Off if theme::button(ui, icon::CHECK, "Activer").clicked() => wanted = Some(true),
+                full::State::Other if theme::button(ui, icon::REFRESH, "Mettre à jour").clicked() => wanted = Some(true),
+                _ => {}
+            }
+            if self.full != full::State::Off && theme::danger(ui, icon::TRASH, "Retirer", true).clicked() {
+                wanted = Some(false);
+            }
+        });
+        match self.full {
+            full::State::Other => theme::status(ui, theme::MUTED, "Activé par une autre version de Vifdesk : celle-ci n'en profite pas encore."),
+            full::State::On if !self.cfg.has_password() => {
+                theme::status(ui, theme::MUTED, "Sans mot de passe permanent, personne ne peut entrer quand aucune session Windows n'est ouverte.")
+            }
+            full::State::On => theme::status(ui, theme::ACCENT, "Activé."),
+            _ => {}
+        }
+        if let (Some(on), Some(waker)) = (wanted, self.waker.clone()) {
+            f.message.clear();
+            let (tx, rx) = channel();
+            self.changing = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(full::change(on).map(|()| on).map_err(|e| format!("{e:#}")));
+                waker.wake();
+            });
+        }
+    }
+
+    /// Suite donnée à [`Self::full_access`].
+    fn changed(&mut self) {
+        let Some(r) = self.changing.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.changing = None;
+        self.full = full::state();
+        let message = match r {
+            Ok(true) => {
+                self.leaving = true;
+                return;
+            }
+            Ok(false) => "Accès complet retiré.".into(),
+            Err(e) => format!("Accès complet : {e}"),
+        };
+        if let Some(f) = &mut self.settings {
+            f.message = message;
         }
     }
 
@@ -522,6 +626,7 @@ impl Home {
                         h.set_default_rights(may);
                     }
                 }
+                self.full_access(ui, &mut f);
                 ui.separator();
                 theme::section(
                     ui,
@@ -562,16 +667,37 @@ impl View for Home {
         if self.lock.is_none() {
             self.wait_turn();
         }
+        self.away = platform::agent::displaced();
+        if self.full != full::State::Impossible {
+            self.follow();
+        }
         self.share();
     }
 
     fn woken(&mut self) {
+        while let Some(away) = self.moves.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.away = away;
+            match self.host.take() {
+                Some(h) if away => h.hand_over(),
+                h => self.host = h,
+            }
+            if !away {
+                self.share();
+            }
+        }
         if let Some(f) = self.freed.as_ref().and_then(|rx| rx.try_recv().ok()) {
             (self.lock, self.freed) = (Some(f), None);
             if let Ok(c) = Config::load() {
                 self.cfg = c;
             }
             self.share();
+        }
+        self.changed();
+    }
+
+    fn after(&mut self, _: &Window, el: &ActiveEventLoop) {
+        if self.leaving {
+            el.exit();
         }
     }
 
@@ -658,22 +784,5 @@ impl View for Home {
             });
         });
         self.settings(ui);
-    }
-}
-
-pub fn options(cfg: &Config, secrets: Vec<Secret>) -> HostOptions {
-    HostOptions {
-        name: platform::hostname(),
-        id: cfg.id,
-        identity: cfg.identity(),
-        port: cfg.port,
-        secrets,
-        relay: cfg.relay.clone(),
-        relay_key: cfg.relay_key.clone(),
-        internet: cfg.internet,
-        memo: Some(cfg.path().with_file_name("box.txt")),
-        peers: Some(cfg.peers()),
-        guests: cfg.guests.clone(),
-        rights: cfg.rights,
     }
 }

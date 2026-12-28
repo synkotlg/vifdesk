@@ -1,6 +1,7 @@
 // Pas de fenêtre de console sous Windows ; les commandes texte se rattachent au terminal appelant.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod full;
 mod home;
 mod keys;
 mod quad;
@@ -11,7 +12,6 @@ mod transfers;
 mod viewer;
 
 use anyhow::{bail, ensure, Context, Result};
-use home::options as host_options;
 use std::io::BufRead;
 use std::time::Duration;
 use vifdesk_engine::config::Config;
@@ -33,6 +33,8 @@ Vifdesk : contrôle de poste à distance
   vifdesk autostart on|off   partage ce poste à chaque ouverture de session
   vifdesk internet on|off    héberge l'accès par Internet en ouvrant un port sur la box
   vifdesk internet           affiche l'adresse à saisir depuis l'extérieur
+  vifdesk service install    Windows, en administrateur : accès à l'écran de connexion et aux autorisations
+  vifdesk service remove     retire cet accès
   vifdesk id                 affiche l'identifiant de ce poste
   vifdesk version            affiche la version de ce programme
   vifdesk licences           affiche les licences des polices, des icônes et du codec audio inclus";
@@ -47,10 +49,13 @@ const LICENCES: [(&str, &str); 4] = [
 fn main() {
     platform::attach_console();
     platform::init();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,quinn=warn,winit=warn")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let window = matches!(args[..], [] | ["view" | "files", ..]);
+    // Le service et l'agent ont leur propre journal.
+    if !matches!(args[..], ["service", "run" | "agent", ..]) {
+        logger().init();
+    }
+    let window = matches!(args[..], [] | ["view" | "files" | "reduit", ..]);
     if window {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -69,6 +74,10 @@ fn main() {
     }
 }
 
+fn logger() -> env_logger::Builder {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,quinn=warn,winit=warn"))
+}
+
 /// Numéro, puis révision du code quand elle est connue : deux postes à comparer d'un coup d'œil.
 pub fn version() -> String {
     let code = option_env!("GITHUB_SHA").and_then(|s| s.get(..7)).unwrap_or("compilation locale");
@@ -77,21 +86,28 @@ pub fn version() -> String {
 
 fn run(args: &[&str]) -> Result<()> {
     match args {
-        [] => shell::run(
-            shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 600.0), min: (760.0, 460.0), local_only: true },
-            home::Home::new()?,
-        ),
+        [] | ["reduit"] => {
+            if full::moved() {
+                return Ok(());
+            }
+            let minimized = !args.is_empty();
+            shell::run(
+                shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 600.0), min: (760.0, 460.0), local_only: true, minimized },
+                home::Home::new()?,
+            )
+        }
+        ["service", what @ ..] => full::command(what),
         ["view", target @ ..] if !target.is_empty() => {
             let target = target.join(" ").parse()?;
             shell::run(
-                shell::WindowSpec { title: format!("{target} - Vifdesk"), size: (1280.0, 760.0), min: (480.0, 320.0), local_only: false },
+                shell::WindowSpec { title: format!("{target} - Vifdesk"), size: (1280.0, 760.0), min: (480.0, 320.0), local_only: false, minimized: false },
                 viewer::Viewer::new(target, false)?,
             )
         }
         ["files", target @ ..] if !target.is_empty() => {
             let target = target.join(" ").parse()?;
             shell::run(
-                shell::WindowSpec { title: format!("Fichiers, {target} - Vifdesk"), size: (560.0, 600.0), min: (440.0, 420.0), local_only: false },
+                shell::WindowSpec { title: format!("Fichiers, {target} - Vifdesk"), size: (560.0, 600.0), min: (440.0, 420.0), local_only: false, minimized: false },
                 viewer::Viewer::new(target, true)?,
             )
         }
@@ -176,6 +192,14 @@ pub fn single_instance(cfg: &Config) -> Result<Option<std::fs::File>> {
     }
 }
 
+/// Donne les réglages à l'agent de l'accès complet, s'il y en a un, et lui fait rendre le port. À appeler avant de partager.
+pub fn announce(cfg: &Config) {
+    match cfg.settings() {
+        Ok(s) => drop(platform::agent::share(&s)),
+        Err(e) => log::warn!("{e:#}"),
+    }
+}
+
 fn host() -> Result<()> {
     let mut cfg = Config::load()?;
     let _lock = single_instance(&cfg)?.context("ce poste est déjà partagé par un autre processus Vifdesk")?;
@@ -188,10 +212,14 @@ fn host() -> Result<()> {
     let stamp = |c: &Config| std::fs::metadata(c.path()).and_then(|m| m.modified()).ok();
     let share = async move {
         loop {
+            while platform::agent::displaced() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             let secrets: Vec<Secret> = cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect();
+            announce(&cfg);
             let host = {
                 let noted = cfg.clone();
-                Host::start(host_options(&cfg, secrets), move |e| match e {
+                Host::start(cfg.host_options(secrets), move |e| match e {
                     HostEvent::Internet(s) => {
                         noted.note_hosting(Some(&s));
                         match s {
@@ -212,7 +240,12 @@ fn host() -> Result<()> {
             // Les réglages modifiés depuis l'accueil ou la ligne de commande s'appliquent sans relancer.
             let mut seen = stamp(&cfg);
             loop {
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if platform::agent::displaced() {
+                    println!("Une autre session Windows est affichée : elle prend la suite.");
+                    host.hand_over();
+                    break;
+                }
                 let now = stamp(&cfg);
                 if now == seen {
                     continue;
@@ -224,6 +257,7 @@ fn host() -> Result<()> {
                 if network {
                     break;
                 }
+                announce(&cfg);
                 host.set_internet(cfg.internet);
                 host.set_default_rights(cfg.rights);
                 host.set_secrets(cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect());
@@ -254,15 +288,17 @@ async fn stop_requested() {
 }
 
 #[cfg(windows)]
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(windows)]
 fn autostart(on: bool) -> Result<()> {
-    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let mut c = std::process::Command::new("reg");
     if on {
         check_unattended()?;
         let exe = format!("\"{}\" host", std::env::current_exe()?.display());
-        c.args(["add", KEY, "/v", "Vifdesk", "/t", "REG_SZ", "/d", &exe, "/f"]);
+        c.args(["add", RUN_KEY, "/v", "Vifdesk", "/t", "REG_SZ", "/d", &exe, "/f"]);
     } else {
-        c.args(["delete", KEY, "/v", "Vifdesk", "/f"]);
+        c.args(["delete", RUN_KEY, "/v", "Vifdesk", "/f"]);
     }
     let out = c.output().context("commande reg")?;
     ensure!(out.status.success(), "registre : {}", String::from_utf8_lossy(&out.stderr).trim());

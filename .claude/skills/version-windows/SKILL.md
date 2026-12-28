@@ -20,13 +20,18 @@ Vérifier qu'aucune DLL étrangère à Windows n'est demandée ; cette commande 
 
 ## Vérification
 
-`.github/workflows/windows.yml` compile une fois sur Windows (poste `compile`), puis trois postes travaillent en parallèle :
-`tests`, `bureau` et `son`. Une version se livre quand les quatre sont verts.
+`.github/workflows/windows.yml` compile une fois sur Windows (poste `compile`), puis quatre postes travaillent en parallèle :
+`tests`, `bureau`, `acces` et `son`. Une version se livre quand tous sont verts.
 
 Poste `bureau` : `scripts/verif-windows.ps1` fait cliquer et taper un
 client dans une fenêtre témoin, en capture DXGI puis GDI, et compare l'image reçue à une capture
 indépendante. Il vérifie aussi la priorité à la personne sur place, le dessin, et mesure la fluidité avec et
 sans `platform::Boost`. Captures et journaux sont dans l'artefact `preuves`.
+
+Poste `acces` : `scripts/verif-acces.ps1` installe le service, verrouille la session, la rouvre à distance, se retrouve devant un écran
+de connexion sans personne, s'y connecte, puis retire tout. Il change le mot de passe Windows : jamais sur un vrai poste. Images et
+journaux dans `preuves-acces`. L'UAC est désactivé sur ces machines : ses fenêtres passent par le même bureau sécurisé, mais n'y
+sont pas essayées.
 
 Le poste `son` du même workflow installe une carte son virtuelle, puis `scripts/verif-son.ps1` joue un la et l'écoute. Il est à
 part et sans accès au dépôt, car ce pilote vient d'un tiers. S'il échoue à l'installation, c'est souvent le site du pilote.

@@ -385,6 +385,23 @@ if ($env:MESA) {
     Verifier ($dit -match "n'ob.*sur place") "l'invité en est averti"
     Verifier ($dit -match 'mouse: false') "les boutons obéissent à la personne sur place"
 
+    # Les réglages, et leur suite plus bas.
+    $env:VIFDESK_DIR = "$tmp/appli"
+    $accueil = Start-Process "$logiciel/vifdesk.exe" -PassThru -RedirectStandardError "$out/reglages.log"
+    Start-Sleep 4
+    $accueil.Refresh()
+    $p = New-Object Essai.Cadre+P
+    [void]$cadre::ClientToScreen($accueil.MainWindowHandle, [ref]$p)
+    [void]$cadre::SetCursorPos($p.X + 830, $p.Y + 36); Start-Sleep -Milliseconds 200
+    [Main]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [Main]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep 1
+    Photo 'reglages'
+    [void]$cadre::SetCursorPos($p.X + 450, $p.Y + 300); Start-Sleep -Milliseconds 200
+    for ($i = 0; $i -lt 3; $i++) { [Main]::mouse_event(0x800, 0, 0, 4294967176, [UIntPtr]::Zero); Start-Sleep -Milliseconds 100 }
+    Start-Sleep 1
+    Photo 'reglages-suite'
+    if (-not $accueil.HasExited) { $accueil.Kill() }
+
     # Remplacement de l'ancienne version : la seconde fenêtre, même réduite, prend le relais de la première.
     "`n== relais entre deux fenêtres"
     $env:VIFDESK_DIR = "$tmp/appli"

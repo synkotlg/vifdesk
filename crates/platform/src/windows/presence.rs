@@ -28,6 +28,10 @@ pub(crate) fn watch(sensor: Sensor) -> Result<Watch> {
     let (ready, opened) = channel();
     std::thread::Builder::new().name("vifdesk-presence".into()).spawn(move || {
         SENSOR.set(Some(sensor));
+        // Seul l'agent peut commencer sur l'écran de connexion.
+        if super::agent::here() {
+            super::attach_input_desktop();
+        }
         // SAFETY: fenêtre créée et servie par ce seul thread.
         unsafe {
             let win = open();

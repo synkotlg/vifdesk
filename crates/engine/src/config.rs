@@ -1,7 +1,9 @@
 //! Réglages persistants du poste.
 
 use crate::door::{looks_like_code, MAX_GUESTS};
+use crate::host::HostOptions;
 use crate::hosting::Hosting;
+use crate::platform;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddrV4;
@@ -134,6 +136,38 @@ impl Config {
         let tmp = self.path.with_extension("tmp");
         write_private(&tmp, &serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&tmp, &self.path).with_context(|| format!("écriture de {}", self.path.display()))
+    }
+
+    /// Ce que l'agent de l'accès complet doit savoir pour partager ce poste à son tour. Les accès aux autres postes n'en font
+    /// pas partie.
+    pub fn settings(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&Self { recent: Vec::new(), ..self.clone() })?)
+    }
+
+    /// Enregistre dans `dir` des réglages donnés par [`Self::settings`].
+    pub fn adopt(dir: &Path, settings: &[u8]) -> Result<()> {
+        let mut c: Self = serde_json::from_slice(settings).context("réglages illisibles")?;
+        c.recent.clear();
+        c.path = dir.join("config.json");
+        c.save()
+    }
+
+    /// De quoi partager ce poste.
+    pub fn host_options(&self, secrets: Vec<Secret>) -> HostOptions {
+        HostOptions {
+            name: platform::hostname(),
+            id: self.id,
+            identity: self.identity(),
+            port: self.port,
+            secrets,
+            relay: self.relay.clone(),
+            relay_key: self.relay_key.clone(),
+            internet: self.internet,
+            memo: Some(self.path.with_file_name("box.txt")),
+            peers: Some(self.peers()),
+            guests: self.guests.clone(),
+            rights: self.rights,
+        }
     }
 
     pub fn identity(&self) -> Identity {

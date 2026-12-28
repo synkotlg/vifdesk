@@ -19,6 +19,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
   `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
   `sound.rs` : écoute de ce que joue le poste et lecture (WASAPI, PulseAudio). `guard.rs` : fenêtre qui ignore l'invité.
+  `agent.rs` et `windows/service.rs` : accès complet (écran de connexion, UAC, Ctrl+Alt+Suppr), service et agent.
   `files.rs` : dossier de réception, choix de fichiers, espace libre. `clipboard.rs` : texte ou fichiers copiés.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
   `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut. `stun.rs` : adresse
@@ -27,9 +28,10 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `directory.rs` : annuaire public (DHT de BitTorrent), pour entrer par Internet avec le seul identifiant.
   `files.rs` : envoi et réception de fichiers, reprise après coupure. `clip.rs` : surveillance du presse-papiers.
   `sound.rs` : threads du son, d'un côté et de l'autre.
+  `agent.rs` : partage l'écran de connexion quand personne n'a ouvert de session Windows, puis passe la main.
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
-  `transfers.rs` : cartes des échanges de fichiers dans la visionneuse. `rights.rs` : boutons d'autorisation.
+  `transfers.rs` : cartes des échanges de fichiers dans la visionneuse. `rights.rs` : boutons d'autorisation. `full.rs` : accès complet.
   `theme.rs` : couleurs, polices, icônes et composants. `home.rs` et `viewer.rs` n'utilisent que ces composants,
   sans couleur ni taille de bouton en dur.
 - `scripts/polices.sh` : refait les polices réduites de `crates/app/assets/polices` (voir son `LISEZMOI.md`).
@@ -122,6 +124,15 @@ pour mesurer ce qu'il apporte.
 - Datagrammes : le dernier octet dit s'il s'agit d'un secours ou du son.
 - Son : jamais renvoyé, jamais mis en file. Sur un même poste, il tournerait en rond : `ourselves` le coupe, sauf avec
   `VIFDESK_SON_LOCAL=1` pour les essais. PulseAudio envoie sans cesse, même en silence : d'où les morceaux de 200 ms.
+- Accès complet : un service (SYSTEM, session 0) lance un agent (SYSTEM, session affichée), qui prête capture et gestes au Vifdesk de la
+  session par le tube `Vifdesk-agent`. L'agent n'accepte que le programme de `Program Files`, dans la même session ; l'hôte n'accepte
+  qu'un tube appartenant au système. Ne jamais ouvrir de fichier désigné par l'hôte depuis l'agent, ni l'installer ailleurs que là où
+  seul un administrateur écrit : ce serait donner les droits du système à n'importe quel programme.
+- L'agent et l'hôte ne partagent jamais en même temps : `announce` avant tout `Host::start`, et l'agent ne répond qu'une fois le port
+  rendu (`Keeper`). `HANDED_OVER` dit aux invités de revenir aussitôt. Si une autre session Windows s'affiche, l'hôte de la nôtre
+  cède la place (`agent::displaced`), sinon il garderait le port devant un écran que personne ne voit.
+- Bureau sécurisé : pour l'hôte, `OpenInputDesktop` y est refusé (`input_desktop`), ce qui bascule la capture sur l'agent, et la
+  ramène ensuite. Un thread ne suit pas le bureau de lui-même : `follow_input_desktop` avant chaque geste, une capture rouverte sinon.
 - Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.
 - Toute modification du format des messages impose d'augmenter `VERSION` dans `proto.rs`.
 
@@ -129,4 +140,4 @@ pour mesurer ce qu'il apporte.
 
 Un programme du poste contrôlé qui simule des clics (AutoHotkey) compte comme la personne sur place.
 IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de micro, pas d'image dans le presse-papiers. Sous
-Windows, l'écran UAC et l'écran de connexion demanderaient un service système.
+Windows, l'écran UAC et l'écran de connexion demandent « Accès complet ». Devant eux, pas de priorité à la personne sur place.

@@ -38,7 +38,7 @@ jobs:
           if ((Get-ChildItem essais/tests).Count -ne 2) { throw "tests introuvables" }
           Copy-Item target/release/vifdesk.exe essais
           Copy-Item target/release/examples/*.exe essais/examples
-          Copy-Item scripts/verif-son.ps1 essais
+          Copy-Item scripts/verif-son.ps1, scripts/verif-acces.ps1 essais
       # Gardé même si un essai échoue ensuite : la compilation suivante ne reprend que ce qui a changé.
       - uses: actions/cache/save@v4
         with:
@@ -93,6 +93,23 @@ jobs:
         with:
           name: preuves
           path: preuves
+
+  # Installe le service, verrouille la session et la rouvre à distance : sur une machine à part, qui ne sert qu'à cela.
+  acces:
+    needs: compile
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: essais
+      - run: ./verif-acces.ps1 -bin .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: preuves-acces
+          path: preuves-acces
 
   # Ces machines n'ont pas de carte son : une carte virtuelle est installée. Poste à part, sans accès au dépôt et sans
   # rien produire, car ce pilote vient d'ailleurs.

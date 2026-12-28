@@ -1,7 +1,7 @@
 //! Repli GDI : machines virtuelles, sessions à distance, écrans pivotés. Sans notification de
 //! changement, on relit l'écran à cadence réduite et l'encodeur compare.
 
-use super::bitmap_info;
+use super::{bitmap_info, input_desktop};
 use crate::{Capture, Display};
 use anyhow::{ensure, Context, Result};
 use std::sync::atomic::Ordering;
@@ -22,6 +22,8 @@ pub struct GdiCapture {
     bits: *mut u8,
     d: Display,
     desk: (i32, i32),
+    /// Bureau affiché à l'ouverture : GDI continue de lire celui-là quand Windows en montre un autre.
+    shown: Option<String>,
     last: Option<Instant>,
     interval: Duration,
     /// Moment de retenter Desktop Duplication.
@@ -57,6 +59,7 @@ impl GdiCapture {
                 bits: bits.cast(),
                 d: d.clone(),
                 desk: desk_size(),
+                shown: input_desktop().ok(),
                 last: None,
                 interval: CALM,
                 retry: retry.map(|r| Instant::now() + r),
@@ -75,6 +78,7 @@ impl Capture for GdiCapture {
             }
         }
         ensure!(desk_size() == self.desk, "configuration d'écran modifiée");
+        ensure!(input_desktop().ok() == self.shown, "Windows montre un autre bureau");
         ensure!(self.retry.is_none_or(|t| Instant::now() < t), "nouvel essai de Desktop Duplication");
         self.last = Some(Instant::now());
         // Le dessin est une fenêtre superposée, que GDI ne lit que sur demande.

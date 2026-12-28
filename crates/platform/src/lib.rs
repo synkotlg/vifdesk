@@ -13,6 +13,7 @@ mod imp;
 #[path = "windows/mod.rs"]
 mod imp;
 
+pub mod agent;
 pub mod board;
 pub mod clipboard;
 pub mod files;
@@ -38,6 +39,10 @@ pub struct Display {
 pub fn displays() -> Result<Vec<Display>> {
     imp::displays()
 }
+
+/// Service Windows de l'accès complet.
+#[cfg(windows)]
+pub use imp::service;
 
 /// À appeler une fois, avant toute autre fonction : coordonnées en pixels réels sous Windows.
 pub fn init() {

@@ -113,6 +113,10 @@ struct Shared {
     events: Events,
 }
 
+/// Code de fermeture : l'hôte change de programme, revenir tout de suite.
+pub const HANDED_OVER: u32 = 3;
+const CLOSED: (u32, &str) = (0, "accès par Internet arrêté");
+
 /// Hôte en fonctionnement. S'arrête quand la valeur est abandonnée.
 pub struct Host {
     shared: Arc<Shared>,
@@ -128,6 +132,8 @@ pub struct Host {
     rt: tokio::runtime::Handle,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     net: Arc<Bound>,
+    /// Raison donnée aux clients à l'arrêt.
+    end: (u32, &'static str),
 }
 
 impl Host {
@@ -169,7 +175,7 @@ impl Host {
             tasks.push(tokio::spawn(relay_loop(net.clone(), shared.clone(), o.relay, o.relay_key, id)));
         }
         let wanted = (if o.port == 0 { port } else { o.port }, id);
-        let host = Self { shared, port, wanted, me: o.identity.fingerprint(), memo: o.memo, peers: o.peers, id, identity: o.identity, rt: tokio::runtime::Handle::current(), tasks, net };
+        let host = Self { shared, port, wanted, me: o.identity.fingerprint(), memo: o.memo, peers: o.peers, id, identity: o.identity, rt: tokio::runtime::Handle::current(), tasks, net, end: (0, "hôte arrêté") };
         host.set_internet(o.internet);
         Ok(host)
     }
@@ -202,7 +208,7 @@ impl Host {
                     Hosting::Open(_) => {
                         shared.opened.store(true, Ordering::Release);
                         if shared.guests.lock().unwrap().is_empty() {
-                            close_door(&shared);
+                            close_door(&shared, CLOSED);
                         }
                     }
                     Hosting::Unsure { .. } | Hosting::Failed(_) => {
@@ -236,7 +242,7 @@ impl Host {
                 });
                 *self.shared.listing.lock().unwrap() = Some(task);
             } else {
-                close_door(&self.shared);
+                close_door(&self.shared, CLOSED);
                 unlist(&self.shared);
             }
             *h = on.then(|| hosting::Handle::start(self.port, port, id.number(), self.me, self.memo.clone(), report));
@@ -297,6 +303,11 @@ impl Host {
         }
     }
 
+    /// S'arrête en disant aux clients de revenir : un autre programme partage ce poste à partir de maintenant.
+    pub fn hand_over(mut self) {
+        self.end = (HANDED_OVER, "le poste change de session Windows");
+    }
+
     pub fn disconnect(&self, session: u32) {
         if let Some(s) = self.shared.sessions.lock().unwrap().get(&session) {
             s.conn.close(0u32.into(), "session fermée par l'hôte".as_bytes());
@@ -308,9 +319,9 @@ impl Drop for Host {
     fn drop(&mut self) {
         self.tasks.iter().for_each(|t| t.abort());
         self.shared.internet.store(false, Ordering::Release);
-        close_door(&self.shared);
+        close_door(&self.shared, self.end);
         unlist(&self.shared);
-        self.net.endpoint.close(0u32.into(), "hôte arrêté".as_bytes());
+        self.net.endpoint.close(self.end.0.into(), self.end.1.as_bytes());
         // Quitter tout de suite laisserait enfoncées les touches tenues par un client.
         let end = Instant::now() + Duration::from_millis(500);
         while self.shared.inputs.load(Ordering::Acquire) > 0 && Instant::now() < end {
@@ -367,11 +378,11 @@ fn open_door(shared: &Arc<Shared>, me: DeskId, identity: &Identity) {
     }
 }
 
-fn close_door(shared: &Shared) {
+fn close_door(shared: &Shared, (code, why): (u32, &str)) {
     if let Some(OpenDoor { door, tasks }) = shared.door.lock().unwrap().take() {
         tasks.iter().for_each(|t| t.abort());
         shared.places.send_if_modified(|p| p.door.take().is_some());
-        door.net.endpoint.close(0u32.into(), "accès par Internet arrêté".as_bytes());
+        door.net.endpoint.close(code.into(), why.as_bytes());
     }
 }
 
@@ -563,6 +574,11 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
     let (ctl, mut ctl_rx) = mpsc::unbounded_channel::<HostMsg>();
     let (video, video_rx) = mpsc::channel::<Vec<u8>>(1);
     let _ = ctl.send(HostMsg::Rights(permit.borrow().rights));
+    {
+        // Sous Windows, l'agent de l'accès complet peut mettre un instant à répondre.
+        let ctl = ctl.clone();
+        tokio::task::spawn_blocking(move || platform::agent::present().then(|| ctl.send(HostMsg::Secure(true))));
+    }
 
     let copied = Copied::default();
     let clip = {
@@ -669,8 +685,16 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
                     log::info!("session {session} : demande l'écran");
                     (shared.events)(HostEvent::Control { session });
                 }
-                // Jamais annoncé : ce poste ne sait pas encore le faire.
-                ClientMsg::SecureAttention => {}
+                ClientMsg::SecureAttention => {
+                    if may.keyboard {
+                        let ctl = ctl.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = platform::agent::attention() {
+                                let _ = ctl.send(HostMsg::Notice(format!("{e:#}")));
+                            }
+                        });
+                    }
+                }
                 // Sans contrôle possible sur ce poste, l'invité peut encore regarder.
                 m if may.mouse || may.keyboard => drop(input.send(Action::Client(m))),
                 _ => {}

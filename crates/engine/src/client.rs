@@ -599,7 +599,9 @@ async fn run(
     };
     use vifdesk_core::quinn::ConnectionError as E;
     let reason = conn.close_reason();
-    let lost = matches!(reason, Some(E::TimedOut | E::Reset));
+    let moved = |c: u64| c == crate::host::HANDED_OVER as u64;
+    let lost = matches!(&reason, Some(E::TimedOut | E::Reset))
+        || matches!(&reason, Some(E::ApplicationClosed(c)) if moved(c.error_code.into_inner()));
     let why = match reason {
         Some(E::ApplicationClosed(c)) if !c.reason.is_empty() => String::from_utf8_lossy(&c.reason).into_owned(),
         Some(E::ApplicationClosed(_)) => "session terminée par le poste distant".into(),

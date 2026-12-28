@@ -35,12 +35,13 @@ Vifdesk : contrôle de poste à distance
   vifdesk internet           affiche l'adresse à saisir depuis l'extérieur
   vifdesk id                 affiche l'identifiant de ce poste
   vifdesk version            affiche la version de ce programme
-  vifdesk licences           affiche les licences des polices et des icônes incluses";
+  vifdesk licences           affiche les licences des polices, des icônes et du codec audio inclus";
 
-const LICENCES: [(&str, &str); 3] = [
+const LICENCES: [(&str, &str); 4] = [
     ("Figtree (textes)", include_str!("../assets/polices/LICENCE-Figtree.txt")),
     ("JetBrains Mono (mots de passe et adresses)", include_str!("../assets/polices/LICENCE-JetBrainsMono.txt")),
     ("Lucide (icônes)", include_str!("../assets/polices/LICENCE-Lucide.txt")),
+    ("Opus (son)", include_str!("../assets/licences/LICENCE-Opus.txt")),
 ];
 
 fn main() {

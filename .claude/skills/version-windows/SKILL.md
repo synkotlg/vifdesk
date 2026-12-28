@@ -5,11 +5,11 @@ description: Produire et vérifier la version Windows de Vifdesk (vifdesk.exe). 
 
 ## Depuis Windows
 
-Installer Rust (outils MSVC) et NASM, puis `cargo build --release`. Sans NASM, la vidéo est encodée plus lentement.
+Installer Rust (outils MSVC), CMake et NASM, puis `cargo build --release`. Sans NASM, la vidéo est encodée plus lentement.
 
 ## Depuis Linux
 
-    apt install mingw-w64 nasm
+    apt install mingw-w64 cmake nasm
     rustup target add x86_64-pc-windows-gnu
     CARGO_TARGET_DIR=target/win cargo build --release --target x86_64-pc-windows-gnu --workspace --bins
 
@@ -24,6 +24,9 @@ Vérifier qu'aucune DLL étrangère à Windows n'est demandée ; cette commande 
 client dans une fenêtre témoin, en capture DXGI puis GDI, et compare l'image reçue à une capture
 indépendante. Il vérifie aussi la priorité à la personne sur place, le dessin, et mesure la fluidité avec et
 sans `platform::Boost`. Captures et journaux sont dans l'artefact `preuves`.
+
+Le poste `son` du même workflow installe une carte son virtuelle, puis `scripts/verif-son.ps1` joue un la et l'écoute. Il est à
+part et sans accès au dépôt, car ce pilote vient d'un tiers. S'il échoue à l'installation, c'est souvent le site du pilote.
 
 `vifdesk version`, les Réglages et « Copier le diagnostic » donnent la révision du code : la demander avant de
 chercher une panne signalée par un utilisateur.

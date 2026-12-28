@@ -137,6 +137,8 @@ pub struct Viewer {
     files: bool,
     /// Ce que permet l'autre poste.
     rights: Rights,
+    /// L'hôte accepte Ctrl+Alt+Suppr.
+    secure: bool,
     /// Ctrl est tenu, dans la fenêtre de fichiers.
     ctrl: bool,
     relay: RelayConfig,
@@ -228,6 +230,7 @@ impl Viewer {
             target,
             files,
             rights: Rights::default(),
+            secure: false,
             ctrl: false,
             rt: vifdesk_engine::runtime()?,
             phase: Phase::Connecting,
@@ -399,6 +402,7 @@ impl Viewer {
                 Msg::Event(Event::CursorPos { x, y }) => self.remote_pointer = Some((x, y)),
                 Msg::Event(Event::LocalControl(on)) => self.local = on,
                 Msg::Event(Event::Rights(r)) => self.permitted(r),
+                Msg::Event(Event::Secure(on)) => self.secure = on,
                 Msg::Event(Event::Notice(t)) => self.tell(t, false),
                 Msg::Event(Event::Offer(o)) => {
                     if let Some(s) = &self.session {
@@ -723,6 +727,13 @@ impl Viewer {
                     if ui.add_enabled_ui(may.keyboard, tasks).inner.clicked() {
                         for (scancode, down) in [(0x1D, true), (0x2A, true), (1, true), (1, false), (0x2A, false), (0x1D, false)] {
                             s.send(ClientMsg::Key { scancode, down });
+                        }
+                    }
+                    if self.secure {
+                        let tip = "Ouvre l'écran de sécurité de Windows sur l'autre poste, par exemple pour ouvrir une session";
+                        let attention = |ui: &mut egui::Ui| theme::tool(ui, icon::KEY, "Ctrl+Alt+Suppr", false, false, tip);
+                        if ui.add_enabled_ui(may.keyboard, attention).inner.clicked() {
+                            s.send(ClientMsg::SecureAttention);
                         }
                     }
                     if theme::tool(ui, icon::GAUGE, "Mesures", false, self.show_stats, "Images par seconde, débit et délai").clicked() {

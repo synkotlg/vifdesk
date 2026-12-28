@@ -669,6 +669,8 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
                     log::info!("session {session} : demande l'écran");
                     (shared.events)(HostEvent::Control { session });
                 }
+                // Jamais annoncé : ce poste ne sait pas encore le faire.
+                ClientMsg::SecureAttention => {}
                 // Sans contrôle possible sur ce poste, l'invité peut encore regarder.
                 m if may.mouse || may.keyboard => drop(input.send(Action::Client(m))),
                 _ => {}

@@ -41,7 +41,14 @@ Outils : `xvfb openbox xterm xdotool xclip imagemagick`.
    dans `/dev/shm`, sur `10 3 0.3 500 100 500` et `3 30 2 25 100 25` (le dernier nombre est le débit d'envoi du client).
    Dans les vraies fenêtres : Ctrl+V, « Récupérer », annulation (plus rien chez l'hôte), `lien` arrêté puis relancé en plein envoi
    (reconnexion seule, reprise au même point), et une vidéo (`mire`) pendant un envoi et une récupération.
-8. Arrêter chaque processus lancé par son numéro, jamais par son nom.
+8. Autorisations : `sonde hote` lit `droits SESSION ecran souris clavier dessin presse-papiers fichiers son` (seuls permis), `sonde
+   fichiers` ouvre une session sans écran, `controle` le demande. Fenêtre réservée à la personne sur place : `sonde client` clique
+   sur un bouton de l'accueil de l'hôte (`move`, `down`, `up`), rien ne doit changer ; `xdotool` au même endroit doit agir.
+9. Son : PulseAudio à part (`PULSE_RUNTIME_PATH`) avec deux `module-null-sink`, `hote` par défaut et `client`. Hôte avec
+   `VIFDESK_SON_LOCAL=1`, client avec `PULSE_SINK=client`, `paplay -d hote`, puis comparer `hote.monitor` et `client.monitor`
+   par `parec`. Garder un `parec` ouvert sur `client.monitor` dès le début : une fausse carte endormie met jusqu'à 2 s à
+   réagir. Aucun sur `hote.monitor` en mesurant le silence, il ferait travailler l'hôte. Attendu : aucun trou, moins de 100 ms.
+10. Arrêter chaque processus lancé par son numéro, jamais par son nom.
 
 Changement de version : ouvrir deux accueils avec le même `VIFDESK_DIR`, fermer le premier, puis vérifier par une vraie
 connexion que le second répond.

@@ -249,6 +249,8 @@ pub enum Event {
     LocalControl(bool),
     /// Ce que l'hôte permet, au début puis à chaque changement.
     Rights(Rights),
+    /// L'hôte sait montrer l'écran de connexion et transmettre Ctrl+Alt+Suppr.
+    Secure(bool),
     Notice(String),
     /// Fichiers copiés sur l'hôte, à demander par [`Session::pull`]. `None` : ils n'y sont plus.
     Offer(Option<Offer>),
@@ -583,6 +585,7 @@ async fn run(
                     share.clipboard.store(r.clipboard, Ordering::Relaxed);
                     events(Event::Rights(r));
                 }
+                HostMsg::Secure(on) => events(Event::Secure(on)),
                 HostMsg::Notice(t) => events(Event::Notice(t.chars().filter(|c| !c.is_control()).take(300).collect())),
             }
         }

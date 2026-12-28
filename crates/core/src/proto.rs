@@ -197,6 +197,8 @@ pub enum ClientMsg {
     ClearDrawing,
     /// Une session de fichiers devient une session de contrôle.
     Control,
+    /// Ctrl+Alt+Suppr, que Windows refuse aux touches simulées. Seulement après [`HostMsg::Secure`].
+    SecureAttention,
 }
 
 /// Points acceptés dans un message `Draw` ; le reste est ignoré.
@@ -264,6 +266,8 @@ pub enum HostMsg {
     Files(Option<Offer>),
     /// Ce que l'hôte permet, au début puis à chaque changement.
     Rights(Rights),
+    /// L'hôte sait aussi montrer l'écran de connexion et transmettre Ctrl+Alt+Suppr.
+    Secure(bool),
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 # Vifdesk
 
-Contrôle à distance (écran, souris, clavier, presse-papiers, fichiers) en Rust, pour Windows et Linux X11.
+Contrôle à distance (écran, son, souris, clavier, presse-papiers, fichiers) en Rust, pour Windows et Linux X11.
 Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk.
 
 ## Règles du projet
@@ -15,8 +15,10 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - `crates/core` : codec d'écran, protocole, authentification, QUIC. Aucun appel système.
   `congestion.rs` : contrôle de congestion, fondé sur l'allongement du trajet et non sur les pertes.
   `rescue.rs` : morceaux de secours (Reed-Solomon) envoyés en datagrammes, pour les images et les commandes du client.
+  `sound.rs` : tranches Opus, reprise de l'ordre et réserve contre la gigue. Pur, essayé sur un réseau imaginaire.
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
   `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
+  `sound.rs` : écoute de ce que joue le poste et lecture (WASAPI, PulseAudio). `guard.rs` : fenêtre qui ignore l'invité.
   `files.rs` : dossier de réception, choix de fichiers, espace libre. `clipboard.rs` : texte ou fichiers copiés.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
   `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut. `stun.rs` : adresse
@@ -24,9 +26,10 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `door.rs` : codes d'invitation, connexion directe sans rien ouvrir sur la box (les deux postes s'écrivent en même temps).
   `directory.rs` : annuaire public (DHT de BitTorrent), pour entrer par Internet avec le seul identifiant.
   `files.rs` : envoi et réception de fichiers, reprise après coupure. `clip.rs` : surveillance du presse-papiers.
+  `sound.rs` : threads du son, d'un côté et de l'autre.
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
-  `transfers.rs` : cartes des échanges de fichiers dans la visionneuse.
+  `transfers.rs` : cartes des échanges de fichiers dans la visionneuse. `rights.rs` : boutons d'autorisation.
   `theme.rs` : couleurs, polices, icônes et composants. `home.rs` et `viewer.rs` n'utilisent que ces composants,
   sans couleur ni taille de bouton en dur.
 - `scripts/polices.sh` : refait les polices réduites de `crates/app/assets/polices` (voir son `LISEZMOI.md`).
@@ -110,11 +113,20 @@ pour mesurer ce qu'il apporte.
 - Zones défilantes : `theme::scroll()`. La barre d'egui 0.38 redessine sans fin dès que le contenu dépasse (mesuré : 2,5 cœurs).
 - Deux Vifdesk ouverts (changement de version) : un seul partage. L'autre attend le verrou `host.lock` et prend le
   relais (`Home::wait_turn`), sinon il montrerait une adresse où plus personne ne répond.
+- Autorisations (`Rights`) : appliquées par l'hôte seul, par `Permit::now()`. Le client ne fait que griser ses outils. Toute
+  nouvelle action du client doit y passer. Session de fichiers (`Purpose::Files`) : `Control::start` n'est pas appelé, donc ni
+  capture, ni injection, ni son.
+- L'invité tient la souris du poste : sans `guard.rs`, il cliquait lui-même sur les boutons d'autorisation. Toute fenêtre qui
+  engage l'hôte s'ouvre avec `local_only`. Sous Windows, le tri se fait à la réception du message (`GetMessageExtraInfo`) et non
+  avant l'envoi : la fenêtre pourrait passer au premier plan entre les deux.
+- Datagrammes : le dernier octet dit s'il s'agit d'un secours ou du son.
+- Son : jamais renvoyé, jamais mis en file. Sur un même poste, il tournerait en rond : `ourselves` le coupe, sauf avec
+  `VIFDESK_SON_LOCAL=1` pour les essais. PulseAudio envoie sans cesse, même en silence : d'où les morceaux de 200 ms.
 - Tout paquet venu du réseau est hostile : le décodeur et le protocole bornent chaque taille.
 - Toute modification du format des messages impose d'augmenter `VERSION` dans `proto.rs`.
 
 ## Limites assumées
 
 Un programme du poste contrôlé qui simule des clics (AutoHotkey) compte comme la personne sur place.
-IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de son ni d'image dans le presse-papiers. Sous
+IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de micro, pas d'image dans le presse-papiers. Sous
 Windows, l'écran UAC et l'écran de connexion demanderaient un service système.

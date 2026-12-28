@@ -1,6 +1,6 @@
 # Vifdesk
 
-Voir et contrôler un autre ordinateur : écran, souris, clavier, presse-papiers et fichiers. Écrit en Rust, pour
+Voir, entendre et contrôler un autre ordinateur : écran, son, souris, clavier, presse-papiers et fichiers. Écrit en Rust, pour
 Windows et Linux (X11). Un seul exécutable, sans compte.
 
 Vifdesk vise le même usage qu'AnyDesk, avec son propre code, son propre protocole et sa propre interface.
@@ -21,13 +21,24 @@ bascule en plein écran ; sous Windows, `Alt+Tab` et la touche Windows partent a
 **La personne sur place passe en premier.** Dès qu'elle bouge sa souris ou touche son clavier, l'autre perd
 la main, et la retrouve 3 secondes après son dernier geste. Un message le lui indique.
 
+**Choisir ce que l'autre peut faire** : pendant une connexion, l'accueil du poste contrôlé montre un bouton par
+autorisation : Écran, Souris, Clavier, Dessin, Presse-papiers, Fichiers, Son. Un clic la retire ou la rend, tout de suite, même en
+plein envoi. « Réglages » dit lesquelles donner au début de chaque connexion. Seule la personne devant ce poste peut
+s'en servir : la fenêtre d'accueil ignore les clics et les touches de celui qui contrôle.
+
+**Le son** du poste contrôlé s'entend sur l'autre. Le haut-parleur de la barre d'outils le coupe chez soi.
+
 Dans une petite fenêtre, la barre ne garde que ses icônes ; laisser la souris dessus affiche leur nom.
 
 **Dessiner sur l'écran distant** : « Crayon », « Gomme » et « Tout effacer » dans la barre d'outils. Le dessin
 se voit des deux côtés et ne gêne pas les clics. Recliquer sur l'outil rend la souris. Le dessin disparaît
 aussi à la fin de la session.
 
-**Envoyer des fichiers ou des dossiers**, sans limite de taille :
+**Échanger des fichiers sans voir ni contrôler l'écran** : saisir l'identifiant puis cliquer sur « Fichiers seulement », ou
+sur l'icône de fichiers d'un poste récent. Glisser les fichiers dans la fenêtre, les coller avec `Ctrl+V` ou cliquer sur
+« Choisir des fichiers ». « Voir son écran » passe au contrôle, si l'autre poste le permet.
+
+**Envoyer des fichiers ou des dossiers pendant le contrôle**, sans limite de taille :
 
 - les copier (`Ctrl+C`) sur son poste, puis `Ctrl+V` dans le dossier voulu de l'écran distant ;
 - ou les faire glisser dans la fenêtre de contrôle ;
@@ -113,7 +124,8 @@ qui ne voient que cette adresse. Cela n'arrive que si la case est cochée, ou qu
   renvoi. C'est ce renvoi qui figeait l'image par à-coups.
 - Quand le débit ou le processeur ne suit pas, la vidéo passe en demi-définition au lieu de sauter des images. Le
   texte et l'image à l'arrêt restent exacts.
-- Aucune activité quand rien ne bouge.
+- Le son part par tranches de 20 ms compressées par Opus, sans jamais attendre un paquet perdu.
+- Aucune activité quand rien ne bouge ni ne joue.
 
 Mesures, hôte et client sur la même machine virtuelle Linux (4 coeurs à 2,1 GHz, sans carte graphique) :
 
@@ -161,6 +173,10 @@ Sous Windows Server 2025 virtualisé, les deux postes sur la même machine et so
 récupéré en 8,4 s (128 Mo/s). Pendant une récupération à travers une fibre simulée à 100 Mb/s, une vidéo y garde
 56 images par seconde, avec 80 ms de délai.
 
+Son, entre deux cartes son virtuelles sous Linux : 84 ms de retard sur la même machine, 132 à 162 ms à travers une liaison
+simulée de 40 ms avec 30 ms de gigue et 8 % de pertes, sans trou sur 8 secondes de musique. Il prend 4 à 5 % d'un
+coeur chez l'hôte et 3 % chez l'autre ; 0,2 % en silence.
+
 En pratique, c'est l'envoi de la connexion Internet, ou un disque lent, qui fixe la vitesse. Pendant un transfert sur
 la fibre simulée, une vidéo garde 57 images par seconde ou plus ; son délai passe de 36 à 57 ms en récupération.
 
@@ -169,7 +185,9 @@ la fibre simulée, une vidéo garde 57 images par seconde ou plus ; son délai p
 - Chiffrement TLS 1.3 de bout en bout (QUIC), y compris à travers le serveur.
 - Le mot de passe n'est jamais envoyé : il est vérifié par SPAKE2, lié à la connexion chiffrée. Un
   intermédiaire est détecté. Les essais sont limités par adresse.
-- Qui contrôle le poste peut y envoyer des fichiers, et récupérer ceux qui y sont copiés. Les noms reçus sont vérifiés :
+- Les autorisations sont appliquées par le poste contrôlé, pas par l'autre. Qui tient à la fois sa souris et son clavier peut
+  toutefois faire beaucoup : retirer l'une des deux à une personne en qui on n'a pas confiance.
+- Qui a l'autorisation « Fichiers » peut en envoyer, et récupérer ceux qui sont copiés sur le poste. Les noms reçus sont vérifiés :
   rien ne s'écrit hors de Téléchargements.
 - Accès par Internet : qui connaît l'identifiant peut trouver l'adresse Internet du poste dans l'annuaire, ou y déposer une
   fausse adresse pour empêcher la connexion. Cela ne donne ni le mot de passe, ni l'accès. L'annuaire n'est utilisé que si la
@@ -186,18 +204,19 @@ Ce code n'a pas fait l'objet d'un audit de sécurité externe.
   contrôlables. Pour piloter une application lancée en administrateur, lancer aussi Vifdesk en administrateur.
 - L'affichage demande OpenGL 3.1, présent sur tout PC doté de son pilote graphique. Sans lui (machine
   virtuelle, bureau à distance), `vifdesk host` reste utilisable pour être contrôlé.
-- Pas de son, de macOS ni de Wayland.
+- Pas de macOS ni de Wayland. Le micro n'est pas transmis.
+- La fenêtre d'accueil de Vifdesk ne se règle pas à distance, même sur ses propres postes.
 - Une image copiée (sans fichier) ne passe pas par le presse-papiers.
 - IPv4 et UDP seulement : un réseau qui bloque l'UDP empêche la connexion.
 
 ## Compiler
 
-Rust 1.95 ou plus récent, et NASM pour un encodage vidéo rapide.
+Rust 1.95 ou plus récent, CMake, et NASM pour un encodage vidéo rapide.
 
     cargo build --release
 
-Sous Debian ou Ubuntu : `apt install build-essential nasm`. L'exécutable est dans `target/release`.
+Sous Debian ou Ubuntu : `apt install build-essential cmake nasm`. L'exécutable est dans `target/release`.
 Pour produire la version Windows depuis Linux, voir `.claude/skills/version-windows/SKILL.md`.
 
-Licence MIT. Les polices Figtree et JetBrains Mono (SIL Open Font License) et les icônes Lucide (ISC) sont incluses
+Licence MIT. Les polices Figtree et JetBrains Mono (SIL Open Font License), les icônes Lucide (ISC) et le codec Opus (BSD) sont inclus
 dans l'exécutable ; `vifdesk licences` affiche leurs licences.

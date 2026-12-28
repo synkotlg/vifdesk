@@ -596,7 +596,10 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
     {
         // Sous Windows, l'agent de l'accès complet peut mettre un instant à répondre.
         let ctl = ctl.clone();
-        tokio::task::spawn_blocking(move || platform::agent::present().then(|| ctl.send(HostMsg::Secure(true))));
+        tokio::task::spawn_blocking(move || {
+            let _ = ctl.send(HostMsg::Cards(platform::network_cards()));
+            platform::agent::present().then(|| ctl.send(HostMsg::Secure(true)))
+        });
     }
 
     let copied = Copied::default();

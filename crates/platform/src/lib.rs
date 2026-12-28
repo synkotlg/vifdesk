@@ -4,7 +4,7 @@ use anyhow::Result;
 use std::collections::BTreeSet;
 use std::time::Duration;
 use vifdesk_core::codec::{FrameRef, Rect};
-use vifdesk_core::proto::{CursorShape, MouseButton};
+use vifdesk_core::proto::{Card, CursorShape, MouseButton, MAX_CARDS};
 
 #[cfg(target_os = "linux")]
 #[path = "x11/mod.rs"]
@@ -155,6 +155,14 @@ pub fn alert(text: &str) {
 
 pub fn hostname() -> String {
     imp::hostname().filter(|h| !h.is_empty()).unwrap_or_else(|| "Poste sans nom".into())
+}
+
+/// Adresses des cartes réseau en service, celles qui mènent à Internet d'abord.
+pub fn network_cards() -> Vec<Card> {
+    let mut all = imp::network_cards().inspect_err(|e| log::info!("cartes réseau : {e:#}")).unwrap_or_default();
+    all.retain(|c| *c != [0; 6]);
+    all.truncate(MAX_CARDS);
+    all
 }
 
 /// Capture d'un écran. À créer et utiliser depuis un seul thread.

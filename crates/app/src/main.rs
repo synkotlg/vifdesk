@@ -14,6 +14,7 @@ mod viewer;
 use anyhow::{bail, ensure, Context, Result};
 use std::io::BufRead;
 use std::time::Duration;
+use vifdesk_engine::client::Target;
 use vifdesk_engine::config::Config;
 use vifdesk_engine::directory::Listing;
 use vifdesk_engine::door::Invite;
@@ -102,16 +103,18 @@ fn run(args: &[&str]) -> Result<()> {
         }
         ["service", what @ ..] => full::command(what),
         ["view", target @ ..] if !target.is_empty() => {
-            let target = target.join(" ").parse()?;
+            let target: Target = target.join(" ").parse()?;
+            let name = Config::load()?.title(&target.to_string());
             shell::run(
-                shell::WindowSpec { title: format!("{target} - Vifdesk"), size: (1280.0, 760.0), min: (480.0, 320.0), local_only: false, minimized: false },
+                shell::WindowSpec { title: format!("{name} - Vifdesk"), size: (1280.0, 760.0), min: (480.0, 320.0), local_only: false, minimized: false },
                 viewer::Viewer::new(target, false)?,
             )
         }
         ["files", target @ ..] if !target.is_empty() => {
-            let target = target.join(" ").parse()?;
+            let target: Target = target.join(" ").parse()?;
+            let name = Config::load()?.title(&target.to_string());
             shell::run(
-                shell::WindowSpec { title: format!("Fichiers, {target} - Vifdesk"), size: (560.0, 600.0), min: (440.0, 420.0), local_only: false, minimized: false },
+                shell::WindowSpec { title: format!("Fichiers, {name} - Vifdesk"), size: (560.0, 600.0), min: (440.0, 420.0), local_only: false, minimized: false },
                 viewer::Viewer::new(target, true)?,
             )
         }

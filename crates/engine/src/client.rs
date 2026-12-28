@@ -17,8 +17,8 @@ use vifdesk_core::auth::{self, Credential, LoginError, Secret};
 use vifdesk_core::codec::{Decoder, Rect};
 use vifdesk_core::picture::Picture;
 use vifdesk_core::proto::{
-    self, ClientMsg, CursorShape, DeskId, DisplayInfo, FileAsk, HostMsg, Offer, Purpose, Rights, HOST_PORT, MAX_CLIPBOARD, MAX_CONTROL_MSG,
-    MAX_VIDEO_MSG,
+    self, Card, ClientMsg, CursorShape, DeskId, DisplayInfo, FileAsk, HostMsg, Offer, Purpose, Rights, HOST_PORT, MAX_CARDS,
+    MAX_CLIPBOARD, MAX_CONTROL_MSG, MAX_VIDEO_MSG,
 };
 use vifdesk_core::quic::{self, Bound};
 use vifdesk_core::quinn::{Connection, RecvStream, SendStream};
@@ -253,6 +253,8 @@ pub enum Event {
     Rights(Rights),
     /// L'hôte sait montrer l'écran de connexion et transmettre Ctrl+Alt+Suppr.
     Secure(bool),
+    /// Cartes réseau de l'hôte, pour le rallumer plus tard par [`discovery::wake`].
+    Cards(Vec<Card>),
     Notice(String),
     /// Fichiers copiés sur l'hôte, à demander par [`Session::pull`]. `None` : ils n'y sont plus.
     Offer(Option<Offer>),
@@ -641,6 +643,10 @@ async fn run(
                     events(Event::Rights(r));
                 }
                 HostMsg::Secure(on) => events(Event::Secure(on)),
+                HostMsg::Cards(mut c) => {
+                    c.truncate(MAX_CARDS);
+                    events(Event::Cards(c));
+                }
                 HostMsg::Notice(t) => events(Event::Notice(t.chars().filter(|c| !c.is_control()).take(300).collect())),
             }
         }

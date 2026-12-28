@@ -133,6 +133,8 @@ struct Rates {
 
 pub struct Viewer {
     target: Target,
+    /// Nom du poste dans les titres.
+    title: String,
     /// Échange de fichiers seulement, sans voir l'écran.
     files: bool,
     /// Ce que permet l'autre poste.
@@ -231,6 +233,7 @@ impl Viewer {
             me: Me { id: cfg.id, peers: Some(cfg.peers()) },
             far: false,
             relay: RelayConfig { host: cfg.relay.clone(), key: cfg.relay_key.clone() },
+            title: cfg.title(&target.to_string()),
             target,
             files,
             rights: Rights::default(),
@@ -410,6 +413,12 @@ impl Viewer {
                 Msg::Event(Event::LocalControl(on)) => self.local = on,
                 Msg::Event(Event::Rights(r)) => self.permitted(r),
                 Msg::Event(Event::Secure(on)) => self.secure = on,
+                Msg::Event(Event::Cards(cards)) => {
+                    let target = self.target.to_string();
+                    if let Err(e) = Config::update(|c| c.remember_cards(&target, &cards)) {
+                        log::warn!("cartes réseau non enregistrées : {e:#}");
+                    }
+                }
                 Msg::Event(Event::Notice(t)) => self.tell(t, false),
                 Msg::Event(Event::Offer(o)) => {
                     if let Some(s) = &self.session {
@@ -552,7 +561,7 @@ impl Viewer {
 
     fn dialog(&mut self, ui: &mut egui::Ui) {
         let mut connect = false;
-        let title = self.target.to_string();
+        let title = self.title.clone();
         egui::Area::new(egui::Id::unique("dialogue")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
             theme::floating(theme::LINE).inner_margin(28).show(ui, |ui| {
                 ui.set_width(340.0);
@@ -784,7 +793,7 @@ impl Viewer {
                         self.files = false;
                         s.take_control();
                         s.send(ClientMsg::Settings(self.settings));
-                        win.set_title(&format!("{} - Vifdesk", self.target));
+                        win.set_title(&format!("{} - Vifdesk", self.title));
                         win.set_min_inner_size(Some(winit::dpi::LogicalSize::new(480.0, 320.0)));
                         let _ = win.request_inner_size(winit::dpi::LogicalSize::new(1280.0, 760.0));
                         self.bar_until = Instant::now() + Duration::from_secs(4);

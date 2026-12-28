@@ -8,7 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 use vifdesk_core::codec::{FrameRef, Rect};
-use vifdesk_core::proto::{CursorShape, MouseButton};
+use vifdesk_core::proto::{Card, CursorShape, MouseButton};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::{self, ConnectionExt as _};
@@ -35,6 +35,20 @@ pub fn hostname() -> Option<String> {
     let ok = unsafe { libc::gethostname(b.as_mut_ptr().cast(), b.len()) } == 0;
     let end = b.iter().position(|c| *c == 0)?;
     ok.then(|| String::from_utf8_lossy(&b[..end]).into_owned())
+}
+
+pub fn network_cards() -> Result<Vec<Card>> {
+    let mut out = Vec::new();
+    for dir in std::fs::read_dir("/sys/class/net")?.flatten().map(|e| e.path()) {
+        let read = |f| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+        // Une carte virtuelle n'a pas d'appareil.
+        if !dir.join("device").exists() || read("operstate").trim() == "down" {
+            continue;
+        }
+        let bytes: Vec<u8> = read("address").trim().split(':').filter_map(|b| u8::from_str_radix(b, 16).ok()).collect();
+        out.extend(Card::try_from(bytes));
+    }
+    Ok(out)
 }
 
 pub fn displays() -> Result<Vec<Display>> {

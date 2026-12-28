@@ -209,6 +209,10 @@ pub enum ClientMsg {
 
 /// Désigne tous les écrans à la fois.
 pub const ALL_DISPLAYS: u8 = u8::MAX;
+/// Adresse matérielle (MAC) d'une carte réseau.
+pub type Card = [u8; 6];
+/// Cartes annoncées et retenues.
+pub const MAX_CARDS: usize = 4;
 /// Points acceptés dans un message `Draw` ; le reste est ignoré.
 pub const MAX_POINTS: usize = 512;
 /// Couleur du crayon : rouge, vert, bleu.
@@ -279,6 +283,8 @@ pub enum HostMsg {
     Secure(bool),
     /// Une image vient d'être copiée sur l'hôte, à demander par [`FileAsk::PullImage`].
     Image(u32),
+    /// Adresses des cartes réseau de l'hôte, qui permettent de le rallumer depuis le même réseau.
+    Cards(Vec<Card>),
 }
 
 // ---------------------------------------------------------------------------------------------

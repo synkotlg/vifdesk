@@ -4,10 +4,12 @@ use anyhow::Result;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use vifdesk_core::proto::{DeskId, DISCOVERY_PORT};
+use vifdesk_core::proto::{Card, DeskId, DISCOVERY_PORT};
 
 const ASK: &[u8; 4] = b"VFD?";
 const ANSWER: &[u8; 4] = b"VFD!";
+/// Port habituel de ce signal ; aucun programme n'y écoute.
+const WAKE_PORT: u16 = 9;
 
 fn message(kind: &[u8; 4], id: DeskId) -> Vec<u8> {
     [&kind[..], id.to_string().as_bytes()].concat()
@@ -35,6 +37,31 @@ pub async fn answer(id: DeskId, port: u16) -> Result<()> {
             let _ = s.send_to(&reply, from).await;
         }
     }
+}
+
+/// Paquet qui rallume un poste : la carte réseau, encore alimentée, guette sa propre adresse répétée seize fois.
+fn magic(card: &Card) -> Vec<u8> {
+    [&[0xFF; 6][..], &card.repeat(16)].concat()
+}
+
+/// Demande aux postes qui portent ces cartes de s'allumer. Le signal ne sort pas du réseau local. Rend le nombre d'envois.
+pub async fn wake(cards: &[Card]) -> usize {
+    let mut sent = 0;
+    for i in if_addrs::get_if_addrs().unwrap_or_default() {
+        let if_addrs::IfAddr::V4(v) = i.addr else { continue };
+        if v.ip.is_loopback() {
+            continue;
+        }
+        // Une prise par carte : sinon, le système n'emploie que celle qui mène à Internet.
+        let Ok(s) = UdpSocket::bind((v.ip, 0)).await else { continue };
+        let _ = s.set_broadcast(true);
+        for card in cards {
+            for to in [Some(Ipv4Addr::BROADCAST), v.broadcast].into_iter().flatten() {
+                sent += s.send_to(&magic(card), (to, WAKE_PORT)).await.is_ok() as usize;
+            }
+        }
+    }
+    sent
 }
 
 /// Cherche l'hôte pendant une seconde au plus.
@@ -84,4 +111,17 @@ pub fn local_addrs(port: u16) -> Vec<SocketAddr> {
         })
         .take(8)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_d_allumage() {
+        let m = magic(&[1, 2, 3, 4, 5, 6]);
+        assert_eq!(m.len(), 102);
+        assert_eq!(m[..12], [255, 255, 255, 255, 255, 255, 1, 2, 3, 4, 5, 6]);
+        assert!(m[6..].chunks(6).all(|c| c == [1, 2, 3, 4, 5, 6]));
+    }
 }

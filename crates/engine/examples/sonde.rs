@@ -8,6 +8,7 @@
 //!   sonde ecoute [secondes]      analyse ce que joue ce poste
 //!   sonde copie LARGEUR HAUTEUR  copie une image d'essai et la garde dans le presse-papiers jusqu'à la fin de l'entrée
 //!   sonde colle                  décrit ce que contient le presse-papiers
+//!   sonde cartes                 cartes réseau de ce poste, sans leurs adresses
 //!   sonde parefeu                dit si le pare-feu Windows refuse les connexions vers ce programme
 //!
 //! L'hôte lit sur son entrée standard un code à laisser entrer, ou « droits SESSION ecran souris clavier... », seuls permis.
@@ -107,6 +108,11 @@ fn main() -> Result<()> {
             let t = Instant::now();
             let i = Clipboard::new()?.read();
             println!("collé : {} en {:.0?}", describe(&i), t.elapsed());
+            Ok(())
+        }
+        "cartes" => {
+            let c = vifdesk_engine::platform::network_cards();
+            println!("{} cartes réseau, fabricants {:02x?}", c.len(), c.iter().map(|c| &c[..3]).collect::<Vec<_>>());
             Ok(())
         }
         "parefeu" => {
@@ -279,6 +285,7 @@ fn wait_frame(rx: &std::sync::mpsc::Receiver<Event>, max: Duration) -> Result<bo
                 let list: Vec<_> = list.iter().map(|d| format!("{} {}x{}", d.name, d.width, d.height)).collect();
                 println!("écrans : {}, montre {current}, ensemble {all:?}", list.join(", "));
             }
+            Ok(Event::Cards(c)) => println!("cartes réseau : {}", c.len()),
             Ok(Event::Secure(on)) => println!("accès complet : {on}"),
             Ok(Event::Offer(o)) => println!("copiés sur l'hôte : {o:?}"),
             Ok(Event::LocalControl(on)) => println!("main {}", if on { "prise sur place" } else { "rendue" }),

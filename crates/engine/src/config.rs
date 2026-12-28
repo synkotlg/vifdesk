@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use vifdesk_core::auth::Secret;
-use vifdesk_core::proto::{DeskId, Rights, HOST_PORT};
+use vifdesk_core::proto::{Card, DeskId, Rights, HOST_PORT};
 use vifdesk_core::quic::Identity;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -56,12 +56,24 @@ struct StoredSecret {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Recent {
     pub target: String,
+    /// Nom que se donne le poste.
     pub name: String,
+    /// Nom choisi ici, s'il y en a un.
+    #[serde(default)]
+    pub label: String,
+    /// De quoi le rallumer depuis le même réseau.
+    #[serde(default)]
+    pub cards: Vec<Card>,
     #[serde(default)]
     secret: Option<StoredSecret>,
 }
 
 impl Recent {
+    /// Nom à montrer.
+    pub fn shown(&self) -> &str {
+        if self.label.is_empty() { &self.name } else { &self.label }
+    }
+
     /// Accès mémorisé à la demande de l'utilisateur.
     pub fn secret(&self) -> Option<Secret> {
         self.secret.as_ref().map(|s| Secret { salt: s.salt, key: s.key })
@@ -198,9 +210,11 @@ impl Config {
     pub fn remember(&mut self, target: &str, name: &str, secret: Option<&Secret>) {
         let secret = secret.map(|s| StoredSecret { salt: s.salt, key: s.key });
         // Une nouvelle invitation du même poste remplace l'ancienne, qui ne mène plus nulle part.
-        let again = |r: &Recent| looks_like_code(target) && looks_like_code(&r.target) && r.name == name;
-        self.recent.retain(|r| r.target != target && !again(r));
-        self.recent.insert(0, Recent { target: target.into(), name: name.into(), secret });
+        let again = |r: &Recent| r.target == target || looks_like_code(target) && looks_like_code(&r.target) && r.name == name;
+        let old = self.recent.iter().find(|r| again(r));
+        let (label, cards) = old.map(|r| (r.label.clone(), r.cards.clone())).unwrap_or_default();
+        self.recent.retain(|r| !again(r));
+        self.recent.insert(0, Recent { target: target.into(), name: name.into(), label, cards, secret });
         self.recent.truncate(12);
     }
 
@@ -209,6 +223,23 @@ impl Config {
         self.guests.retain(|g| *g != at);
         self.guests.insert(0, at);
         self.guests.truncate(MAX_GUESTS);
+    }
+
+    /// Donne un nom à un poste récent. Vide, ou identique au sien : il reprend le sien.
+    pub fn rename(&mut self, target: &str, label: &str) {
+        for r in self.recent.iter_mut().filter(|r| r.target == target) {
+            let label: String = label.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+            r.label = if label == r.name { String::new() } else { label };
+        }
+    }
+
+    pub fn remember_cards(&mut self, target: &str, cards: &[Card]) {
+        self.recent.iter_mut().filter(|r| r.target == target).for_each(|r| r.cards = cards.to_vec());
+    }
+
+    /// Nom donné ici à un poste, ou à défaut ce qui sert à le joindre.
+    pub fn title(&self, target: &str) -> String {
+        self.recent(target).map(|r| &r.label).filter(|l| !l.is_empty()).map_or(target, |l| l).to_owned()
     }
 
     pub fn forget(&mut self, target: &str) {
@@ -270,8 +301,16 @@ mod tests {
         c.set_password(Some("un mot de passe"));
         c.remember("123 456 789", "salon", c.password().as_ref());
         c.remember("10.0.0.2", "bureau", None);
+        // Un nom choisi survit aux connexions suivantes.
+        c.rename("10.0.0.2", " PC de Léa\n ");
+        c.remember_cards("10.0.0.2", &[[1, 2, 3, 4, 5, 6]]);
+        c.remember("10.0.0.2", "bureau", None);
+        assert_eq!((c.title("10.0.0.2"), c.title("123 456 789")), ("PC de Léa".into(), "123 456 789".into()));
         c.save().unwrap();
         let d = Config::load_from(&dir).unwrap();
+        assert_eq!((d.recent[0].shown(), d.recent[0].cards.len()), ("PC de Léa", 1));
+        c.rename("10.0.0.2", "bureau");
+        assert_eq!((c.recent[0].shown(), c.recent[0].label.as_str()), ("bureau", ""));
         assert_eq!((c.id, &c.cert, &c.key), (d.id, &d.cert, &d.key));
         assert_eq!(d.recent[0].name, "bureau");
         assert_eq!(d.recent("123 456 789").unwrap().secret().unwrap().key, d.password().unwrap().key);

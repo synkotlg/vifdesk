@@ -54,6 +54,7 @@ pub mod icon {
     pub const SOUND: &str = "\u{e1ab}";
     pub const SILENT: &str = "\u{e1ac}";
     pub const HIDDEN: &str = "\u{e1dc}";
+    pub const POWER: &str = "\u{e140}";
 }
 
 fn bold() -> FontFamily {
@@ -406,7 +407,7 @@ mod tests {
             icon::COPY, icon::REFRESH, icon::SETTINGS, icon::PENCIL, icon::ERASER, icon::TRASH, icon::MONITOR, icon::MAXIMIZE,
             icon::MINIMIZE, icon::CLOSE, icon::GAUGE, icon::TASKS, icon::WARNING, icon::HAND, icon::ARROW, icon::CHECK,
             icon::GLOBE, icon::LEAVE, icon::KEY, icon::SERVER, icon::FILES, icon::UPLOAD, icon::DOWNLOAD, icon::FOLDER,
-            icon::MOUSE, icon::KEYBOARD, icon::CLIPBOARD, icon::SOUND, icon::SILENT, icon::HIDDEN,
+            icon::MOUSE, icon::KEYBOARD, icon::CLIPBOARD, icon::SOUND, icon::SILENT, icon::HIDDEN, icon::POWER,
         ] {
             assert!(has(icons(), i), "{i:?}");
         }

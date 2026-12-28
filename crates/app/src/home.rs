@@ -15,6 +15,7 @@ use vifdesk_engine::config::{Config, Recent};
 use vifdesk_engine::core::auth::{self, Secret};
 use vifdesk_engine::core::proto::Rights;
 use vifdesk_engine::directory::Listing;
+use vifdesk_engine::discovery;
 use vifdesk_engine::door::Invite;
 use vifdesk_engine::host::{Host, HostEvent};
 use vifdesk_engine::hosting::Hosting;
@@ -61,8 +62,22 @@ pub struct Home {
     /// Une autre session Windows est affichée : son agent partage le poste à notre place.
     away: bool,
     moves: Option<Receiver<bool>>,
+    /// Poste récent en cours de modification : comment le joindre, et son nom.
+    editing: Option<(String, String)>,
+    waking: Option<Waking>,
     logo: Option<egui::TextureHandle>,
 }
+
+/// Poste à qui l'on a demandé de s'allumer.
+struct Waking {
+    name: String,
+    /// `None` : son adresse ne permet pas de savoir s'il s'est allumé.
+    answer: Option<Receiver<bool>>,
+    awake: Option<bool>,
+}
+
+/// Temps laissé à un poste pour s'allumer.
+const BOOT: Duration = Duration::from_secs(150);
 
 /// Poste connecté à celui-ci.
 struct Guest {
@@ -113,6 +128,8 @@ impl Home {
             leaving: false,
             away: false,
             moves: None,
+            editing: None,
+            waking: None,
             logo: None,
         })
     }
@@ -185,6 +202,7 @@ impl Home {
     /// `verb` : `view` pour contrôler, `files` pour échanger des fichiers.
     fn connect(&mut self, target: &str, verb: &str) {
         self.error.clear();
+        self.waking = None;
         let run = target.parse::<Target>().and_then(|t| {
             let exe = std::env::current_exe()?;
             Ok(std::process::Command::new(exe).arg(verb).arg(t.to_string()).spawn()?)
@@ -193,6 +211,53 @@ impl Home {
             // Le processus est attendu à part, pour ne pas laisser de zombie sous Linux.
             Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
             Err(e) => self.error = format!("{e:#}"),
+        }
+    }
+
+    /// Rallume un poste du même réseau, puis guette sa réponse.
+    fn wake(&mut self, r: &Recent) {
+        let Some(waker) = self.waker.clone() else { return };
+        let (tx, rx) = channel();
+        let id = match r.target.parse() {
+            Ok(Target::Id(id)) => Some(id),
+            _ => None,
+        };
+        self.waking = Some(Waking { name: r.shown().into(), answer: id.map(|_| rx), awake: None });
+        let cards = r.cards.clone();
+        self.rt.spawn(async move {
+            let end = tokio::time::Instant::now() + BOOT;
+            let mut awake = false;
+            // Le signal n'a pas d'accusé de réception : il part plusieurs fois.
+            for n in 0.. {
+                if n < 5 {
+                    log::info!("signal d'allumage : {} envois", discovery::wake(&cards).await);
+                }
+                match id {
+                    Some(id) => awake = matches!(discovery::find(id).await, Ok(Some(_))),
+                    None => tokio::time::sleep(Duration::from_secs(1)).await,
+                }
+                if awake || tokio::time::Instant::now() > end || id.is_none() && n == 5 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let _ = tx.send(awake);
+            waker.wake();
+        });
+    }
+
+    fn waking(&mut self, ui: &mut egui::Ui) {
+        let Some(w) = &mut self.waking else { return };
+        if let Some(a) = w.answer.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            w.awake = Some(a);
+        }
+        let name = &w.name;
+        let help = "L'allumage ne marche que depuis le même réseau, sur un PC branché dont la carte réseau accepte le « Wake-on-LAN ».";
+        match (&w.answer, w.awake) {
+            (_, Some(true)) => theme::status(ui, theme::ACCENT, &format!("{name} est allumé.")),
+            (_, Some(false)) => theme::status(ui, theme::DANGER, &format!("{name} ne répond pas. {help}")),
+            (Some(_), None) => theme::status(ui, theme::MUTED, &format!("Signal d'allumage envoyé à {name}. Attente de sa réponse, deux minutes au plus.")),
+            (None, None) => theme::status(ui, theme::MUTED, &format!("Signal d'allumage envoyé à {name}. {help}")),
         }
     }
 
@@ -412,6 +477,7 @@ impl Home {
         if !self.error.is_empty() {
             theme::status(ui, theme::DANGER, &self.error);
         }
+        self.waking(ui);
         ui.add_space(6.0);
         if self.cfg.recent.is_empty() {
             ui.add_space((ui.available_height() / 2.0 - 60.0).max(0.0));
@@ -422,17 +488,25 @@ impl Home {
         } else {
             ui.label(theme::muted("Postes récents"));
         }
-        let mut forget: Option<Recent> = None;
+        let mut wake: Option<Recent> = None;
+        let (mut edit, mut done) = (None, None);
         theme::scroll().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             for r in &self.cfg.recent {
-                let line = theme::row(ui, icon::MONITOR, &r.name, &r.target, 86.0);
-                let place = egui::Rect::from_min_max(egui::pos2(line.rect.right() - 80.0, line.rect.top()), line.rect.max - egui::vec2(8.0, 0.0));
+                if let Some((_, name)) = self.editing.as_mut().filter(|e| e.0 == r.target) {
+                    done = edit_recent(ui, r, name);
+                    continue;
+                }
+                let room = if r.cards.is_empty() { 86.0 } else { 122.0 };
+                let line = theme::row(ui, icon::MONITOR, r.shown(), &r.target, room);
+                let place = egui::Rect::from_min_max(egui::pos2(line.rect.right() - room + 6.0, line.rect.top()), line.rect.max - egui::vec2(8.0, 0.0));
                 let layout = egui::Layout::right_to_left(egui::Align::Center);
                 let mut side = ui.new_child(egui::UiBuilder::new().id_salt(&r.target).max_rect(place).layout(layout));
                 side.spacing_mut().item_spacing.x = 2.0;
-                if theme::icon_button(&mut side, icon::CLOSE, "Oublier ce poste").clicked() {
-                    forget = Some(r.clone());
+                if theme::icon_button(&mut side, icon::PENCIL, "Renommer ou oublier ce poste").clicked() {
+                    edit = Some((r.target.clone(), r.shown().to_owned()));
+                } else if !r.cards.is_empty() && theme::icon_button(&mut side, icon::POWER, "Allumer ce poste, s'il est sur le même réseau que celui-ci").clicked() {
+                    wake = Some(r.clone());
                 } else if theme::icon_button(&mut side, icon::FILES, "Échanger des fichiers, sans son écran").clicked() {
                     go = Some((r.target.clone(), "files"));
                 } else if line.on_hover_text("Contrôler ce poste").clicked() {
@@ -440,8 +514,20 @@ impl Home {
                 }
             }
         });
-        if let Some(r) = forget {
-            self.save(|c| c.forget(&r.target));
+        if edit.is_some() {
+            self.editing = edit;
+        }
+        if let Some(r) = wake {
+            self.wake(&r);
+        }
+        if let (Some(e), Some((target, name))) = (done, &self.editing) {
+            let (target, name) = (target.clone(), name.clone());
+            self.editing = None;
+            match e {
+                Edit::Rename => drop(self.save(|c| c.rename(&target, &name))),
+                Edit::Forget => drop(self.save(|c| c.forget(&target))),
+                Edit::Nothing => {}
+            }
         }
         if let Some((t, verb)) = go {
             self.connect(&t, verb);
@@ -657,6 +743,38 @@ impl Home {
             self.settings = Some(f);
         }
     }
+}
+
+/// Ce qu'il faut faire d'un poste récent.
+enum Edit {
+    Rename,
+    Forget,
+    Nothing,
+}
+
+/// Ligne d'un poste récent en cours de modification.
+fn edit_recent(ui: &mut egui::Ui, r: &Recent, name: &mut String) -> Option<Edit> {
+    let mut done = None;
+    theme::card().fill(theme::FIELD).inner_margin(9).show(ui, |ui| {
+        let field = theme::field(ui, icon::PENCIL, f32::INFINITY, egui::TextEdit::singleline(name).hint_text(&r.name).char_limit(64));
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            done = Some(Edit::Rename);
+        } else if !field.lost_focus() && !field.has_focus() && ui.memory(|m| m.focused().is_none()) {
+            field.request_focus();
+        }
+        ui.horizontal(|ui| {
+            if theme::button(ui, icon::CHECK, "Enregistrer").clicked() {
+                done = Some(Edit::Rename);
+            }
+            if theme::danger(ui, icon::TRASH, "Oublier", true).on_hover_text("Retire ce poste de la liste, avec son mot de passe").clicked() {
+                done = Some(Edit::Forget);
+            }
+            if theme::icon_button(ui, icon::CLOSE, "Annuler").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                done = Some(Edit::Nothing);
+            }
+        });
+    });
+    done
 }
 
 impl View for Home {

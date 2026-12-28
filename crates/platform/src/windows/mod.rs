@@ -13,9 +13,9 @@ use anyhow::{bail, ensure, Context, Result};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
-use vifdesk_core::proto::{CursorShape, MouseButton};
+use vifdesk_core::proto::{Card, CursorShape, MouseButton};
 use windows::core::{Interface, BOOL};
-use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, E_ACCESSDENIED, HANDLE, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::NetworkManagement::WindowsFirewall::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
@@ -45,6 +45,40 @@ pub fn init() {
 
 pub fn hostname() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
+}
+
+pub fn network_cards() -> Result<Vec<Card>> {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::AF_INET;
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+    // Structures alignées sur 8 octets ; Windows conseille 15 Ko et donne la taille voulue s'il faut plus.
+    let mut buf: Vec<u64> = vec![0; 2048];
+    let mut tries = 0;
+    loop {
+        let mut len = (buf.len() * 8) as u32;
+        // SAFETY: `len` annonce la taille de `buf`.
+        let r = unsafe { GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(buf.as_mut_ptr().cast()), &mut len) };
+        match r {
+            0 => break,
+            r if r == ERROR_BUFFER_OVERFLOW.0 && tries < 3 => buf.resize(len as usize / 8 + 512, 0),
+            r => anyhow::bail!("liste des cartes réseau : erreur {r}"),
+        }
+        tries += 1;
+    }
+    let mut out = Vec::new();
+    let mut next = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    // SAFETY: liste chaînée écrite par Windows dans `buf`, finie par un pointeur nul.
+    while let Some(a) = unsafe { next.as_ref() } {
+        next = a.Next;
+        let real = matches!(a.IfType, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211) && a.OperStatus == IfOperStatusUp;
+        if real && a.PhysicalAddressLength == 6 {
+            let card: Card = a.PhysicalAddress[..6].try_into()?;
+            out.push((a.FirstGatewayAddress.is_null(), card));
+        }
+    }
+    out.sort_by_key(|c| c.0);
+    Ok(out.into_iter().map(|c| c.1).collect())
 }
 
 pub fn keep_awake(on: bool) {

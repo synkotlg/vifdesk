@@ -1,6 +1,7 @@
 //! Synchronisation du presse-papiers, identique des deux côtés. Le texte et les images partent d'eux-mêmes ; les fichiers
 //! sont seulement signalés, car leur contenu ne doit quitter un poste qu'à la demande.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -85,8 +86,10 @@ fn run(rx: Receiver<Order>, f: impl Fn(Item)) {
     if let Some(i) = clip.files() {
         f(i);
     }
-    // Dernier texte connu des deux côtés, et ce que nous venons d'écrire : ne pas renvoyer ce qu'on a reçu.
+    // Derniers texte et image connus des deux côtés, et ce que nous venons d'écrire : ne pas renvoyer ce qu'on a reçu. Entre
+    // deux Vifdesk d'un même poste, qui partagent ce presse-papiers, une image tournerait en rond.
     let mut last = String::new();
+    let mut seen = 0;
     let mut ours = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
@@ -94,6 +97,8 @@ fn run(rx: Receiver<Order>, f: impl Fn(Item)) {
                 if let Err(e) = clip.set(&item) {
                     log::warn!("écriture du presse-papiers : {e:#}");
                 }
+                last.clear();
+                seen = 0;
                 if let Item::Text(t) = &item {
                     last.clone_from(t);
                 }
@@ -108,11 +113,21 @@ fn run(rx: Receiver<Order>, f: impl Fn(Item)) {
                     Item::Text(t) if t.len() > MAX_CLIPBOARD => f(Item::Other),
                     Item::Text(t) => {
                         last.clone_from(&t);
+                        seen = 0;
                         f(Item::Text(t));
+                    }
+                    Item::Image(p) => {
+                        last.clear();
+                        let now = print(&p);
+                        if now != seen && !echo {
+                            f(Item::Image(p));
+                        }
+                        seen = now;
                     }
                     // Les mêmes fichiers copiés une seconde fois sont à nouveau à envoyer.
                     item if !echo => {
                         last.clear();
+                        seen = 0;
                         f(item);
                     }
                     _ => {}
@@ -121,6 +136,13 @@ fn run(rx: Receiver<Order>, f: impl Fn(Item)) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+/// Empreinte d'une image, jamais nulle.
+fn print(p: &Picture) -> u64 {
+    let mut h = DefaultHasher::new();
+    (p.width, p.height, &p.rgba).hash(&mut h);
+    h.finish().max(1)
 }
 
 /// Le système peut réécrire le chemin d'un dossier : seuls les noms des fichiers sont comparés.

@@ -76,3 +76,7 @@ s'ouvre, puis disparaît quand on décoche la case et à la fermeture. Avec une 
 Refaire aussi les cas sans réponse de la box : `miniupnpd` arrêté, règle `dnat` posée à la main, avec et sans
 détour depuis l'intérieur (`masquerade` de lan vers lan). Le serveur STUN se remplace par un petit script et
 `/etc/netns/NOM/hosts`. Attendu : `Open` avec le détour, `Unsure` sans, puis `Open` dès la première entrée de l'extérieur.
+
+Plusieurs écrans : `Xvfb :62 -noreset -screen 0 1600x600x24` (sans `-noreset`, le réglage s'oublie entre deux commandes), puis
+`xrandr --setmonitor gauche 800/210x600/160+0+0 screen` et `xrandr --setmonitor droite 800/210x600/160+800+0 none`. Attendu :
+« Écran 1 » et « Écran 2 » dans la barre d'outils, et la souris de l'hôte sur l'écran choisi.

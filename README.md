@@ -18,6 +18,9 @@ pare-feu : l'accepter en Privé et en Public, car Windows classe souvent une box
 Pendant le contrôle, amener la souris en haut de la fenêtre affiche la barre d'outils. `Ctrl+Alt+Entrée`
 bascule en plein écran ; sous Windows, `Alt+Tab` et la touche Windows partent alors vers le poste distant.
 
+**Plusieurs écrans** : si le poste contrôlé en a plusieurs, la barre d'outils montre « Écran 1 », « Écran 2 », etc. Un clic change
+celui qu'on voit et contrôle, un seul à la fois.
+
 **La personne sur place passe en premier.** Dès qu'elle bouge sa souris ou touche son clavier, l'autre perd
 la main, et la retrouve 3 secondes après son dernier geste. Un message le lui indique.
 

@@ -12,23 +12,23 @@ $echecs = @()
 function Verifier($ok, $quoi) {
     if ($ok) { "[ok]    $quoi" } else { "[ECHEC] $quoi"; $script:echecs += $quoi }
 }
-Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
-using System; using System.Drawing; using System.Drawing.Imaging; using System.IO; using System.Collections.Generic; using System.Runtime.InteropServices;
+Add-Type -AssemblyName System.Drawing
+Add-Type -ReferencedAssemblies System.Collections, System.Runtime.InteropServices -TypeDefinition @'
+using System; using System.IO; using System.Collections.Generic; using System.Runtime.InteropServices;
 public static class Vue {
-    // Enregistre l'image reçue en PNG et rend son nombre de couleurs, limité à 1000.
-    public static int Couleurs(string ppm, string png) {
+    public static int Largeur, Hauteur, Couleurs;
+    // Lit une image reçue : ses points en BGRA, ses dimensions et son nombre de couleurs, limité à 1000.
+    public static byte[] Lire(string ppm) {
         byte[] o = File.ReadAllBytes(ppm); int d = Array.IndexOf(o, (byte)10) + 1;
         string[] t = System.Text.Encoding.ASCII.GetString(o, 0, d).Split(' ');
-        int w = int.Parse(t[1]), h = int.Parse(t[2]); byte[] b = new byte[w * h * 4]; var vues = new HashSet<int>();
+        Largeur = int.Parse(t[1]); Hauteur = int.Parse(t[2]);
+        byte[] b = new byte[Largeur * Hauteur * 4]; var vues = new HashSet<int>();
         for (int i = 0, j = d; i < b.Length; i += 4, j += 3) {
             b[i] = o[j + 2]; b[i + 1] = o[j + 1]; b[i + 2] = o[j]; b[i + 3] = 255;
             if (vues.Count < 1000) vues.Add(o[j] << 16 | o[j + 1] << 8 | o[j + 2]);
         }
-        using (var m = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
-            var l = m.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, m.PixelFormat);
-            Marshal.Copy(b, 0, l.Scan0, b.Length); m.UnlockBits(l); m.Save(png);
-        }
-        return vues.Count;
+        Couleurs = vues.Count;
+        return b;
     }
     // Part des pixels qui diffèrent entre deux images reçues.
     public static double Ecart(string a, string b) {
@@ -53,8 +53,12 @@ function Client($nom, [string[]]$actions) {
 }
 function Voir($nom) {
     if (-not (Test-Path "$tmp/$nom.ppm")) { Verifier $false "image $nom reçue"; return }
-    $n = [Vue]::Couleurs("$tmp/$nom.ppm", "$out/$nom.png")
-    Verifier ($n -gt 20) "image $nom : $n couleurs"
+    $points = [Vue]::Lire("$tmp/$nom.ppm")
+    $m = New-Object Drawing.Bitmap ([Vue]::Largeur), ([Vue]::Hauteur)
+    $l = $m.LockBits([Drawing.Rectangle]::new(0, 0, $m.Width, $m.Height), 'WriteOnly', 'Format32bppArgb')
+    [Runtime.InteropServices.Marshal]::Copy($points, 0, $l.Scan0, $points.Length)
+    $m.UnlockBits($l); $m.Save("$out/$nom.png"); $m.Dispose()
+    Verifier ([Vue]::Couleurs -gt 20) "image $nom : $([Vue]::Couleurs) couleurs"
 }
 # Un rideau se lève à la première touche ; l'espace est ensuite effacé, au cas où le mot de passe était déjà demandé.
 function Visible {

@@ -48,6 +48,12 @@ pub mod icon {
     pub const UPLOAD: &str = "\u{e19e}";
     pub const DOWNLOAD: &str = "\u{e0b2}";
     pub const FOLDER: &str = "\u{e247}";
+    pub const MOUSE: &str = "\u{e28e}";
+    pub const KEYBOARD: &str = "\u{e284}";
+    pub const CLIPBOARD: &str = "\u{e085}";
+    pub const SOUND: &str = "\u{e1ab}";
+    pub const SILENT: &str = "\u{e1ac}";
+    pub const HIDDEN: &str = "\u{e1dc}";
 }
 
 fn bold() -> FontFamily {
@@ -215,6 +221,11 @@ pub fn primary(ui: &mut Ui, icon: &str, text: &str) -> Response {
     })
 }
 
+/// Autre action possible, à côté de la principale.
+pub fn secondary(ui: &mut Ui, icon: &str, text: &str) -> Response {
+    face(ui, text, icon, Some(text), 38.0, |r| Look { fill: pick(r, RAISED), line: Stroke::new(1.0, LINE), color: TEXT })
+}
+
 pub fn button(ui: &mut Ui, icon: &str, text: &str) -> Response {
     face(ui, text, icon, Some(text), ROW, |r| Look { fill: pick(r, RAISED), line: Stroke::new(1.0, LINE), color: TEXT })
 }
@@ -257,7 +268,29 @@ pub fn tool(ui: &mut Ui, icon: &str, name: &str, wide: bool, on: bool, tip: &str
         line: Stroke::NONE,
         color: if on { ACCENT } else { TEXT },
     });
+    let r = r.on_disabled_hover_text(format!("{name}\nL'autre poste ne le permet pas"));
     if wide { r.on_hover_text(tip) } else { r.on_hover_text(format!("{name}\n{tip}")) }
+}
+
+/// Bouton d'une autorisation : allumé quand elle est donnée, barré sinon. Rend `true` quand on le bascule.
+/// `idle` : pourquoi elle est sans effet en ce moment. Un `add_enabled_ui` empêcherait le passage à la ligne.
+pub fn permission(ui: &mut Ui, icon: &str, name: &str, on: bool, tip: &str, idle: Option<&str>) -> bool {
+    let on = on && idle.is_none();
+    let color = std::cell::Cell::new(MUTED);
+    let r = face(ui, name, icon, Some(name), ROW, |r| {
+        let hot = r.hovered() && idle.is_none();
+        color.set(if on { ACCENT } else if idle.is_some() { MUTED.gamma_multiply(0.45) } else if hot { TEXT } else { MUTED });
+        let line = if on || hot { color.get() } else { LINE };
+        Look { fill: if on { CHOSEN } else { FIELD }, line: Stroke::new(1.0, line), color: color.get() }
+    });
+    if !on {
+        let c = egui::pos2(r.rect.left() + 21.0, r.rect.center().y);
+        for (width, color) in [(4.0, FIELD), (1.5, color.get())] {
+            ui.painter().line_segment([c + vec2(-8.0, -8.0), c + vec2(8.0, 8.0)], Stroke::new(width, color));
+        }
+    }
+    r.widget_info(|| WidgetInfo::selected(Role::CheckBox, idle.is_none(), on, name));
+    r.on_hover_text(idle.unwrap_or(tip)).clicked() && idle.is_none()
 }
 
 /// Bouton qui met fin à quelque chose.
@@ -373,6 +406,7 @@ mod tests {
             icon::COPY, icon::REFRESH, icon::SETTINGS, icon::PENCIL, icon::ERASER, icon::TRASH, icon::MONITOR, icon::MAXIMIZE,
             icon::MINIMIZE, icon::CLOSE, icon::GAUGE, icon::TASKS, icon::WARNING, icon::HAND, icon::ARROW, icon::CHECK,
             icon::GLOBE, icon::LEAVE, icon::KEY, icon::SERVER, icon::FILES, icon::UPLOAD, icon::DOWNLOAD, icon::FOLDER,
+            icon::MOUSE, icon::KEYBOARD, icon::CLIPBOARD, icon::SOUND, icon::SILENT, icon::HIDDEN,
         ] {
             assert!(has(icons(), i), "{i:?}");
         }

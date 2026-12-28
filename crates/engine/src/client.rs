@@ -15,7 +15,8 @@ use tokio::task::JoinSet;
 use vifdesk_core::auth::{self, Credential, LoginError, Secret};
 use vifdesk_core::codec::{Decoder, Rect};
 use vifdesk_core::proto::{
-    self, ClientMsg, CursorShape, DeskId, DisplayInfo, FileAsk, HostMsg, Offer, HOST_PORT, MAX_CLIPBOARD, MAX_CONTROL_MSG, MAX_VIDEO_MSG,
+    self, ClientMsg, CursorShape, DeskId, DisplayInfo, FileAsk, HostMsg, Offer, Purpose, Rights, HOST_PORT, MAX_CLIPBOARD, MAX_CONTROL_MSG,
+    MAX_VIDEO_MSG,
 };
 use vifdesk_core::quic::{self, Bound};
 use vifdesk_core::quinn::{Connection, RecvStream, SendStream};
@@ -245,6 +246,8 @@ pub enum Event {
     CursorPos { x: u16, y: u16 },
     /// La personne sur place a pris la main, ou l'a rendue.
     LocalControl(bool),
+    /// Ce que l'hôte permet, au début puis à chaque changement.
+    Rights(Rights),
     Notice(String),
     /// Fichiers copiés sur l'hôte, à demander par [`Session::pull`]. `None` : ils n'y sont plus.
     Offer(Option<Offer>),
@@ -326,6 +329,7 @@ impl Transfers {
             r = work => match r {
                 Ok(s) => Step::Done(s),
                 Err(_) if self.conn.close_reason().is_some() => Step::Interrupted,
+                Err(e) if files::refused(&e) => Step::Failed("l'autre poste n'autorise pas l'échange de fichiers".into()),
                 Err(e) => Step::Failed(format!("{e:#}")),
             },
             () = stopped => Step::Cancelled,
@@ -347,6 +351,13 @@ impl Drop for Cancel<'_> {
     }
 }
 
+/// Le texte copié sur ce poste ne part que pendant un contrôle, et si l'hôte en veut.
+#[derive(Default)]
+struct Share {
+    control: AtomicBool,
+    clipboard: AtomicBool,
+}
+
 /// Session authentifiée. Se ferme quand la valeur est abandonnée.
 pub struct Session {
     pub host_name: String,
@@ -360,6 +371,7 @@ pub struct Session {
     transfers: Arc<Transfers>,
     /// Derniers fichiers copiés sur ce poste, tant que rien d'autre n'a été copié d'un côté ou de l'autre.
     copied: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    share: Arc<Share>,
     rt: tokio::runtime::Handle,
     _net: Arc<Bound>,
 }
@@ -396,6 +408,12 @@ impl Session {
         self.copied.lock().unwrap().take()
     }
 
+    /// Demande l'écran, dans une session ouverte pour des fichiers.
+    pub fn take_control(&self) {
+        self.share.control.store(true, Ordering::Relaxed);
+        self.send(ClientMsg::Control);
+    }
+
     pub fn send(&self, m: ClientMsg) {
         let _ = self.tx.send(m);
     }
@@ -421,18 +439,21 @@ impl Link {
         self,
         name: &str,
         credential: Credential,
+        purpose: Purpose,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Session, LoginError> {
         let (mut tx, mut rx) = self.conn.open_bi().await?;
-        let (host_name, secret) = auth::login(&self.conn, &mut tx, &mut rx, name, credential).await?;
+        let (host_name, secret) = auth::login(&self.conn, &mut tx, &mut rx, name, credential, purpose).await?;
         let events: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(events);
         let (out, out_rx) = mpsc::unbounded_channel();
         let dec = Decoder::new()?;
         let screen =
             Arc::new(Mutex::new(Screen { dec, dirty: Vec::new(), resized: false, stats: ScreenStats::default() }));
         let copied = Arc::new(Mutex::new(None));
+        let share = Arc::new(Share::default());
+        share.control.store(purpose == Purpose::Control, Ordering::Relaxed);
         let clip = {
-            let (out, copied) = (out.downgrade(), copied.clone());
+            let (out, copied, share) = (out.downgrade(), copied.clone(), share.clone());
             clip::spawn(move |i| {
                 let (files, text) = match i {
                     Item::Files(f) => (Some(f), None),
@@ -440,6 +461,9 @@ impl Link {
                     Item::Other => (None, None),
                 };
                 *copied.lock().unwrap() = files;
+                if !share.control.load(Ordering::Relaxed) || !share.clipboard.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let (Some(t), Some(out)) = (text, out.upgrade()) {
                     let _ = out.send(ClientMsg::Clipboard(t));
                 }
@@ -452,7 +476,7 @@ impl Link {
             turn: Semaphore::new(1),
             stops: Default::default(),
         });
-        tokio::spawn(run(self.conn.clone(), tx, rx, out.clone(), out_rx, screen.clone(), events, clip, copied.clone()));
+        tokio::spawn(run(self.conn.clone(), tx, rx, out.clone(), out_rx, screen.clone(), events, clip, copied.clone(), share.clone()));
         Ok(Session {
             host_name,
             secret,
@@ -463,6 +487,7 @@ impl Link {
             screen,
             transfers,
             copied,
+            share,
             rt: tokio::runtime::Handle::current(),
             _net: self._net,
         })
@@ -482,6 +507,7 @@ async fn run(
     events: Events,
     clip: Clip,
     copied: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    share: Arc<Share>,
 ) {
     let _boost = vifdesk_platform::Boost::new();
     let (packets, packets_rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -516,7 +542,7 @@ async fn run(
         Ok::<_, anyhow::Error>(())
     };
     let images = async {
-        let mut s = rescue::Rx::new(conn.clone(), conn.accept_uni().await?, MAX_VIDEO_MSG);
+        let mut s = rescue::Rx::new(conn.clone(), MAX_VIDEO_MSG);
         loop {
             if packets.send(s.recv().await?).is_err() {
                 bail!("image illisible");
@@ -542,6 +568,10 @@ async fn run(
                     events(Event::Offer(o.map(|o| Offer { names: o.names.iter().take(3).map(shown).collect(), ..o })));
                 }
                 HostMsg::LocalControl(on) => events(Event::LocalControl(on)),
+                HostMsg::Rights(r) => {
+                    share.clipboard.store(r.clipboard, Ordering::Relaxed);
+                    events(Event::Rights(r));
+                }
                 HostMsg::Notice(t) => events(Event::Notice(t.chars().filter(|c| !c.is_control()).take(300).collect())),
             }
         }

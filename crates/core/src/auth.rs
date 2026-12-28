@@ -6,7 +6,7 @@
 //! échoue. Aucune autorité de certification n'est donc nécessaire, et le relais n'a pas à être de
 //! confiance.
 
-use crate::proto::{self, Challenge, Hello, PakeOffer, PakeProof, Response, Verdict};
+use crate::proto::{self, Challenge, Hello, PakeOffer, PakeProof, Purpose, Response, Verdict};
 use anyhow::{bail, ensure, Result};
 use hmac::{Hmac, Mac};
 use quinn::{Connection, RecvStream, SendStream};
@@ -96,6 +96,7 @@ pub async fn login(
     rx: &mut RecvStream,
     name: &str,
     credential: Credential,
+    purpose: Purpose,
 ) -> Result<(String, Secret), LoginError> {
     proto::send(tx, &Hello { version: proto::VERSION, name: name.into() }).await?;
     let ch: Challenge = proto::recv(rx, MAX_MSG).await?;
@@ -125,7 +126,7 @@ pub async fn login(
         Ok::<_, anyhow::Error>((proofs, keys))
     })
     .await??;
-    proto::send(tx, &Response { proofs }).await?;
+    proto::send(tx, &Response { proofs, purpose }).await?;
     match proto::recv::<Verdict>(rx, MAX_MSG).await? {
         Verdict::Accepted { method, confirm: tag } => {
             // L'hôte doit lui aussi prouver qu'il connaît le mot de passe.
@@ -145,14 +146,14 @@ pub async fn login(
     }
 }
 
-/// Côté hôte. Renvoie le nom annoncé par le client.
+/// Côté hôte. Renvoie le nom annoncé par le client, et ce qu'il vient faire.
 pub async fn accept(
     conn: &Connection,
     tx: &mut SendStream,
     rx: &mut RecvStream,
     name: &str,
     secrets: &[Secret],
-) -> Result<String> {
+) -> Result<(String, Purpose)> {
     let hello: Hello = proto::recv(rx, MAX_MSG).await?;
     ensure!(!secrets.is_empty() && secrets.len() <= MAX_METHODS, "aucun mot de passe défini");
     let (a, b) = ids();
@@ -186,7 +187,7 @@ pub async fn accept(
     };
     proto::send(tx, &v).await?;
     let clean = hello.name.chars().filter(|c| !c.is_control()).take(64).collect();
-    Ok(clean)
+    Ok((clean, resp.purpose))
 }
 
 /// Refuse un client qui a déjà envoyé `Hello`, sans vérifier de mot de passe ni donner d'indice.
@@ -247,7 +248,7 @@ mod tests {
     use super::*;
     use crate::quic;
 
-    async fn attempt(host_pw: &[&str], client_pw: &str) -> (Result<String>, Result<String, LoginError>) {
+    async fn attempt(host_pw: &[&str], client_pw: &str) -> (Result<(String, Purpose)>, Result<String, LoginError>) {
         let secrets: Vec<Secret> = host_pw.iter().map(|p| Secret::new(p)).collect();
         let id = quic::Identity::generate().unwrap();
         let server = quic::bind(0, Some(&id)).unwrap();
@@ -264,7 +265,7 @@ mod tests {
         let guest = async {
             let conn = client.connect(addr).unwrap().await.unwrap();
             let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-            let r = login(&conn, &mut tx, &mut rx, "client", Credential::Password(client_pw.into())).await.map(|r| r.0);
+            let r = login(&conn, &mut tx, &mut rx, "client", Credential::Password(client_pw.into()), Purpose::Files).await.map(|r| r.0);
             conn.close(0u32.into(), b"");
             r
         };
@@ -274,7 +275,7 @@ mod tests {
     #[tokio::test]
     async fn mot_de_passe() {
         let (h, c) = attempt(&["temporaire", "permanent-long"], "permanent-long").await;
-        assert_eq!(h.unwrap(), "client");
+        assert_eq!(h.unwrap(), ("client".into(), Purpose::Files));
         assert_eq!(c.unwrap(), "hote");
         let (h, c) = attempt(&["temporaire", "permanent-long"], "mauvais").await;
         assert!(h.unwrap_err().is::<WrongPassword>());
@@ -315,7 +316,7 @@ mod tests {
         let c = async {
             let conn = client.connect(mitm_addr).unwrap().await.unwrap();
             let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-            let r = login(&conn, &mut tx, &mut rx, "client", Credential::Password("bon mot de passe".into())).await;
+            let r = login(&conn, &mut tx, &mut rx, "client", Credential::Password("bon mot de passe".into()), Purpose::Control).await;
             conn.close(0u32.into(), b"");
             r
         };

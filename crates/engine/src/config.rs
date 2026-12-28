@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use vifdesk_core::auth::Secret;
-use vifdesk_core::proto::{DeskId, HOST_PORT};
+use vifdesk_core::proto::{DeskId, Rights, HOST_PORT};
 use vifdesk_core::quic::Identity;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -33,6 +33,12 @@ pub struct Config {
     pub guests: Vec<SocketAddrV4>,
     #[serde(default)]
     pub recent: Vec<Recent>,
+    /// Ce que peut faire un poste qui se connecte à celui-ci, au début de chaque session.
+    #[serde(default)]
+    pub rights: Rights,
+    /// Le son des postes contrôlés est coupé ici.
+    #[serde(default)]
+    pub muted: bool,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -101,6 +107,8 @@ impl Config {
                     internet: false,
                     guests: Vec::new(),
                     recent: Vec::new(),
+                    rights: Rights::default(),
+                    muted: false,
                     path,
                 };
                 c.save()?;

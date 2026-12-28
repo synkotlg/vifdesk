@@ -1,4 +1,4 @@
-//! Échanges de fichiers montrés dans la visionneuse : avancée, reprise après une coupure, fichiers copiés là-bas.
+//! Échanges de fichiers montrés dans la visionneuse et dans la fenêtre d'envoi : avancée, reprise après une coupure, fichiers copiés là-bas.
 
 use crate::theme::{self, icon};
 use std::path::PathBuf;
@@ -104,43 +104,60 @@ impl Transfers {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty() && self.offer.is_none()
+    }
+
     /// Cartes empilées dans le coin. `bar` : la barre est affichée, ce qui rappelle les fichiers copiés là-bas.
-    pub fn ui(&mut self, ui: &mut egui::Ui, s: &Session, bar: bool) {
+    /// `paste` : l'hôte peut coller ce qu'il reçoit.
+    pub fn ui(&mut self, ui: &mut egui::Ui, s: &Session, bar: bool, paste: bool) {
         let now = Instant::now();
         let left = |since: Instant| SHOWN.saturating_sub(now - since);
         self.jobs.retain(|j| !matches!(j.step, Step::Done(_)) || !left(j.since).is_zero());
         let ends = self.jobs.iter().filter(|j| matches!(j.step, Step::Done(_))).map(|j| left(j.since));
-        let offer = self.offer.as_ref().filter(|(_, t)| bar || !left(*t).is_zero());
-        let ends = ends.chain(offer.map(|(_, t)| left(*t)).filter(|d| !d.is_zero()));
+        let offer = self.offer.as_ref().map(|(_, t)| left(*t));
+        let ends = ends.chain(offer.filter(|d| !d.is_zero()));
         if let Some(d) = ends.min() {
             ui.ctx().request_repaint_after(d);
         }
         let before = std::mem::replace(&mut self.rect, egui::Rect::NOTHING);
-        if self.jobs.is_empty() && offer.is_none() {
+        let offer = offer.is_some_and(|left| bar || !left.is_zero());
+        if self.jobs.is_empty() && !offer {
             return;
         }
-        let (mut close, mut again, mut take, mut ignore) = (None, None, false, false);
         let shown = egui::Area::new(egui::Id::unique("echanges")).anchor(egui::Align2::RIGHT_BOTTOM, [-14.0, -14.0]).show(ui.ctx(), |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            if let Some((o, _)) = offer {
-                card(ui, icon::FILES, theme::ACCENT, &title(&o.names, o.count as usize), "Ignorer", &mut ignore, |ui| {
-                    let size = o.bytes.map(|b| format!(" ({})", size(b))).unwrap_or_default();
-                    ui.label(theme::muted(format!("Copié sur {}{size}", s.host_name)));
-                    take = theme::button(ui, icon::DOWNLOAD, "Récupérer sur ce poste").clicked();
-                });
-            }
-            for (i, j) in self.jobs.iter().enumerate() {
-                let mut shut = false;
-                j.ui(ui, &s.host_name, &mut shut, || again = Some(i));
-                if shut {
-                    close = Some(i);
-                }
-            }
+            self.cards(ui, s, WIDTH, offer, paste);
         });
         self.rect = shown.response.rect;
         // egui place les cartes d'après leur taille précédente : une de plus dépasserait de la fenêtre.
         if self.rect.size() != before.size() {
             ui.ctx().request_repaint();
+        }
+    }
+
+    /// Les mêmes cartes à la suite, de la largeur disponible. Elles restent jusqu'à ce qu'on les ferme.
+    pub fn list(&mut self, ui: &mut egui::Ui, s: &Session, paste: bool) {
+        // Marges et bord de la carte.
+        let width = ui.available_width() - 30.0;
+        self.cards(ui, s, width, true, paste);
+    }
+
+    fn cards(&mut self, ui: &mut egui::Ui, s: &Session, width: f32, offer: bool, paste: bool) {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let (mut close, mut again, mut take, mut ignore) = (None, None, false, false);
+        if let (Some((o, _)), true) = (&self.offer, offer) {
+            card(ui, width, icon::FILES, theme::ACCENT, &title(&o.names, o.count as usize), "Ignorer", &mut ignore, |ui| {
+                let size = o.bytes.map(|b| format!(" ({})", size(b))).unwrap_or_default();
+                ui.label(theme::muted(format!("Copié sur {}{size}", s.host_name)));
+                take = theme::button(ui, icon::DOWNLOAD, "Récupérer sur ce poste").clicked();
+            });
+        }
+        for (i, j) in self.jobs.iter().enumerate() {
+            let mut shut = false;
+            j.ui(ui, width, &s.host_name, paste, &mut shut, || again = Some(i));
+            if shut {
+                close = Some(i);
+            }
         }
         if ignore || take {
             if let (Some((o, _)), true) = (self.offer.take(), take) {
@@ -172,7 +189,7 @@ impl Job {
         }
     }
 
-    fn ui(&self, ui: &mut egui::Ui, host: &str, close: &mut bool, again: impl FnOnce()) {
+    fn ui(&self, ui: &mut egui::Ui, width: f32, host: &str, paste: bool, close: &mut bool, again: impl FnOnce()) {
         let push = matches!(self.what, What::Push(_));
         let (glyph, color) = match &self.step {
             Step::Done(_) => (icon::CHECK, theme::ACCENT),
@@ -181,7 +198,7 @@ impl Job {
             _ => (icon::DOWNLOAD, theme::ACCENT),
         };
         let tip = if self.running() { "Annuler" } else { "Fermer" };
-        card(ui, glyph, color, &self.title(), tip, close, |ui| match &self.step {
+        card(ui, width, glyph, color, &self.title(), tip, close, |ui| match &self.step {
             Step::Waiting => drop(ui.label(theme::muted("Préparation"))),
             Step::Running(p) => {
                 theme::progress(ui, if p.total == 0 { 1.0 } else { p.done as f32 / p.total as f32 });
@@ -199,6 +216,7 @@ impl Job {
                 let what = if d.count > 1 { format!("{} fichiers, {}", d.count, size(d.bytes)) } else { size(d.bytes) };
                 let place = match (push, self.pasted) {
                     (true, true) => format!("Ctrl+V envoyé à {host}. S'il n'a rien collé, tout est dans Téléchargements"),
+                    (true, false) if !paste => format!("Dans Téléchargements sur {host}"),
                     (true, false) => format!("Dans Téléchargements sur {host}, ou à coller avec Ctrl+V où vous voulez"),
                     (false, _) => "Dans Téléchargements, ou à coller avec Ctrl+V où vous voulez".into(),
                 };
@@ -221,9 +239,10 @@ impl Job {
     }
 }
 
-fn card(ui: &mut egui::Ui, glyph: &str, color: egui::Color32, title: &str, tip: &str, close: &mut bool, body: impl FnOnce(&mut egui::Ui)) {
+#[allow(clippy::too_many_arguments)]
+fn card(ui: &mut egui::Ui, width: f32, glyph: &str, color: egui::Color32, title: &str, tip: &str, close: &mut bool, body: impl FnOnce(&mut egui::Ui)) {
     theme::floating(theme::LINE).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-        ui.set_width(WIDTH);
+        ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.horizontal(|ui| {
             ui.label(theme::glyph(glyph, 18.0, color));

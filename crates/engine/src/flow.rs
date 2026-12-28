@@ -8,19 +8,26 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use vifdesk_core::codec::{EncodeParams, Half, Refine};
-use vifdesk_core::proto::{Quality, Settings};
+use vifdesk_core::proto::{Quality, Rights, Settings};
 
 #[derive(Default)]
 struct Inner {
     stop: bool,
     display: usize,
     settings: Settings,
+    rights: Rights,
     inflight: VecDeque<(u32, usize, Instant)>,
     bytes: usize,
     limit: usize,
     frames: usize,
     acked_bytes: u64,
     last_latency: Duration,
+}
+
+impl Inner {
+    fn heard(&self) -> bool {
+        self.rights.sound && self.settings.sound
+    }
 }
 
 #[derive(Default)]
@@ -33,6 +40,8 @@ pub struct Flow {
 pub enum Credit {
     Ready,
     Blocked,
+    /// L'hôte ne montre plus son écran.
+    Hidden,
     Stop,
 }
 
@@ -54,6 +63,30 @@ impl Flow {
     pub fn set_display(&self, n: usize) {
         self.lock().display = n;
         self.cv.notify_all();
+    }
+
+    pub fn set_rights(&self, r: Rights) {
+        self.lock().rights = r;
+        self.cv.notify_all();
+    }
+
+    /// Attend que l'écran soit montré. Faux à la fin de la session.
+    pub fn shown(&self) -> bool {
+        self.until(|i| i.rights.screen)
+    }
+
+    /// Attend que le client puisse et veuille entendre le poste. Faux à la fin de la session.
+    pub fn heard(&self) -> bool {
+        self.until(Inner::heard)
+    }
+
+    pub fn hears(&self) -> bool {
+        let i = self.lock();
+        !i.stop && i.heard()
+    }
+
+    fn until(&self, ready: impl Fn(&Inner) -> bool) -> bool {
+        self.cv.wait_while(self.lock(), |i| !i.stop && !ready(i)).is_ok_and(|i| !i.stop)
     }
 
     pub fn view(&self) -> (usize, Settings) {
@@ -89,6 +122,9 @@ impl Flow {
         loop {
             if i.stop {
                 return Credit::Stop;
+            }
+            if !i.rights.screen {
+                return Credit::Hidden;
             }
             // Une image est toujours permise à vide, même si elle dépasse la limite à elle seule.
             if i.inflight.is_empty() || (i.bytes < i.limit && i.inflight.len() < i.frames) {

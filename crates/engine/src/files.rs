@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Notify};
 use vifdesk_core::proto::{self, FileAck, FileEntry, FileList, Offer, MAX_CONTROL_MSG};
+use vifdesk_core::quinn::{ReadError, VarInt};
 use vifdesk_platform::files::free_space;
 
 const MAX_ENTRIES: usize = 20_000;
@@ -34,6 +35,8 @@ const BROKEN: u32 = u32::MAX;
 const SPARE: u64 = 500 << 20;
 /// Priorité des flux de fichiers : ils ne prennent que la place laissée par l'image et les commandes.
 pub const PRIORITY: i32 = -10;
+/// Code de fermeture d'un échange que l'hôte n'autorise pas, ou plus.
+pub const REFUSED: VarInt = VarInt::from_u32(2);
 /// Âge des restes d'échanges que personne ne reprendra.
 const STALE: Duration = Duration::from_secs(7 * 24 * 3600);
 const CURRENT: &str = "Vifdesk en cours ";
@@ -259,6 +262,13 @@ fn read_blocks(tree: &Tree, from: u64, out: &mpsc::Sender<Vec<u8>>) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Vrai si l'échange s'est arrêté parce que l'hôte ne l'autorise pas.
+pub fn refused(e: &anyhow::Error) -> bool {
+    let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>());
+    let cause = io.and_then(|e| e.get_ref()?.downcast_ref::<ReadError>());
+    matches!(cause, Some(ReadError::Reset(c)) if *c == REFUSED)
 }
 
 /// Répond à une demande qu'on ne peut pas satisfaire.

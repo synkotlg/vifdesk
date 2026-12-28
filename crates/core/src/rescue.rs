@@ -19,6 +19,9 @@ const HEADER: usize = 14;
 /// Bornes du destinataire : données en avance sur le premier trou, et blocs en attente.
 const MAX_AHEAD: usize = 24 << 20;
 const MAX_BLOCKS: usize = 64;
+/// Dernier octet de chaque datagramme : ce qu'il porte.
+const SPARE: u8 = 0;
+const ASIDE: u8 = 1;
 
 /// Logarithmes et puissances du corps à 256 éléments (polynôme 0x11D).
 const TABLES: ([u8; 256], [u8; 512]) = {
@@ -109,12 +112,17 @@ fn protect(data: &[u8], start: u64, room: usize, loss: f64) -> Vec<Vec<u8>> {
 
 /// Part de paquets perdus sur une liaison, retenue assez longtemps pour rester protégé entre deux pertes.
 #[derive(Default)]
-struct Loss {
+pub struct Loss {
     seen: Option<(Instant, u64, u64)>,
     rate: f64,
 }
 
 impl Loss {
+    pub fn of(&mut self, conn: &Connection) -> f64 {
+        let path = conn.stats().path;
+        self.update(Instant::now(), path.sent_packets, path.lost_packets)
+    }
+
     /// `sent` et `lost` : paquets depuis le début de la connexion.
     fn update(&mut self, now: Instant, sent: u64, lost: u64) -> f64 {
         const SPAN: Duration = Duration::from_millis(500);
@@ -149,14 +157,13 @@ impl Tx {
         /// Un petit message et son secours partiraient sinon dans le même paquet, et se perdraient ensemble.
         const LATER: Duration = Duration::from_millis(4);
         self.stream.write_all(data).await?;
-        let path = self.conn.stats().path;
-        let loss = self.loss.update(Instant::now(), path.sent_packets, path.lost_packets);
-        let room = self.conn.max_datagram_size().unwrap_or(0);
+        let loss = self.loss.of(&self.conn);
+        let room = self.conn.max_datagram_size().unwrap_or(1) - 1;
         let spares = protect(data, self.at, room, loss);
         self.at += data.len() as u64;
         // Un secours refusé ne coûte rien : le flux reste fiable sans lui.
         let conn = self.conn.clone();
-        let go = move || spares.into_iter().for_each(|d| drop(conn.send_datagram(d.into())));
+        let go = move || spares.into_iter().for_each(|d| datagram(&conn, d, SPARE));
         if data.len() < room {
             tokio::spawn(async move {
                 tokio::time::sleep(LATER).await;
@@ -169,16 +176,34 @@ impl Tx {
     }
 }
 
+fn datagram(conn: &Connection, mut data: Vec<u8>, kind: u8) {
+    data.push(kind);
+    let _ = conn.send_datagram(data.into());
+}
+
+/// Envoie ce qui ne vaut que tout de suite, le son : jamais renvoyé, perdu si la liaison est pleine.
+pub fn aside(conn: &Connection, data: Vec<u8>) {
+    datagram(conn, data, ASIDE);
+}
+
 /// Côté destinataire d'un flux protégé.
 pub struct Rx {
     conn: Connection,
-    stream: RecvStream,
+    /// Absent tant que l'autre poste n'y a rien envoyé.
+    stream: Option<RecvStream>,
     join: Joiner,
+    aside: Box<dyn FnMut(&[u8]) + Send>,
 }
 
 impl Rx {
-    pub fn new(conn: Connection, stream: RecvStream, max_message: usize) -> Self {
-        Self { conn, stream, join: Joiner::new(max_message) }
+    pub fn new(conn: Connection, max_message: usize) -> Self {
+        Self { conn, stream: None, join: Joiner::new(max_message), aside: Box::new(|_| {}) }
+    }
+
+    /// `f` reçoit ce qu'envoie [`aside`], pendant l'attente du message suivant.
+    pub fn on_aside(mut self, f: impl FnMut(&[u8]) + Send + 'static) -> Self {
+        self.aside = Box::new(f);
+        self
     }
 
     /// Message suivant. Le flux est lu dans le désordre : un paquet perdu ne retient pas ce qui permet de le remplacer.
@@ -188,11 +213,16 @@ impl Rx {
                 return Ok(m);
             }
             tokio::select! {
-                c = self.stream.read_chunk(64 << 10, false) => {
+                s = self.conn.accept_uni(), if self.stream.is_none() => self.stream = Some(s?),
+                c = async { self.stream.as_mut().expect("flux ouvert").read_chunk(64 << 10, false).await }, if self.stream.is_some() => {
                     let c = c?.context("connexion fermée")?;
                     self.join.data(c.offset, &c.bytes)?;
                 }
-                d = self.conn.read_datagram() => self.join.spare(&d?)?,
+                d = self.conn.read_datagram() => match d?.split_last() {
+                    Some((&SPARE, d)) => self.join.spare(d)?,
+                    Some((&ASIDE, d)) => (self.aside)(d),
+                    _ => {}
+                },
             }
         }
     }

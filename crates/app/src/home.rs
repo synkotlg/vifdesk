@@ -2,6 +2,7 @@
 
 use crate::shell::{icon_rgba, View, Waker};
 use crate::theme::{self, icon};
+use crate::rights;
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,6 +11,7 @@ use std::sync::Mutex;
 use vifdesk_engine::client::Target;
 use vifdesk_engine::config::{Config, Recent};
 use vifdesk_engine::core::auth::{self, Secret};
+use vifdesk_engine::core::proto::Rights;
 use vifdesk_engine::directory::Listing;
 use vifdesk_engine::door::Invite;
 use vifdesk_engine::host::{Host, HostEvent, HostOptions};
@@ -30,7 +32,7 @@ pub struct Home {
     tx: Sender<HostEvent>,
     rx: Receiver<HostEvent>,
     waker: Option<Waker>,
-    sessions: BTreeMap<u32, String>,
+    sessions: BTreeMap<u32, Guest>,
     /// Derniers fichiers reçus d'un invité : ce qui l'annonce, et l'un d'eux.
     received: Option<(String, PathBuf)>,
     relay: Option<(bool, String)>,
@@ -49,6 +51,14 @@ pub struct Home {
     error: String,
     settings: Option<SettingsForm>,
     logo: Option<egui::TextureHandle>,
+}
+
+/// Poste connecté à celui-ci.
+struct Guest {
+    who: String,
+    /// Faux : il échange seulement des fichiers.
+    control: bool,
+    rights: Rights,
 }
 
 #[derive(Default)]
@@ -136,11 +146,12 @@ impl Home {
         }
     }
 
-    fn connect(&mut self, target: &str) {
+    /// `verb` : `view` pour contrôler, `files` pour échanger des fichiers.
+    fn connect(&mut self, target: &str, verb: &str) {
         self.error.clear();
         let run = target.parse::<Target>().and_then(|t| {
             let exe = std::env::current_exe()?;
-            Ok(std::process::Command::new(exe).arg("view").arg(t.to_string()).spawn()?)
+            Ok(std::process::Command::new(exe).arg(verb).arg(t.to_string()).spawn()?)
         });
         match run {
             // Le processus est attendu à part, pour ne pas laisser de zombie sous Linux.
@@ -154,7 +165,11 @@ impl Home {
         ui.horizontal(|ui| {
             ui.heading("Ce poste");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(theme::muted(if self.sessions.is_empty() { "Personne ne le contrôle" } else { "Contrôlé en ce moment" }));
+                ui.label(theme::muted(match self.sessions.values().map(|g| g.control).max() {
+                    None => "Personne ne le contrôle",
+                    Some(true) => "Contrôlé en ce moment",
+                    Some(false) => "Échange de fichiers en cours",
+                }));
             });
         });
         ui.label(theme::muted("Identifiant"));
@@ -343,15 +358,19 @@ impl Home {
 
     fn other_desk(&mut self, ui: &mut egui::Ui) {
         // Même hauteur de ligne que le titre voisin.
-        ui.horizontal(|ui| ui.heading("Contrôler un autre poste"));
-        let mut go = None;
+        ui.horizontal(|ui| ui.heading("Un autre poste"));
+        let mut go: Option<(String, &str)> = None;
         ui.label(theme::muted("Identifiant à 9 chiffres, code d'invitation ou adresse"));
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let click = theme::primary(ui, icon::ARROW, "Connecter").clicked();
-            let edit = egui::TextEdit::singleline(&mut self.target).hint_text("123 456 789");
-            let field = theme::field(ui, icon::MONITOR, ui.available_width(), edit);
-            if click || field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                go = Some(self.target.clone());
+        let field = theme::field(ui, icon::MONITOR, f32::INFINITY, egui::TextEdit::singleline(&mut self.target).hint_text("123 456 789"));
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            go = Some((self.target.clone(), "view"));
+        }
+        ui.horizontal(|ui| {
+            if theme::primary(ui, icon::ARROW, "Contrôler").on_hover_text("Voir son écran et le piloter").clicked() {
+                go = Some((self.target.clone(), "view"));
+            }
+            if theme::secondary(ui, icon::FILES, "Fichiers seulement").on_hover_text("Échanger des fichiers sans voir ni piloter son écran").clicked() {
+                go = Some((self.target.clone(), "files"));
             }
         });
         if !self.error.is_empty() {
@@ -371,31 +390,35 @@ impl Home {
         theme::scroll().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             for r in &self.cfg.recent {
-                let line = theme::row(ui, icon::MONITOR, &r.name, &r.target, 48.0);
-                let place = egui::Rect::from_center_size(egui::pos2(line.rect.right() - 25.0, line.rect.center().y), egui::vec2(34.0, 34.0));
-                let mut side = ui.new_child(egui::UiBuilder::new().id_salt(&r.target).max_rect(place));
+                let line = theme::row(ui, icon::MONITOR, &r.name, &r.target, 86.0);
+                let place = egui::Rect::from_min_max(egui::pos2(line.rect.right() - 80.0, line.rect.top()), line.rect.max - egui::vec2(8.0, 0.0));
+                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                let mut side = ui.new_child(egui::UiBuilder::new().id_salt(&r.target).max_rect(place).layout(layout));
+                side.spacing_mut().item_spacing.x = 2.0;
                 if theme::icon_button(&mut side, icon::CLOSE, "Oublier ce poste").clicked() {
                     forget = Some(r.clone());
-                } else if line.clicked() {
-                    go = Some(r.target.clone());
+                } else if theme::icon_button(&mut side, icon::FILES, "Échanger des fichiers, sans son écran").clicked() {
+                    go = Some((r.target.clone(), "files"));
+                } else if line.on_hover_text("Contrôler ce poste").clicked() {
+                    go = Some((r.target.clone(), "view"));
                 }
             }
         });
         if let Some(r) = forget {
             self.save(|c| c.forget(&r.target));
         }
-        if let Some(t) = go {
-            self.connect(&t);
+        if let Some((t, verb)) = go {
+            self.connect(&t, verb);
         }
     }
 
-    /// Un contrôle en cours passe avant tout le reste, et se coupe d'un clic.
-    fn controlled(&self, ui: &mut egui::Ui) {
-        for (id, who) in &self.sessions {
+    /// Une connexion en cours passe avant tout le reste : chaque autorisation se retire et se rend d'un clic.
+    fn controlled(&mut self, ui: &mut egui::Ui) {
+        for (id, g) in &mut self.sessions {
             let frame = theme::card().fill(theme::CHOSEN).stroke(egui::Stroke::new(1.0, theme::ACCENT));
             frame.inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(theme::glyph(icon::HAND, 18.0, theme::ACCENT));
+                    ui.label(theme::glyph(if g.control { icon::HAND } else { icon::FILES }, 18.0, theme::ACCENT));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::danger(ui, icon::CLOSE, "Déconnecter", true).clicked() {
                             if let Some(h) = &self.host {
@@ -403,10 +426,14 @@ impl Home {
                             }
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(theme::strong(format!("{who} contrôle ce poste"), 14.5)).truncate());
+                            let does = if g.control { "contrôle ce poste" } else { "échange des fichiers, sans voir l'écran" };
+                            ui.add(egui::Label::new(theme::strong(format!("{} {does}", g.who), 14.5)).truncate());
                         });
                     });
                 });
+                if let (true, Some(h)) = (rights::buttons(ui, &mut g.rights, g.control), &self.host) {
+                    h.set_rights(*id, g.rights);
+                }
             });
         }
     }
@@ -458,54 +485,66 @@ impl Home {
                 });
             });
             ui.separator();
-            theme::section(ui, icon::KEY, "Accès permanent", "Pour prendre le contrôle sans personne devant ce poste.");
-            let hint = if self.cfg.has_password() { "Défini. Nouveau mot de passe" } else { "Nouveau mot de passe" };
-            theme::field(ui, "", f32::INFINITY, egui::TextEdit::singleline(&mut f.password).password(true).hint_text(hint));
-            ui.horizontal(|ui| {
-                if theme::button(ui, icon::CHECK, "Définir").clicked() {
-                    if f.password.chars().count() < auth::MIN_PASSWORD {
-                        f.message = format!("{} caractères au minimum.", auth::MIN_PASSWORD);
-                    } else {
-                        let p = std::mem::take(&mut f.password);
-                        if self.save(|c| c.set_password(Some(&p))) {
-                            f.message = "Mot de passe permanent défini.".into();
+            // Une petite fenêtre ne montre pas tout : la suite défile.
+            let height = ui.ctx().content_rect().height() - 150.0;
+            theme::scroll().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+                theme::section(ui, icon::KEY, "Accès permanent", "Pour prendre le contrôle sans personne devant ce poste.");
+                let hint = if self.cfg.has_password() { "Défini. Nouveau mot de passe" } else { "Nouveau mot de passe" };
+                theme::field(ui, "", f32::INFINITY, egui::TextEdit::singleline(&mut f.password).password(true).hint_text(hint));
+                ui.horizontal(|ui| {
+                    if theme::button(ui, icon::CHECK, "Définir").clicked() {
+                        if f.password.chars().count() < auth::MIN_PASSWORD {
+                            f.message = format!("{} caractères au minimum.", auth::MIN_PASSWORD);
+                        } else {
+                            let p = std::mem::take(&mut f.password);
+                            if self.save(|c| c.set_password(Some(&p))) {
+                                f.message = "Mot de passe permanent défini.".into();
+                            }
                         }
                     }
+                    if self.cfg.has_password()
+                        && theme::danger(ui, icon::TRASH, "Supprimer", true).clicked()
+                        && self.save(|c| c.set_password(None))
+                    {
+                        f.message = "Accès permanent supprimé.".into();
+                    }
+                });
+                if let Some(h) = &self.host {
+                    if !f.message.is_empty() {
+                        h.set_secrets(self.secrets());
+                    }
                 }
-                if self.cfg.has_password()
-                    && theme::danger(ui, icon::TRASH, "Supprimer", true).clicked()
-                    && self.save(|c| c.set_password(None))
-                {
-                    f.message = "Accès permanent supprimé.".into();
+                ui.separator();
+                theme::section(ui, icon::CHECK, "Autorisations", "Accordées à chaque connexion, puis modifiables pendant celle-ci depuis l'accueil.");
+                let mut may = self.cfg.rights;
+                if rights::buttons(ui, &mut may, true) && self.save(|c| c.rights = may) {
+                    if let Some(h) = &self.host {
+                        h.set_default_rights(may);
+                    }
                 }
-            });
-            if let Some(h) = &self.host {
+                ui.separator();
+                theme::section(
+                    ui,
+                    icon::SERVER,
+                    "Serveur de mise en relation",
+                    "Facultatif : votre serveur vifdesk-relay, quand la box ne permet pas l'hébergement.",
+                );
+                theme::field(ui, icon::GLOBE, f32::INFINITY, egui::TextEdit::singleline(&mut f.relay).hint_text("Adresse, par exemple exemple.fr"));
+                let key = egui::TextEdit::singleline(&mut f.relay_key).password(true).hint_text("Clé du serveur");
+                theme::field(ui, icon::KEY, f32::INFINITY, key);
+                if theme::button(ui, icon::CHECK, "Enregistrer").clicked() {
+                    let (r, k) = (f.relay.trim().to_owned(), f.relay_key.trim().to_owned());
+                    if self.save(|c| (c.relay, c.relay_key) = (r, k)) {
+                        f.message = "Serveur enregistré.".into();
+                        self.share();
+                    }
+                }
                 if !f.message.is_empty() {
-                    h.set_secrets(self.secrets());
+                    theme::status(ui, theme::ACCENT, &f.message);
                 }
-            }
-            ui.separator();
-            theme::section(
-                ui,
-                icon::SERVER,
-                "Serveur de mise en relation",
-                "Facultatif : votre serveur vifdesk-relay, quand la box ne permet pas l'hébergement.",
-            );
-            theme::field(ui, icon::GLOBE, f32::INFINITY, egui::TextEdit::singleline(&mut f.relay).hint_text("Adresse, par exemple exemple.fr"));
-            let key = egui::TextEdit::singleline(&mut f.relay_key).password(true).hint_text("Clé du serveur");
-            theme::field(ui, icon::KEY, f32::INFINITY, key);
-            if theme::button(ui, icon::CHECK, "Enregistrer").clicked() {
-                let (r, k) = (f.relay.trim().to_owned(), f.relay_key.trim().to_owned());
-                if self.save(|c| (c.relay, c.relay_key) = (r, k)) {
-                    f.message = "Serveur enregistré.".into();
-                    self.share();
-                }
-            }
-            if !f.message.is_empty() {
-                theme::status(ui, theme::ACCENT, &f.message);
-            }
-            ui.add_space(4.0);
-            ui.label(theme::muted(format!("Version {}", crate::version())));
+                ui.add_space(4.0);
+                ui.label(theme::muted(format!("Version {}", crate::version())));
+            });
         });
         // Un clic à côté ne ferme pas : une saisie en cours serait perdue.
         open &= !shown.response.ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -557,14 +596,20 @@ impl View for Home {
                 HostEvent::Invite(i) => self.invite = Some(i),
                 HostEvent::Listing(l) => self.listing = Some(l),
                 HostEvent::Guest(at) => drop(self.save(|c| c.remember_guest(at))),
-                HostEvent::SessionStarted { session, name, addr } => {
+                HostEvent::SessionStarted { session, name, addr, control } => {
                     self.answer = None;
-                    self.sessions.insert(session, format!("{name} ({})", addr.ip()));
+                    self.sessions.insert(session, Guest { who: format!("{name} ({})", addr.ip()), control, rights: self.cfg.rights });
                     // Un contrôle à distance ne doit jamais passer inaperçu.
                     win.request_user_attention(Some(winit::window::UserAttentionType::Informational));
                 }
+                HostEvent::Control { session } => {
+                    if let Some(g) = self.sessions.get_mut(&session) {
+                        g.control = true;
+                    }
+                    win.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                }
                 HostEvent::Received { session, count, first } => {
-                    let who = self.sessions.get(&session).map_or("l'autre poste", String::as_str);
+                    let who = self.sessions.get(&session).map_or("l'autre poste", |g| g.who.as_str());
                     let what = if count > 1 { format!("{count} fichiers reçus") } else { "1 fichier reçu".into() };
                     self.received = Some((format!("{what} de {who}, dans Téléchargements"), first));
                 }
@@ -629,5 +674,6 @@ pub fn options(cfg: &Config, secrets: Vec<Secret>) -> HostOptions {
         memo: Some(cfg.path().with_file_name("box.txt")),
         peers: Some(cfg.peers()),
         guests: cfg.guests.clone(),
+        rights: cfg.rights,
     }
 }

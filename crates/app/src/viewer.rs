@@ -1,9 +1,9 @@
-//! Fenêtre de contrôle d'un poste distant.
+//! Fenêtre de contrôle d'un poste distant, ou d'échange de fichiers seulement.
 
 use crate::quad::{Placement, Quad};
 use crate::shell::{View, Waker};
 use crate::theme::{self, icon};
-use crate::keys;
+use crate::{keys, rights};
 use crate::transfers::Transfers;
 use anyhow::Result;
 use egui_glow::glow;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use vifdesk_engine::client::{self, Hint, Me, Event, RelayConfig, Session, Target, Via};
 use vifdesk_engine::config::Config;
 use vifdesk_engine::core::auth::{Credential, LoginError, Secret};
-use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DisplayInfo, MouseButton, Quality, Settings, Tool, PEN_COLOR};
+use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DisplayInfo, MouseButton, Purpose, Quality, Rights, Settings, Tool, PEN_COLOR};
 use vifdesk_engine::platform::{self, keygrab};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -133,6 +133,12 @@ struct Rates {
 
 pub struct Viewer {
     target: Target,
+    /// Échange de fichiers seulement, sans voir l'écran.
+    files: bool,
+    /// Ce que permet l'autre poste.
+    rights: Rights,
+    /// Ctrl est tenu, dans la fenêtre de fichiers.
+    ctrl: bool,
     relay: RelayConfig,
     /// Identifiant de ce poste, dont dépend le port qu'il reprend à chaque invitation.
     me: Me,
@@ -178,6 +184,8 @@ pub struct Viewer {
     /// La personne sur place a la main.
     local: bool,
     notice: Option<(String, Instant)>,
+    /// L'avis annonce une bonne nouvelle.
+    good: bool,
     bar_rect: egui::Rect,
     bar_until: Instant,
     bar_shown: bool,
@@ -196,6 +204,9 @@ struct Echo {
 /// Marge ajoutée à l'aller-retour avant de retirer un segment : l'image l'a alors remplacé.
 const ECHO: Duration = Duration::from_millis(200);
 
+/// Durée d'affichage d'un avis.
+const NOTICE: Duration = Duration::from_secs(6);
+
 /// Après une coupure, temps entre deux tentatives, et temps au bout duquel il faut un clic.
 const RETRY: Duration = Duration::from_secs(3);
 const GIVE_UP: Duration = Duration::from_secs(5 * 60);
@@ -204,7 +215,7 @@ const GIVE_UP: Duration = Duration::from_secs(5 * 60);
 const REVEAL: f64 = 3.0;
 
 impl Viewer {
-    pub fn new(target: Target) -> Result<Self> {
+    pub fn new(target: Target, files: bool) -> Result<Self> {
         let cfg = Config::load()?;
         let (tx, rx) = channel();
         let keys = Arc::new(Keys::default());
@@ -215,6 +226,9 @@ impl Viewer {
             far: false,
             relay: RelayConfig { host: cfg.relay.clone(), key: cfg.relay_key.clone() },
             target,
+            files,
+            rights: Rights::default(),
+            ctrl: false,
             rt: vifdesk_engine::runtime()?,
             phase: Phase::Connecting,
             password: String::new(),
@@ -235,7 +249,7 @@ impl Viewer {
             fullscreen: false,
             displays: Vec::new(),
             display: 0,
-            settings: Settings::default(),
+            settings: Settings { sound: !cfg.muted, ..Default::default() },
             shape: None,
             cursor: None,
             remote_pointer: None,
@@ -248,6 +262,7 @@ impl Viewer {
             picking: false,
             local: false,
             notice: None,
+            good: false,
             bar_rect: egui::Rect::NOTHING,
             bar_until: Instant::now(),
             bar_shown: false,
@@ -261,9 +276,42 @@ impl Viewer {
         matches!(self.phase, Phase::Live)
     }
 
+    /// Ce qui est permis ici et maintenant.
+    fn may(&self) -> Rights {
+        self.rights.during(!self.files)
+    }
+
+    fn tell(&mut self, text: String, good: bool) {
+        self.notice = Some((text, Instant::now()));
+        self.good = good;
+    }
+
+    fn permitted(&mut self, r: Rights) {
+        let was = self.may();
+        self.rights = r;
+        let now = self.may();
+        let (lost, won) = (rights::missing(was, now), rights::missing(now, was));
+        if self.files {
+            // La fenêtre de fichiers le montre d'elle-même.
+        } else if !lost.is_empty() {
+            self.tell(format!("Pas permis par l'autre poste : {}", lost.join(", ")), false);
+        } else if !won.is_empty() {
+            self.tell(format!("Permis par l'autre poste : {}", won.join(", ")), true);
+        }
+        if !now.drawing && self.tool.is_some() {
+            self.pick(None);
+            self.echo.clear();
+        }
+        if !now.mouse {
+            self.buttons.clear();
+        }
+    }
+
     fn connect(&mut self, cred: Credential, after: Duration) {
         let Some(waker) = self.waker.clone() else { return };
         self.phase = Phase::Connecting;
+        self.rights = Rights::default();
+        let purpose = if self.files { Purpose::Files } else { Purpose::Control };
         self.far = false;
         let (target, relay, me, tx) = (self.target.clone(), self.relay.clone(), self.me.clone(), self.tx.clone());
         self.rt.spawn(async move {
@@ -275,7 +323,7 @@ impl Viewer {
                 })
                 .await?;
                 let (tx, waker) = (Mutex::new(tx.clone()), waker.clone());
-                link.login(&platform::hostname(), cred, move |e| {
+                link.login(&platform::hostname(), cred, purpose, move |e| {
                     // Les images passent par l'écran partagé : un simple réveil suffit.
                     if !matches!(e, Event::Frame) {
                         let _ = tx.lock().unwrap().send(Msg::Event(e));
@@ -350,7 +398,8 @@ impl Viewer {
                 Msg::Event(Event::Cursor(c)) => self.shape = Some(c),
                 Msg::Event(Event::CursorPos { x, y }) => self.remote_pointer = Some((x, y)),
                 Msg::Event(Event::LocalControl(on)) => self.local = on,
-                Msg::Event(Event::Notice(t)) => self.notice = Some((t, Instant::now())),
+                Msg::Event(Event::Rights(r)) => self.permitted(r),
+                Msg::Event(Event::Notice(t)) => self.tell(t, false),
                 Msg::Event(Event::Offer(o)) => {
                     if let Some(s) = &self.session {
                         self.transfers.offered(s, o);
@@ -365,7 +414,7 @@ impl Viewer {
                     self.picking = false;
                     match files {
                         Ok(f) => self.dropped.extend(f),
-                        Err(e) => self.notice = Some((format!("Choix de fichiers impossible : {e:#}"), Instant::now())),
+                        Err(e) => self.tell(format!("Choix de fichiers impossible : {e:#}"), false),
                     }
                 }
                 Msg::Event(Event::Closed { why, lost }) => {
@@ -388,7 +437,10 @@ impl Viewer {
         let Some(s) = &self.session else { return };
         self.transfers.push(s, std::mem::take(&mut self.dropped), None);
         if let Some(files) = self.keys.paste.lock().unwrap().take() {
-            self.transfers.push(s, files, Some(self.keys.gestures.load(Ordering::Relaxed)));
+            // Le Ctrl+V de la fin n'a de sens que s'il peut coller.
+            let may = self.may();
+            let paste = (may.keyboard && may.clipboard).then(|| self.keys.gestures.load(Ordering::Relaxed));
+            self.transfers.push(s, files, paste);
         }
     }
 
@@ -417,7 +469,7 @@ impl Viewer {
     }
 
     fn update_grab(&self) {
-        keygrab::set_active(self.hook && self.live() && self.focused && self.fullscreen);
+        keygrab::set_active(self.hook && self.live() && self.focused && self.fullscreen && self.may().keyboard);
     }
 
     fn set_fullscreen(&mut self, on: bool, win: &Window) {
@@ -634,26 +686,41 @@ impl Viewer {
                         s.send(ClientMsg::Settings(self.settings));
                     }
                     gap(ui);
+                    let may = self.may();
                     for (tool, glyph, name, tip) in [
                         (Tool::Pen, icon::PENCIL, "Crayon", "Dessine sur l'écran distant ; recliquer rend la souris"),
                         (Tool::Eraser, icon::ERASER, "Gomme", "Efface le dessin sous la souris ; recliquer rend la souris"),
                     ] {
                         let on = self.tool == Some(tool);
-                        if theme::tool(ui, glyph, name, wide, on, tip).clicked() {
+                        if ui.add_enabled_ui(may.drawing, |ui| theme::tool(ui, glyph, name, wide, on, tip)).inner.clicked() {
                             self.pick((!on).then_some(tool));
                         }
                     }
-                    if theme::tool(ui, icon::TRASH, "Tout effacer", wide, false, "Retire tout le dessin").clicked() {
+                    let wipe = |ui: &mut egui::Ui| theme::tool(ui, icon::TRASH, "Tout effacer", wide, false, "Retire tout le dessin");
+                    if ui.add_enabled_ui(may.drawing, wipe).inner.clicked() {
                         self.echo.clear();
                         s.send(ClientMsg::ClearDrawing);
                     }
                     gap(ui);
                     let tip = format!("Envoie des fichiers à {}. Les glisser dans la fenêtre marche aussi, comme les copier ici puis Ctrl+V.", s.host_name);
-                    if theme::tool(ui, icon::UPLOAD, "Fichiers", wide, false, &tip).clicked() {
+                    if ui.add_enabled_ui(may.files, |ui| theme::tool(ui, icon::UPLOAD, "Fichiers", wide, false, &tip)).inner.clicked() {
                         self.pick_files();
                     }
+                    let on = self.settings.sound;
+                    let (glyph, tip) = match on {
+                        true => (icon::SOUND, "Vous entendez l'autre poste. Cliquer pour couper ici"),
+                        false => (icon::SILENT, "Son coupé ici. Cliquer pour entendre l'autre poste"),
+                    };
+                    if ui.add_enabled_ui(may.sound, |ui| theme::tool(ui, glyph, "Son", false, on && may.sound, tip)).inner.clicked() {
+                        self.settings.sound = !on;
+                        s.send(ClientMsg::Settings(self.settings));
+                        if let Err(e) = Config::update(|c| c.muted = on) {
+                            log::warn!("réglage du son non enregistré : {e:#}");
+                        }
+                    }
                     let tip = "Ouvre le gestionnaire des tâches distant (Ctrl+Maj+Échap)";
-                    if theme::tool(ui, icon::TASKS, "Gestionnaire des tâches", false, false, tip).clicked() {
+                    let tasks = |ui: &mut egui::Ui| theme::tool(ui, icon::TASKS, "Gestionnaire des tâches", false, false, tip);
+                    if ui.add_enabled_ui(may.keyboard, tasks).inner.clicked() {
                         for (scancode, down) in [(0x1D, true), (0x2A, true), (1, true), (1, false), (0x2A, false), (0x1D, false)] {
                             s.send(ClientMsg::Key { scancode, down });
                         }
@@ -671,6 +738,73 @@ impl Viewer {
             });
         });
         self.bar_rect = shown.response.rect;
+    }
+
+    /// Fenêtre d'échange de fichiers : une zone de dépôt, et ce qui est en cours.
+    fn files_window(&mut self, ui: &mut egui::Ui, win: &Window) {
+        let Some(s) = self.session.clone() else { return };
+        let may = self.may();
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(20)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::glyph(icon::FILES, 20.0, theme::ACCENT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.quit |= theme::danger(ui, icon::LEAVE, "Quitter", false).on_hover_text("Quitter").clicked();
+                    let tip = "Voir et piloter l'écran de l'autre poste";
+                    let see = |ui: &mut egui::Ui| theme::button(ui, icon::MONITOR, "Voir son écran").on_hover_text(tip);
+                    let seen = ui.add_enabled_ui(self.rights.screen, see).inner.on_disabled_hover_text("L'autre poste ne le permet pas");
+                    if seen.clicked() {
+                        self.files = false;
+                        s.take_control();
+                        s.send(ClientMsg::Settings(self.settings));
+                        win.set_title(&format!("{} - Vifdesk", self.target));
+                        win.set_min_inner_size(Some(winit::dpi::LogicalSize::new(480.0, 320.0)));
+                        let _ = win.request_inner_size(winit::dpi::LogicalSize::new(1280.0, 760.0));
+                        self.bar_until = Instant::now() + Duration::from_secs(4);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(theme::strong(&s.host_name, 18.0)).truncate());
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            let color = if self.hover && may.files { theme::ACCENT } else { theme::LINE };
+            theme::card().stroke(egui::Stroke::new(1.0, color)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(theme::glyph(icon::UPLOAD, 34.0, if may.files { theme::ACCENT } else { theme::MUTED }));
+                    if may.files {
+                        ui.label(theme::strong("Déposez ici des fichiers ou des dossiers", 16.0));
+                        ui.label(theme::muted("Ou copiez-les sur ce PC, puis Ctrl+V dans cette fenêtre."));
+                    } else {
+                        ui.label(theme::strong("L'autre poste ne permet pas les fichiers", 16.0));
+                        ui.label(theme::muted("L'échange reprendra dès que la personne sur place l'autorisera."));
+                    }
+                    ui.add_space(4.0);
+                    if ui.add_enabled_ui(may.files, |ui| theme::primary(ui, icon::FOLDER, "Choisir des fichiers").clicked()).inner {
+                        self.pick_files();
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+            if let Some((text, t)) = &self.notice {
+                let left = NOTICE.saturating_sub(t.elapsed());
+                if left.is_zero() {
+                    self.notice = None;
+                } else {
+                    ui.ctx().request_repaint_after(left);
+                    theme::status(ui, if self.good { theme::ACCENT } else { theme::DANGER }, text);
+                }
+            }
+            if self.transfers.is_empty() {
+                ui.add_space(6.0);
+                ui.label(theme::muted(format!(
+                    "Tout arrive dans le dossier Téléchargements de {}. Pour recevoir : les fichiers copiés sur l'autre poste (Ctrl+C) apparaissent ici.",
+                    s.host_name
+                )));
+            }
+            theme::scroll().show(ui, |ui| self.transfers.list(ui, &s, false));
+        });
     }
 
     fn stats(&mut self, ui: &mut egui::Ui) {
@@ -707,7 +841,7 @@ impl Viewer {
     }
 
     fn sync_cursor(&self, win: &Window) {
-        if !self.live() || self.over_ui(win) {
+        if !self.live() || self.files || !self.may().screen || self.over_ui(win) {
             win.set_cursor_visible(true);
             win.set_cursor(winit::window::CursorIcon::Default);
             return;
@@ -791,15 +925,35 @@ impl View for Viewer {
             }
             return false;
         }
+        if self.files {
+            match ev {
+                WindowEvent::ModifiersChanged(m) => self.ctrl = m.state().control_key(),
+                WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                    let v = keys::scancode(event.physical_key) == Some(KEY_V);
+                    if v && self.ctrl && event.state == ElementState::Pressed && !event.repeat {
+                        match self.session.as_ref().and_then(|s| s.take_copied()) {
+                            Some(files) => self.dropped.extend(files),
+                            None => self.tell("Rien à coller : copiez d'abord des fichiers sur ce PC.".into(), false),
+                        }
+                        win.request_redraw();
+                    }
+                    return v;
+                }
+                WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled | WindowEvent::DroppedFile(_) => {}
+                _ => return false,
+            }
+        }
+        let may = self.may();
         match ev {
             WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled | WindowEvent::DroppedFile(_) => {
                 self.hover = matches!(ev, WindowEvent::HoveredFile(_));
-                if let WindowEvent::DroppedFile(p) = ev {
+                if let (WindowEvent::DroppedFile(p), true) = (ev, may.files) {
                     self.dropped.push(p.clone());
                 }
                 win.request_redraw();
                 true
             }
+            _ if self.files => false,
             WindowEvent::CursorMoved { position, .. } => {
                 let was = self.over_ui(win);
                 self.pointer = (position.x, position.y);
@@ -812,7 +966,7 @@ impl View for Viewer {
                         win.request_redraw();
                     }
                 } else if !is || !self.buttons.is_empty() {
-                    if let Some((x, y)) = self.place.normalize(position.x, position.y) {
+                    if let (Some((x, y)), true) = (self.place.normalize(position.x, position.y), may.mouse) {
                         self.send(ClientMsg::MouseMove { x, y });
                     }
                     if self.remote_pointer.take().is_some() {
@@ -855,6 +1009,9 @@ impl View for Viewer {
                     return false;
                 }
                 self.buttons.retain(|o| *o != b);
+                if !may.mouse {
+                    return true;
+                }
                 if down {
                     self.buttons.push(b);
                     self.keys.gestures.fetch_add(1, Ordering::Relaxed);
@@ -871,7 +1028,9 @@ impl View for Viewer {
                     MouseScrollDelta::PixelDelta(p) => (p.x * 2.0, p.y * 2.0),
                 };
                 let c = |v: f64| v.round().clamp(-12000.0, 12000.0) as i16;
-                self.send(ClientMsg::Wheel { dx: c(-x), dy: c(y) });
+                if may.mouse {
+                    self.send(ClientMsg::Wheel { dx: c(-x), dy: c(y) });
+                }
                 true
             }
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
@@ -898,10 +1057,23 @@ impl View for Viewer {
             return self.dialog(ui);
         }
         self.send_files();
+        if self.files {
+            return self.files_window(ui, win);
+        }
+        let may = self.may();
+        if !may.screen {
+            egui::Area::new(egui::Id::unique("masque")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(theme::glyph(icon::HIDDEN, 40.0, theme::MUTED));
+                    ui.label(theme::strong("L'autre poste ne montre pas son écran", 18.0));
+                    ui.label(theme::muted("Il apparaîtra ici dès que la personne sur place le permettra."));
+                });
+            });
+        }
         self.bar(ui, win);
         if let Some(s) = self.session.clone() {
-            self.transfers.ui(ui, &s, self.bar_shown);
-            if self.hover {
+            self.transfers.ui(ui, &s, self.bar_shown, may.clipboard);
+            if self.hover && may.files {
                 egui::Area::new(egui::Id::unique("depot")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ui.ctx(), |ui| {
                     notice(ui, icon::UPLOAD, theme::ACCENT, &format!("Déposer pour envoyer à {}", s.host_name));
                 });
@@ -912,7 +1084,7 @@ impl View for Viewer {
         }
         let k = win.scale_factor();
         self.drawing(ui, k);
-        if let Some((x, y)) = self.remote_pointer {
+        if let (Some((x, y)), true) = (self.remote_pointer, may.screen) {
             // Quelqu'un bouge la souris sur place : on montre où.
             let (x, y) = self.place.to_window(x, y);
             let at = egui::pos2((x / k) as f32, (y / k) as f32);
@@ -926,27 +1098,33 @@ impl View for Viewer {
             let height = ui.ctx().content_rect().height();
             low = low.min(self.transfers.rect.top() - height - 10.0).max(-0.75 * height);
         }
-        if self.local {
+        if self.local && (may.mouse || may.keyboard) {
             egui::Area::new(egui::Id::unique("main")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, low]).show(ui.ctx(), |ui| {
                 let text = "La personne sur place a la main. Vous la retrouvez 3 s après son dernier geste.";
                 notice(ui, icon::HAND, theme::ACCENT, text);
             });
         }
         if let Some((text, t)) = &self.notice {
-            let left = Duration::from_secs(6).saturating_sub(t.elapsed());
+            let left = NOTICE.saturating_sub(t.elapsed());
             if left.is_zero() {
                 self.notice = None;
             } else {
                 ui.ctx().request_repaint_after(left);
                 egui::Area::new(egui::Id::unique("avis")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, if self.local { low - 60.0 } else { low }]).show(ui.ctx(), |ui| {
-                    notice(ui, icon::WARNING, theme::DANGER, text);
+                    let (glyph, color) = if self.good { (icon::CHECK, theme::ACCENT) } else { (icon::WARNING, theme::DANGER) };
+                    notice(ui, glyph, color, text);
                 });
             }
         }
     }
 
     fn paint(&mut self, gl: &glow::Context, win: &Window) {
+        let shown = self.may().screen;
         let Some(s) = &self.session else { return };
+        if !shown {
+            self.place = Placement::default();
+            return;
+        }
         if self.quad.is_none() {
             match Quad::new(gl) {
                 Ok(q) => self.quad = Some(q),

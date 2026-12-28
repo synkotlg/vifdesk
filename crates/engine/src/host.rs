@@ -17,7 +17,8 @@ use tokio::sync::{mpsc, watch};
 use vifdesk_core::auth::{self, Secret, Throttle, WrongPassword};
 use vifdesk_core::codec::{EncodeParams, Encoder, FrameRef, Half};
 use vifdesk_core::proto::{
-    self, ClientMsg, DeskId, DisplayInfo, FileAsk, HostMsg, Tool, Verdict, MAX_CLIPBOARD, MAX_CONTROL_MSG, MAX_POINTS, PEN_COLOR,
+    self, ClientMsg, DeskId, DisplayInfo, FileAsk, HostMsg, Purpose, Rights, Tool, Verdict, MAX_CLIPBOARD, MAX_CONTROL_MSG,
+    MAX_POINTS, PEN_COLOR,
 };
 use vifdesk_core::quic::{Bound, Identity};
 use vifdesk_core::quinn::{Connection, Incoming, RecvStream, SendStream};
@@ -49,6 +50,8 @@ pub struct HostOptions {
     pub peers: Option<PathBuf>,
     /// Invités déjà venus, qui entrent sans nouveau code.
     pub guests: Vec<SocketAddrV4>,
+    /// Ce qui est permis au début de chaque session.
+    pub rights: Rights,
 }
 
 #[derive(Clone, Debug)]
@@ -63,7 +66,10 @@ pub enum HostEvent {
     Invite(Invite),
     /// Invité à garder dans [`HostOptions::guests`].
     Guest(SocketAddrV4),
-    SessionStarted { session: u32, name: String, addr: SocketAddr },
+    /// `control` : faux pour une session de fichiers, qui ne voit pas l'écran.
+    SessionStarted { session: u32, name: String, addr: SocketAddr, control: bool },
+    /// Une session de fichiers demande maintenant l'écran.
+    Control { session: u32 },
     /// Fichiers envoyés par le client, rangés dans le dossier de réception.
     Received { session: u32, count: usize, first: PathBuf },
     SessionEnded { session: u32 },
@@ -80,7 +86,8 @@ struct Shared {
     name: String,
     secrets: RwLock<Vec<Secret>>,
     throttle: Mutex<Throttle>,
-    sessions: Mutex<BTreeMap<u32, Connection>>,
+    sessions: Mutex<BTreeMap<u32, Open>>,
+    rights: RwLock<Rights>,
     next: AtomicU32,
     pending: AtomicUsize,
     /// Threads d'injection en vie : chacun relâche ses touches avant de finir.
@@ -131,6 +138,7 @@ impl Host {
         let shared = Arc::new(Shared {
             name: o.name,
             secrets: RwLock::new(o.secrets),
+            rights: RwLock::new(o.rights),
             throttle: Mutex::default(),
             sessions: Mutex::default(),
             next: AtomicU32::new(1),
@@ -277,9 +285,21 @@ impl Host {
         *self.shared.secrets.write().unwrap() = s;
     }
 
+    /// Ce qui est permis au début des prochaines sessions.
+    pub fn set_default_rights(&self, r: Rights) {
+        *self.shared.rights.write().unwrap() = r;
+    }
+
+    /// Change tout de suite ce qui est permis dans une session.
+    pub fn set_rights(&self, session: u32, r: Rights) {
+        if let Some(s) = self.shared.sessions.lock().unwrap().get(&session) {
+            s.permit.send_modify(|p| p.rights = r);
+        }
+    }
+
     pub fn disconnect(&self, session: u32) {
-        if let Some(c) = self.shared.sessions.lock().unwrap().get(&session) {
-            c.close(0u32.into(), "session fermée par l'hôte".as_bytes());
+        if let Some(s) = self.shared.sessions.lock().unwrap().get(&session) {
+            s.conn.close(0u32.into(), "session fermée par l'hôte".as_bytes());
         }
     }
 }
@@ -377,7 +397,7 @@ async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>, door: Option<Arc<Door
             let login = tokio::time::timeout(LOGIN_TIMEOUT, admit(inc, &shared, door.is_some())).await;
             shared.pending.fetch_sub(1, Ordering::Relaxed);
             match login {
-                Ok(Ok(Some((conn, name, tx, rx)))) => {
+                Ok(Ok(Some((conn, guest, tx, rx)))) => {
                     if let (Some(d), Some(at)) = (door, door::guest_of(&conn)) {
                         d.entered(at);
                         let mut g = shared.guests.lock().unwrap();
@@ -387,7 +407,7 @@ async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>, door: Option<Arc<Door
                         drop(g);
                         (shared.events)(HostEvent::Guest(at));
                     }
-                    session(conn, name, tx, rx, &shared).await
+                    session(conn, guest, tx, rx, &shared).await
                 }
                 Ok(Ok(None)) => {}
                 Ok(Err(e)) => log::info!("connexion de {addr} refusée : {e:#}"),
@@ -397,7 +417,7 @@ async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>, door: Option<Arc<Door
     }
 }
 
-async fn admit(inc: Incoming, shared: &Shared, by_door: bool) -> Result<Option<(Connection, String, SendStream, RecvStream)>> {
+async fn admit(inc: Incoming, shared: &Shared, by_door: bool) -> Result<Option<(Connection, Guest, SendStream, RecvStream)>> {
     // Le client doit d'abord prouver qu'il reçoit bien à cette adresse : on ne peut donc pas bloquer
     // quelqu'un d'autre en usurpant la sienne.
     if !inc.remote_address_validated() {
@@ -437,9 +457,9 @@ async fn admit(inc: Incoming, shared: &Shared, by_door: bool) -> Result<Option<(
     }
     let secrets = shared.secrets.read().unwrap().clone();
     match auth::accept(&conn, &mut tx, &mut rx, &shared.name, &secrets).await {
-        Ok(name) => {
+        Ok((name, purpose)) => {
             shared.throttle.lock().unwrap().success(ip);
-            Ok(Some((conn, name, tx, rx)))
+            Ok(Some((conn, Guest { name, purpose }, tx, rx)))
         }
         Err(e) => {
             if !e.is::<WrongPassword>() {
@@ -452,6 +472,11 @@ async fn admit(inc: Incoming, shared: &Shared, by_door: bool) -> Result<Option<(
     }
 }
 
+struct Guest {
+    name: String,
+    purpose: Purpose,
+}
+
 /// État de la souris partagé entre l'injection et le suivi du curseur.
 #[derive(Default)]
 struct Pointer {
@@ -461,33 +486,99 @@ struct Pointer {
     injected: Mutex<Option<((i32, i32), Instant)>>,
 }
 
-async fn session(conn: Connection, name: String, mut tx: SendStream, _login: RecvStream, shared: &Arc<Shared>) {
+/// Ce qui est permis dans une session, et si le client a demandé à voir l'écran.
+#[derive(Clone, Copy)]
+struct Permit {
+    rights: Rights,
+    control: bool,
+}
+
+impl Permit {
+    fn now(&self) -> Rights {
+        self.rights.during(self.control)
+    }
+}
+
+/// Session ouverte.
+struct Open {
+    conn: Connection,
+    permit: Arc<watch::Sender<Permit>>,
+}
+
+/// Fichiers copiés sur ce poste, que le client peut demander, et leur numéro.
+type Copied = Arc<Mutex<(u32, Vec<PathBuf>)>>;
+
+/// Ce qui ne tourne que pour un contrôle : capture et injection.
+struct Control {
+    session: u32,
+    screen: Screen,
+    actions: std::sync::mpsc::Receiver<Action>,
+    input: std::sync::mpsc::Sender<Action>,
+    alive: Arc<AtomicUsize>,
+    local: Arc<Local>,
+}
+
+impl Control {
+    fn start(self) -> std::thread::JoinHandle<()> {
+        let Self { session, mut screen, actions, input, alive, local } = self;
+        let (pointer, ctl) = (screen.pointer.clone(), screen.ctl.clone());
+        alive.fetch_add(1, Ordering::AcqRel);
+        std::thread::Builder::new()
+            .name("vifdesk-input".into())
+            .spawn(move || {
+                local.join(session, input);
+                input_loop(actions, &pointer, &ctl, &local);
+                local.leave(session);
+                alive.fetch_sub(1, Ordering::AcqRel);
+            })
+            .expect("création de thread");
+        std::thread::Builder::new()
+            .name("vifdesk-video".into())
+            .spawn(move || {
+                if let Err(e) = screen.run() {
+                    log::error!("capture arrêtée : {e:#}");
+                    screen.conn.close(1u32.into(), format!("capture d'écran impossible : {e:#}").as_bytes());
+                }
+            })
+            .expect("création de thread")
+    }
+}
+
+async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: RecvStream, shared: &Arc<Shared>) {
     let session = shared.next.fetch_add(1, Ordering::Relaxed);
-    shared.sessions.lock().unwrap().insert(session, conn.clone());
     let addr = conn.remote_address();
-    log::info!("session {session} : {name} ({addr})");
-    (shared.events)(HostEvent::SessionStarted { session, name, addr });
+    let control = guest.purpose == Purpose::Control;
+    let (permit, mut changes) = watch::channel(Permit { rights: *shared.rights.read().unwrap(), control });
+    let permit = Arc::new(permit);
+    shared.sessions.lock().unwrap().insert(session, Open { conn: conn.clone(), permit: permit.clone() });
+    log::info!("session {session} : {} ({addr}), {:?}", guest.name, guest.purpose);
+    (shared.events)(HostEvent::SessionStarted { session, name: guest.name, addr, control });
+    // Sous Windows, les envois espacés de QUIC demandent des minuteries précises, même pour de simples fichiers.
+    let _boost = platform::Boost::new();
 
     let flow = Arc::new(Flow::default());
+    flow.set_rights(permit.borrow().now());
     let pointer = Arc::new(Pointer::default());
     let (ctl, mut ctl_rx) = mpsc::unbounded_channel::<HostMsg>();
     let (video, video_rx) = mpsc::channel::<Vec<u8>>(1);
+    let _ = ctl.send(HostMsg::Rights(permit.borrow().rights));
 
-    // Fichiers copiés ici, que le client peut demander, et leur numéro.
-    let copied = Arc::new(Mutex::new((0u32, Vec::new())));
+    let copied = Copied::default();
     let clip = {
-        let (ctl, copied) = (ctl.clone(), copied.clone());
+        let (ctl, copied, permit) = (ctl.clone(), copied.clone(), permit.clone());
         clip::spawn(move |i| {
+            let may = permit.borrow().now();
             let mut c = copied.lock().unwrap();
             let had = !std::mem::take(&mut c.1).is_empty();
             let files = match i {
                 Item::Files(f) => {
-                    let o = files::offer(c.0 + 1, &f);
-                    *c = (o.id, f);
-                    Some(o)
+                    *c = (c.0 + 1, f);
+                    may.files.then(|| files::offer(c.0, &c.1))
                 }
                 Item::Text(t) => {
-                    let _ = ctl.send(HostMsg::Clipboard(t));
+                    if may.clipboard {
+                        let _ = ctl.send(HostMsg::Clipboard(t));
+                    }
                     None
                 }
                 Item::Other => None,
@@ -497,34 +588,22 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, _login: Rec
             }
         })
     };
-    let screen = {
-        let (flow, pointer, ctl, conn) = (flow.clone(), pointer.clone(), ctl.clone(), conn.clone());
-        std::thread::Builder::new()
-            .name("vifdesk-video".into())
-            .spawn(move || {
-                let mut s = Screen { flow, pointer, ctl, conn, video };
-                if let Err(e) = s.run() {
-                    log::error!("capture arrêtée : {e:#}");
-                    s.conn.close(1u32.into(), format!("capture d'écran impossible : {e:#}").as_bytes());
-                }
-            })
-            .expect("création de thread")
-    };
-    let (input, input_rx) = std::sync::mpsc::channel::<Action>();
-    {
-        let (pointer, ctl, alive, local, tx) =
-            (pointer.clone(), ctl.clone(), shared.inputs.clone(), shared.local.clone(), input.clone());
-        alive.fetch_add(1, Ordering::AcqRel);
-        std::thread::Builder::new()
-            .name("vifdesk-input".into())
-            .spawn(move || {
-                local.join(session, tx);
-                input_loop(input_rx, &pointer, &ctl, &local);
-                local.leave(session);
-                alive.fetch_sub(1, Ordering::AcqRel);
-            })
-            .expect("création de thread");
+    let (input, actions) = std::sync::mpsc::channel::<Action>();
+    let _ = input.send(Action::Rights(permit.borrow().now()));
+    let mut parts = Some(Control {
+        session,
+        screen: Screen { flow: flow.clone(), pointer: pointer.clone(), ctl: ctl.clone(), conn: conn.clone(), video },
+        actions,
+        input: input.clone(),
+        alive: shared.inputs.clone(),
+        local: shared.local.clone(),
+    });
+    let mut screen = None;
+    if control {
+        screen = parts.take().map(Control::start);
     }
+    // Fermer la fenêtre de dessin efface tout.
+    let board = Mutex::new(None);
 
     // Le contrôle passe toujours avant l'image.
     let _ = tx.set_priority(10);
@@ -535,35 +614,63 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, _login: Rec
         Ok::<_, anyhow::Error>(())
     };
     let images = async {
-        let mut s = rescue::Tx::new(conn.clone(), conn.open_uni().await?);
         let mut rx = video_rx;
+        let mut s = rescue::Tx::new(conn.clone(), conn.open_uni().await?);
         while let Some(p) = rx.recv().await {
             s.send(&p).await?;
         }
         Ok::<_, anyhow::Error>(())
     };
+    let rights = async {
+        let mut was = changes.borrow_and_update().now();
+        while changes.changed().await.is_ok() {
+            let p = *changes.borrow_and_update();
+            let now = p.now();
+            let _ = ctl.send(HostMsg::Rights(p.rights));
+            let _ = input.send(Action::Rights(now));
+            flow.set_rights(now);
+            if !now.drawing {
+                *board.lock().unwrap() = None;
+            }
+            if now.files != was.files {
+                let c = copied.lock().unwrap();
+                let offer = (now.files && !c.1.is_empty()).then(|| files::offer(c.0, &c.1));
+                let _ = ctl.send(HostMsg::Files(offer));
+            }
+            was = now;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
     let reader = async {
-        let mut board = None;
-        let mut rx = rescue::Rx::new(conn.clone(), conn.accept_uni().await?, MAX_CONTROL_MSG);
+        let mut rx = rescue::Rx::new(conn.clone(), MAX_CONTROL_MSG);
         loop {
-            match proto::parse(&rx.recv().await?)? {
+            let m = proto::parse(&rx.recv().await?)?;
+            let may = permit.borrow().now();
+            match m {
                 ClientMsg::FrameAck { seq } => flow.ack(seq),
                 ClientMsg::Settings(s) => flow.set_settings(s),
                 ClientMsg::SelectDisplay(n) => {
-                    board = None;
+                    *board.lock().unwrap() = None;
                     flow.set_display(n as usize);
                 }
-                ClientMsg::Draw { tool, start, points } => {
-                    if let Err(e) = draw(&mut board, &pointer, tool, start, &points) {
+                ClientMsg::Draw { tool, start, points } if may.drawing => {
+                    if let Err(e) = draw(&mut board.lock().unwrap(), &pointer, tool, start, &points) {
                         let _ = ctl.send(HostMsg::Notice(format!("dessin impossible sur ce poste : {e:#}")));
                     }
                 }
-                // Fermer la fenêtre de dessin efface tout.
-                ClientMsg::ClearDrawing => board = None,
-                ClientMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => clip.text(t),
-                ClientMsg::Clipboard(_) => {}
+                ClientMsg::ClearDrawing => *board.lock().unwrap() = None,
+                ClientMsg::Clipboard(t) if may.clipboard && t.len() <= MAX_CLIPBOARD => clip.text(t),
+                ClientMsg::Draw { .. } | ClientMsg::Clipboard(_) => {}
+                ClientMsg::Control => {
+                    let Some(c) = parts.take() else { continue };
+                    screen = Some(c.start());
+                    permit.send_modify(|p| p.control = true);
+                    log::info!("session {session} : demande l'écran");
+                    (shared.events)(HostEvent::Control { session });
+                }
                 // Sans contrôle possible sur ce poste, l'invité peut encore regarder.
-                m => drop(input.send(Action::Client(m))),
+                m if may.mouse || may.keyboard => drop(input.send(Action::Client(m))),
+                _ => {}
             }
         }
         #[allow(unreachable_code)]
@@ -572,7 +679,7 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, _login: Rec
     let transfers = async {
         loop {
             let (tx, rx) = conn.accept_bi().await?;
-            tokio::spawn(transfer(tx, rx, copied.clone(), clip.clone(), session, shared.clone()));
+            tokio::spawn(transfer(tx, rx, copied.clone(), clip.clone(), session, permit.subscribe(), shared.clone()));
         }
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())
@@ -580,6 +687,7 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, _login: Rec
     let end = tokio::select! {
         r = writer => r,
         r = images => r,
+        r = rights => r,
         r = reader => r,
         r = transfers => r,
     };
@@ -590,7 +698,9 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, _login: Rec
     flow.stop();
     let _ = input.send(Action::Stop);
     shared.sessions.lock().unwrap().remove(&session);
-    let _ = tokio::task::spawn_blocking(move || screen.join()).await;
+    if let Some(t) = screen {
+        let _ = tokio::task::spawn_blocking(move || t.join()).await;
+    }
     (shared.events)(HostEvent::SessionEnded { session });
 }
 
@@ -598,18 +708,23 @@ async fn session(conn: Connection, name: String, mut tx: SendStream, _login: Rec
 async fn transfer(
     mut tx: SendStream,
     mut rx: RecvStream,
-    copied: Arc<Mutex<(u32, Vec<PathBuf>)>>,
+    copied: Copied,
     clip: clip::Clip,
     session: u32,
+    permit: watch::Receiver<Permit>,
     shared: Arc<Shared>,
 ) {
     let _ = tx.set_priority(files::PRIORITY);
+    let discard = Arc::new(AtomicBool::new(false));
     let work = async {
         match files::get(&mut rx, 64).await? {
             FileAsk::Push => {
-                let s = files::receive(&mut tx, &mut rx, downloads(), Default::default(), |_| {}).await?;
+                let s = files::receive(&mut tx, &mut rx, downloads(), discard.clone(), |_| {}).await?;
                 let first = s.paths[0].clone();
-                clip.files(s.paths).await;
+                // Prêts à coller, sauf si le client n'a pas à toucher au presse-papiers.
+                if permit.borrow().now().clipboard {
+                    clip.files(s.paths).await;
+                }
                 files::done(&mut tx).await?;
                 log::info!("session {session} : {} fichiers reçus", s.count);
                 (shared.events)(HostEvent::Received { session, count: s.count, first });
@@ -629,8 +744,26 @@ async fn transfer(
         }
         Ok::<_, anyhow::Error>(())
     };
-    if let Err(e) = work.await {
-        log::info!("session {session}, échange de fichiers : {e:#}");
+    let mut watched = permit.clone();
+    let withdrawn = async {
+        if watched.wait_for(|p| !p.now().files).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let end = tokio::select! {
+        biased;
+        () = withdrawn => None,
+        r = work => Some(r),
+    };
+    match end {
+        Some(Ok(())) => {}
+        Some(Err(e)) => log::info!("session {session}, échange de fichiers : {e:#}"),
+        None => {
+            // Rien ne reste de ce qui n'est plus permis.
+            discard.store(true, Ordering::Release);
+            log::info!("session {session} : échange de fichiers refusé");
+            let _ = tx.reset(files::REFUSED);
+        }
     }
     // Laisse partir le dernier message avant de fermer le flux.
     let _ = tx.finish();
@@ -644,6 +777,8 @@ enum Action {
     Client(ClientMsg),
     /// Quelqu'un vient d'agir sur place.
     Local,
+    /// Ce qui est permis à partir de maintenant.
+    Rights(Rights),
     /// La session est finie.
     Stop,
 }
@@ -735,6 +870,7 @@ fn input_loop(rx: std::sync::mpsc::Receiver<Action>, pointer: &Pointer, ctl: &mp
     };
     let mut warned: Option<Instant> = None;
     let mut paused = false;
+    let mut may = Rights::default();
     let mut next = None;
     loop {
         let action = match (next.take(), paused) {
@@ -749,8 +885,17 @@ fn input_loop(rx: std::sync::mpsc::Receiver<Action>, pointer: &Pointer, ctl: &mp
                 Err(RecvTimeoutError::Disconnected) => return,
             },
         };
-        if let Action::Stop = action {
-            return;
+        match action {
+            Action::Stop => return,
+            Action::Rights(r) => {
+                // Une touche tenue le resterait : le client ne peut plus la relâcher.
+                if may.mouse && !r.mouse || may.keyboard && !r.keyboard {
+                    input.release_all();
+                }
+                may = r;
+                continue;
+            }
+            _ => {}
         }
         let hold = local.hold().is_some();
         if hold != paused {
@@ -762,7 +907,12 @@ fn input_loop(rx: std::sync::mpsc::Receiver<Action>, pointer: &Pointer, ctl: &mp
             let _ = ctl.send(HostMsg::LocalControl(paused));
         }
         let Action::Client(mut m) = action else { continue };
-        if paused {
+        let allowed = match m {
+            ClientMsg::MouseMove { .. } | ClientMsg::MouseButton { .. } | ClientMsg::Wheel { .. } => may.mouse,
+            ClientMsg::Key { .. } => may.keyboard,
+            _ => true,
+        };
+        if paused || !allowed {
             continue;
         }
         // Les déplacements en retard sont sautés : seule compte la dernière position avant l'action suivante.
@@ -818,7 +968,6 @@ fn now_ms(start: Instant) -> u64 {
 impl Screen {
     fn run(&mut self) -> Result<()> {
         let _awake = platform::KeepAwake::new();
-        let _boost = platform::Boost::new();
         let start = Instant::now();
         let mut enc = Encoder::new()?;
         let mut rate = Rate::new();
@@ -828,6 +977,9 @@ impl Screen {
         let mut noticed = false;
         let mut announced: Option<(Vec<Display>, usize)> = None;
         'capture: loop {
+            if !self.flow.shown() {
+                return Ok(());
+            }
             // (Re)création : début de session, changement d'écran, de résolution ou de bureau.
             let opened = platform::displays().and_then(|list| {
                 let n = self.flow.view().0;
@@ -873,6 +1025,8 @@ impl Screen {
                 let t = Instant::now();
                 match self.flow.wait(Duration::from_millis(100)) {
                     Credit::Stop => return Ok(()),
+                    // La capture se ferme : rien n'est lu de l'écran tant qu'il n'est pas montré.
+                    Credit::Hidden => continue 'capture,
                     Credit::Ready => {
                         rate.blocked(t.elapsed());
                         waited += t.elapsed();
@@ -1036,6 +1190,7 @@ mod tests {
                 memo: None,
                 peers: None,
                 guests: Vec::new(),
+                rights: Rights::default(),
             };
             Host::start(o, |_| {}).unwrap()
         };
@@ -1048,5 +1203,100 @@ mod tests {
             drop(host);
             drop(conn);
         }
+    }
+
+    /// Une session de fichiers n'ouvre ni l'écran ni les commandes, et l'hôte peut lui retirer les fichiers à tout moment.
+    #[test]
+    fn fichiers_sans_controle_et_autorisations() {
+        use crate::client::{self, Event, Step, Target};
+        let rt = crate::runtime().unwrap();
+        let _guard = rt.enter();
+        let tmp = std::env::temp_dir().join(format!("vifdesk-droits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("recus")).unwrap();
+        std::env::set_var("VIFDESK_RECUS", tmp.join("recus"));
+        std::fs::write(tmp.join("note.txt"), "bonjour").unwrap();
+        // Assez gros pour être encore en route quand l'autorisation est retirée.
+        std::fs::File::create(tmp.join("gros.bin")).unwrap().set_len(8 << 30).unwrap();
+        let o = HostOptions {
+            name: "essai".into(),
+            id: DeskId::random(),
+            identity: Identity::generate().unwrap(),
+            port: 0,
+            secrets: vec![Secret::new("mot de passe")],
+            relay: String::new(),
+            relay_key: String::new(),
+            internet: false,
+            memo: None,
+            peers: None,
+            guests: Vec::new(),
+            rights: Rights { drawing: false, ..Default::default() },
+        };
+        let (tx, host_events) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let host = Host::start(o, move |e| drop(tx.lock().unwrap().send(e))).unwrap();
+        let (tx, events) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let wait = Duration::from_secs(20);
+        let s = rt.block_on(async {
+            let me = client::Me { id: DeskId::random(), peers: None };
+            let link = client::dial(&Target::Addr(format!("127.0.0.1:{}", host.port())), &Default::default(), me, |_| {}).await.unwrap();
+            let password = auth::Credential::Password("mot de passe".into());
+            let events = move |e| drop(tx.lock().unwrap().send(e));
+            link.login("invité", password, Purpose::Files, events).await.ok().unwrap()
+        });
+        let session = loop {
+            match host_events.recv_timeout(wait).unwrap() {
+                HostEvent::SessionStarted { session, control, .. } => {
+                    assert!(!control);
+                    break session;
+                }
+                _ => continue,
+            }
+        };
+        let next = |what: &str| loop {
+            match events.recv_timeout(wait).unwrap_or_else(|_| panic!("{what} : rien")) {
+                Event::Frame | Event::Displays { .. } | Event::LocalControl(_) | Event::Cursor(_) => panic!("{what} : écran ouvert"),
+                Event::Closed { why, .. } => panic!("{what} : fermé, {why}"),
+                Event::Rights(r) => return Err(r),
+                Event::Transfer { step: Step::Done(_), .. } => return Ok(None),
+                Event::Transfer { step: Step::Failed(why), .. } => return Ok(Some(why)),
+                _ => {}
+            }
+        };
+        assert!(!next("droits").unwrap_err().drawing);
+        s.push(vec![tmp.join("note.txt")]);
+        assert_eq!(next("envoi"), Ok(None));
+        assert_eq!(std::fs::read(tmp.join("recus/note.txt")).unwrap(), b"bonjour");
+        // Retirés en plein envoi : il s'arrête et rien n'en reste.
+        s.push(vec![tmp.join("gros.bin")]);
+        loop {
+            if let Event::Transfer { step: Step::Running(p), .. } = events.recv_timeout(wait).unwrap() {
+                if p.done > 0 {
+                    break;
+                }
+            }
+        }
+        let none = Rights { files: false, ..Default::default() };
+        host.set_rights(session, none);
+        let mut seen = [next("retrait"), next("retrait")];
+        seen.sort_by_key(Result::is_ok);
+        assert_eq!(seen[0], Err(none));
+        assert!(seen[1].as_ref().unwrap().as_ref().unwrap().contains("n'autorise pas"), "{:?}", seen[1]);
+        s.push(vec![tmp.join("note.txt")]);
+        assert!(next("refus").unwrap().unwrap().contains("n'autorise pas"));
+        let left = || std::fs::read_dir(tmp.join("recus")).unwrap().count();
+        let end = Instant::now() + Duration::from_secs(5);
+        while left() > 1 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(left(), 1);
+        host.set_rights(session, Rights::default());
+        assert_eq!(next("rendus"), Err(Rights::default()));
+        s.push(vec![tmp.join("note.txt")]);
+        assert_eq!(next("de nouveau"), Ok(None));
+        drop(s);
+        drop(host);
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

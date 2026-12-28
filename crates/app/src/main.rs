@@ -4,6 +4,7 @@
 mod home;
 mod keys;
 mod quad;
+mod rights;
 mod shell;
 mod theme;
 mod transfers;
@@ -25,6 +26,7 @@ const HELP: &str = "\
 Vifdesk : contrôle de poste à distance
 
   vifdesk                    ouvre la fenêtre d'accueil
+  vifdesk files CIBLE        échange des fichiers avec un poste, sans voir ni contrôler son écran
   vifdesk view CIBLE         contrôle un poste (identifiant à 9 chiffres ou adresse[:port])
   vifdesk host               partage ce poste sans fenêtre
   vifdesk password           définit le mot de passe permanent, lu sur l'entrée standard
@@ -47,7 +49,7 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,quinn=warn,winit=warn")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let window = matches!(args[..], [] | ["view", ..]);
+    let window = matches!(args[..], [] | ["view" | "files", ..]);
     if window {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -82,7 +84,14 @@ fn run(args: &[&str]) -> Result<()> {
             let target = target.join(" ").parse()?;
             shell::run(
                 shell::WindowSpec { title: format!("{target} - Vifdesk"), size: (1280.0, 760.0), min: (480.0, 320.0) },
-                viewer::Viewer::new(target)?,
+                viewer::Viewer::new(target, false)?,
+            )
+        }
+        ["files", target @ ..] if !target.is_empty() => {
+            let target = target.join(" ").parse()?;
+            shell::run(
+                shell::WindowSpec { title: format!("Fichiers, {target} - Vifdesk"), size: (560.0, 600.0), min: (440.0, 420.0) },
+                viewer::Viewer::new(target, true)?,
             )
         }
         ["host"] => host(),
@@ -215,6 +224,7 @@ fn host() -> Result<()> {
                     break;
                 }
                 host.set_internet(cfg.internet);
+                host.set_default_rights(cfg.rights);
                 host.set_secrets(cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect());
             }
         }

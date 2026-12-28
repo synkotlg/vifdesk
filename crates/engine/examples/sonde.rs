@@ -2,12 +2,16 @@
 //!
 //!   sonde hote <mot de passe> [port] [serveur] [clé]
 //!   sonde client <cible> <mot de passe> [secondes] [serveur] [clé] < actions
+//!   sonde fichiers <cible> <mot de passe> < actions      sans voir ni contrôler l'écran
 //!   sonde adresse                dit si un serveur STUN public donne l'adresse Internet, sans l'afficher
 //!   sonde parefeu                dit si le pare-feu Windows refuse les connexions vers ce programme
+//!
+//! L'hôte lit sur son entrée standard un code à laisser entrer, ou « droits SESSION ecran souris clavier... », seuls permis.
 //!
 //! Actions lues sur l'entrée standard, une par ligne :
 //!   move X Y (0..65535) | down | up | wheel DY | key CODE_HEXA | wait MS | shot FICHIER.ppm
 //!   envoie FICHIER|FICHIER... | recupere NUMERO (avec « + » à la suite du verbe : sans attendre la fin)
+//!   controle (demande l'écran après « fichiers ») | listen MS
 //!   clip TEXTE | latency N | pen X Y X Y ... | erase X Y X Y ... | clear
 
 use anyhow::{Context, Result};
@@ -41,6 +45,7 @@ fn main() -> Result<()> {
                     memo: None,
                     peers: Some(c.peers()),
                     guests: c.guests.clone(),
+                    rights: c.rights,
                 },
                 |e| {
                     if let host::HostEvent::Guest(at) = &e {
@@ -55,6 +60,21 @@ fn main() -> Result<()> {
             let door = h.clone();
             std::thread::spawn(move || {
                 for l in std::io::stdin().lock().lines().map_while(Result::ok) {
+                    if let Some((session, may)) = l.strip_prefix("droits ").and_then(|l| Some((l.split(' ').next()?.parse().ok()?, l))) {
+                        let on = |w: &str| may.split(' ').any(|m| m == w);
+                        let r = Rights {
+                            screen: on("ecran"),
+                            mouse: on("souris"),
+                            keyboard: on("clavier"),
+                            drawing: on("dessin"),
+                            clipboard: on("presse-papiers"),
+                            files: on("fichiers"),
+                            sound: on("son"),
+                        };
+                        door.set_rights(session, r);
+                        println!("droits de {session} : {r:?}");
+                        continue;
+                    }
                     println!("laisser entrer {l} : {:?}", door.let_in(&l).map_err(|e| e.to_string()));
                 }
             });
@@ -73,7 +93,8 @@ fn main() -> Result<()> {
             println!("adresse Internet trouvée, publique : {}", vifdesk_engine::hosting::is_public(ip));
             Ok(())
         }
-        "client" => {
+        "client" | "fichiers" => {
+            let purpose = if arg(0) == "client" { Purpose::Control } else { Purpose::Files };
             let target: Target = arg(1).parse()?;
             let relay = RelayConfig { host: arg(4), key: arg(5) };
             let (tx, rx) = channel();
@@ -84,13 +105,15 @@ fn main() -> Result<()> {
                 let link = dial(&target, &relay, me, |h| println!("indication : {h:?}")).await?;
                 println!("liaison {:?} vers {} en {:?}", link.via, link.addr, t.elapsed());
                 let tx = Mutex::new(tx);
-                link.login("sonde", Credential::Password(arg(2)), move |e| drop(tx.lock().unwrap().send(e)))
+                link.login("sonde", Credential::Password(arg(2)), purpose, move |e| drop(tx.lock().unwrap().send(e)))
                     .await
                     .map_err(|e| anyhow::anyhow!("{e:?}"))
             })?;
             let s = Arc::new(s);
-            wait_frame(&rx, Duration::from_secs(5))?;
-            println!("première image {:?} en {:?} chez {}", s.screen().size(), t.elapsed(), s.host_name);
+            if purpose == Purpose::Control {
+                wait_frame(&rx, Duration::from_secs(5))?;
+                println!("première image {:?} en {:?} chez {}", s.screen().size(), t.elapsed(), s.host_name);
+            }
             for line in std::io::stdin().lock().lines() {
                 act(&s, &rx, &line?)?;
             }
@@ -170,6 +193,7 @@ fn wait_frame(rx: &std::sync::mpsc::Receiver<Event>, max: Duration) -> Result<bo
             Ok(Event::Frame) => return Ok(true),
             Ok(Event::Closed { why: w, .. }) => anyhow::bail!("fermé : {w}"),
             Ok(Event::Notice(n)) => println!("avis : {n}"),
+            Ok(Event::Rights(r)) => println!("permis : {r:?}"),
             Ok(Event::Offer(o)) => println!("copiés sur l'hôte : {o:?}"),
             Ok(Event::LocalControl(on)) => println!("main {}", if on { "prise sur place" } else { "rendue" }),
             Ok(_) => {}
@@ -183,6 +207,7 @@ fn act(s: &Session, rx: &std::sync::mpsc::Receiver<Event>, line: &str) -> Result
     let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
     match cmd {
         "" => {}
+        "controle" => s.take_control(),
         "move" => {
             let (x, y) = rest.split_once(' ').context("move X Y")?;
             s.send(ClientMsg::MouseMove { x: x.parse()?, y: y.parse()? });

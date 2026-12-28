@@ -4,7 +4,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, str::FromStr};
 
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 /// Port UDP d'écoute par défaut d'un hôte.
 pub const HOST_PORT: u16 = 47110;
 /// Port UDP de découverte sur le réseau local.
@@ -76,6 +76,15 @@ pub struct PakeOffer {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Response {
     pub proofs: Vec<PakeProof>,
+    pub purpose: Purpose,
+}
+
+/// Ce que vient faire le client. Rien d'autre ne démarre chez l'hôte.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Control,
+    /// Échanger des fichiers, sans voir l'écran ni le piloter, jusqu'à un éventuel [`ClientMsg::Control`].
+    Files,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -96,6 +105,42 @@ pub enum Verdict {
 
 // ---------------------------------------------------------------------------------------------
 // Session.
+
+/// Ce que l'hôte permet à un client. Appliqué par l'hôte ; le client ne fait que le montrer.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(default)]
+pub struct Rights {
+    pub screen: bool,
+    pub mouse: bool,
+    pub keyboard: bool,
+    pub drawing: bool,
+    pub clipboard: bool,
+    pub files: bool,
+    pub sound: bool,
+}
+
+impl Default for Rights {
+    fn default() -> Self {
+        Self { screen: true, mouse: true, keyboard: true, drawing: true, clipboard: true, files: true, sound: true }
+    }
+}
+
+impl Rights {
+    /// Ce qui s'applique vraiment. Sans l'écran, personne ne pilote à l'aveugle ; une session de fichiers ne permet
+    /// rien d'autre.
+    pub fn during(self, control: bool) -> Self {
+        let seen = control && self.screen;
+        Self {
+            screen: seen,
+            mouse: seen && self.mouse,
+            keyboard: seen && self.keyboard,
+            drawing: seen && self.drawing,
+            clipboard: control && self.clipboard,
+            files: self.files,
+            sound: control && self.sound,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
@@ -121,11 +166,13 @@ pub enum Quality {
 pub struct Settings {
     pub quality: Quality,
     pub max_fps: u8,
+    /// Le client veut entendre le poste.
+    pub sound: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { quality: Quality::Auto, max_fps: 60 }
+        Self { quality: Quality::Auto, max_fps: 60, sound: true }
     }
 }
 
@@ -148,6 +195,8 @@ pub enum ClientMsg {
     /// Points à relier au trait en cours, ou à un nouveau trait, dans le repère de `MouseMove`.
     Draw { tool: Tool, start: bool, points: Vec<(u16, u16)> },
     ClearDrawing,
+    /// Une session de fichiers devient une session de contrôle.
+    Control,
 }
 
 /// Points acceptés dans un message `Draw` ; le reste est ignoré.
@@ -213,6 +262,8 @@ pub enum HostMsg {
     LocalControl(bool),
     /// Fichiers qui viennent d'être copiés sur l'hôte, à récupérer si le client le veut. `None` : ils n'y sont plus.
     Files(Option<Offer>),
+    /// Ce que l'hôte permet, au début puis à chaque changement.
+    Rights(Rights),
 }
 
 // ---------------------------------------------------------------------------------------------

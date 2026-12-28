@@ -91,6 +91,10 @@ fn run(args: &[&str]) -> Result<()> {
                 return Ok(());
             }
             let minimized = !args.is_empty();
+            // Déjà ouvert, peut-être réduit : le montrer plutôt qu'ouvrir une seconde fenêtre, qui ne partagerait rien.
+            if single_instance(&Config::load()?)?.is_none() && platform::find_twin("Vifdesk", !minimized) {
+                return Ok(());
+            }
             shell::run(
                 shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 600.0), min: (760.0, 460.0), local_only: true, minimized },
                 home::Home::new()?,

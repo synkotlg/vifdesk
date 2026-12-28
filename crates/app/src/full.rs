@@ -152,8 +152,13 @@ mod imp {
 
     /// Un service n'a pas de sortie texte. Le dossier n'est lisible que par un administrateur.
     fn log_to(name: &str) {
-        let file = service::settings_dir().and_then(|d| Ok(std::fs::File::create(d.join(name))?));
-        let Ok(file) = file else { return };
+        // À la suite du précédent : l'agent est relancé à chaque changement de session Windows.
+        let open = |d: std::path::PathBuf| {
+            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(d.join(name))?;
+            f.seek(std::io::SeekFrom::End(0))?;
+            anyhow::Ok(f)
+        };
+        let Ok(file) = service::settings_dir().and_then(open) else { return };
         crate::logger().target(env_logger::Target::Pipe(Box::new(Capped(file)))).init();
         std::panic::set_hook(Box::new(|p| log::error!("{p}")));
     }

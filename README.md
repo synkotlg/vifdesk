@@ -50,6 +50,8 @@ Les fichiers arrivent dans Téléchargements et sont prêts à être collés. Ri
 devient « nom (2) ». Si la liaison coupe, Vifdesk se reconnecte seul et l'envoi reprend où il en était. Fermé
 entre-temps, il reprend aussi quand on renvoie les mêmes fichiers dans les 7 jours. L'écran reste fluide pendant l'envoi.
 
+**Fenêtre déjà ouverte** : relancer Vifdesk la ramène devant, même réduite.
+
 **Changer de version** : si l'ancienne est encore ouverte, la nouvelle attend et prend le relais dès qu'on la ferme.
 Un fichier placé ailleurs ou renommé est un nouveau programme pour le pare-feu Windows, qui redemande l'autorisation.
 
@@ -222,7 +224,7 @@ Ce code n'a pas fait l'objet d'un audit de sécurité externe.
 ## Limites
 
 - Windows : sans « Accès complet », l'écran de connexion, les demandes d'autorisation (UAC) et les fenêtres d'administrateur ne
-  sont pas contrôlables. Devant l'écran de connexion, la personne sur place n'a pas la priorité de 3 secondes.
+  sont pas contrôlables. Devant ces écrans, la priorité de 3 secondes à la personne sur place n'est pas garantie.
 - L'affichage demande OpenGL 3.1, présent sur tout PC doté de son pilote graphique. Sans lui (machine
   virtuelle, bureau à distance), `vifdesk host` reste utilisable pour être contrôlé.
 - Pas de macOS ni de Wayland. Le micro n'est pas transmis.

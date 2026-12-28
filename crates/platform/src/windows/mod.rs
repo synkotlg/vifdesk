@@ -156,6 +156,38 @@ pub fn attach_console() {
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
+pub fn find_twin(title: &str, show: bool) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let Ok(me) = std::env::current_exe() else { return false };
+    let title = windows::core::HSTRING::from(title);
+    let mut at = None;
+    // SAFETY: `title` vit pendant les appels, le processus ouvert est fermé par `OwnedHandle`. Une fenêtre qui disparaît
+    // entre-temps fait seulement échouer l'appel suivant.
+    unsafe {
+        while let Ok(win) = FindWindowExW(None, at, None, &title) {
+            at = Some(win);
+            let mut pid = 0;
+            GetWindowThreadProcessId(win, Some(&mut pid));
+            if pid == std::process::id() {
+                continue;
+            }
+            let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { continue };
+            let p = OwnedHandle::from_raw_handle(p.0);
+            if agent::image(HANDLE(p.as_raw_handle())).is_ok_and(|i| agent::same_path(&i, &me)) {
+                if show {
+                    if IsIconic(win).as_bool() {
+                        let _ = ShowWindow(win, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(win);
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn alert(text: &str) {
     let text = windows::core::HSTRING::from(text);
     // SAFETY: les deux chaînes vivent pendant l'appel.

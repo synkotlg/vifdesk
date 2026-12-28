@@ -140,4 +140,4 @@ pour mesurer ce qu'il apporte.
 
 Un programme du poste contrôlé qui simule des clics (AutoHotkey) compte comme la personne sur place.
 IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de micro, pas d'image dans le presse-papiers. Sous
-Windows, l'écran UAC et l'écran de connexion demandent « Accès complet ». Devant eux, pas de priorité à la personne sur place.
+Windows, l'écran UAC et l'écran de connexion demandent « Accès complet ». Devant eux, la priorité à la personne sur place n'est pas garantie.

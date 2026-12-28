@@ -33,6 +33,9 @@ de connexion sans personne, s'y connecte, puis retire tout. Il change le mot de 
 journaux dans `preuves-acces`. L'UAC est désactivé sur ces machines : ses fenêtres passent par le même bureau sécurisé, mais n'y
 sont pas essayées.
 
+Pour rejouer un seul essai sans recompiler (3 minutes au lieu de 15) : un workflow temporaire qui prend l'artefact `essais` d'un
+passage précédent (`actions/download-artifact` avec `run-id`, `github-token` et le droit `actions: read`), à retirer ensuite.
+
 Le poste `son` du même workflow installe une carte son virtuelle, puis `scripts/verif-son.ps1` joue un la et l'écoute. Il est à
 part et sans accès au dépôt, car ce pilote vient d'un tiers. S'il échoue à l'installation, c'est souvent le site du pilote.
 

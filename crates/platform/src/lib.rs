@@ -133,6 +133,17 @@ pub fn attach_console() {
     imp::attach_console();
 }
 
+/// Cherche une fenêtre de ce titre ouverte par ce même programme, et la met devant si `show`. Faux s'il n'y en a pas.
+pub fn find_twin(title: &str, show: bool) -> bool {
+    #[cfg(windows)]
+    return imp::find_twin(title, show);
+    #[cfg(not(windows))]
+    {
+        let _ = (title, show);
+        false
+    }
+}
+
 /// Message d'erreur pour une application à fenêtre. Sous Windows, elle n'a pas de sortie texte
 /// visible quand on la lance par un double-clic.
 pub fn alert(text: &str) {

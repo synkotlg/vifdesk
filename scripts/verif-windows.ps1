@@ -405,13 +405,26 @@ if ($env:MESA) {
     # Remplacement de l'ancienne version : la seconde fenêtre, même réduite, prend le relais de la première.
     "`n== relais entre deux fenêtres"
     $env:VIFDESK_DIR = "$tmp/appli"
-    $un = Start-Process "$logiciel/vifdesk.exe" -PassThru -RedirectStandardError "$out/relais-1.log"
+    $w = Add-Type -Name Fenetre -Namespace Essai -PassThru -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+'@
+    $un = Start-Process "$logiciel/vifdesk.exe" 'reduit' -PassThru -RedirectStandardError "$out/relais-1.log"
     Start-Sleep 4
-    $deux = Start-Process "$logiciel/vifdesk.exe" -PassThru -RedirectStandardError "$out/relais-2.log"
+    $un.Refresh()
+    Verifier ($w::IsIconic($un.MainWindowHandle)) "ouverte réduite avec Windows"
+    # Le même programme relancé montre la fenêtre déjà ouverte.
+    $bis = Start-Process "$logiciel/vifdesk.exe" -PassThru -RedirectStandardError "$out/relais-bis.log"
+    Start-Sleep 3
+    Verifier ($bis.HasExited -and -not $w::IsIconic($un.MainWindowHandle)) "relancé, il ramène la fenêtre déjà ouverte"
+    if (-not $bis.HasExited) { $bis.Kill() }
+    # Une autre version se trouve ailleurs.
+    $neuf = New-Item -ItemType Directory -Force "$tmp/neuf"
+    Copy-Item "$logiciel/*" $neuf
+    $deux = Start-Process "$neuf/vifdesk.exe" -PassThru -RedirectStandardError "$out/relais-2.log"
     Start-Sleep 4
     Photo 'relais-avant'
     $deux.Refresh()
-    $w = Add-Type -Name Fenetre -Namespace Essai -PassThru -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);'
     [void]$w::ShowWindow($deux.MainWindowHandle, 6)
     [void]$un.CloseMainWindow()
     Start-Sleep 3

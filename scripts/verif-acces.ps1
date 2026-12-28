@@ -42,10 +42,10 @@ public static class Vue {
     [DllImport("user32.dll")] public static extern bool LockWorkStation();
 }
 '@
-function Client($nom, [string[]]$actions) {
+function Client($nom, [string[]]$actions, $port = 47110) {
     [IO.File]::WriteAllLines("$tmp/$nom.actions", $actions)
     $env:VIFDESK_DIR = "$tmp/client"
-    $c = Start-Process "$bin/examples/sonde.exe" 'client 127.0.0.1:47110 essai-local 0' -PassThru -NoNewWindow `
+    $c = Start-Process "$bin/examples/sonde.exe" "client 127.0.0.1:$port essai-local 0" -PassThru -NoNewWindow `
         -RedirectStandardInput "$tmp/$nom.actions" -RedirectStandardOutput "$out/$nom.txt" -RedirectStandardError "$out/$nom.log"
     [void]$c.WaitForExit(40000)
     if (-not $c.HasExited) { $c.Kill() }
@@ -88,7 +88,7 @@ $env:VIFDESK_DIR = "$tmp/hote"
 'essai-local' | & "$bin/vifdesk.exe" password | Out-Null
 $h = Start-Process $installe 'host' -PassThru -NoNewWindow -RedirectStandardOutput "$out/hote.txt" -RedirectStandardError "$out/hote.log"
 Start-Sleep 3
-Client 'avant' @('wait 1500', "shot $tmp/avant.ppm", 'listen 200', 'latency 10')
+Client 'avant' @('wait 1500', "shot $tmp/avant.ppm", 'listen 200')
 Voir 'avant'
 Verifier ((Get-Content -Raw "$out/avant.txt") -match 'complet : true') "l'invité sait que l'accès complet est là"
 # Même version ailleurs sur le disque : l'agent doit refuser de lui prêter ses droits.
@@ -98,7 +98,24 @@ Start-Sleep 2
 $env:VIFDESK_DIR = "$tmp/client"
 $r = 'listen 800' | & "$bin/examples/sonde.exe" client 127.0.0.1:47299 essai-local 0 2>$null | Out-String
 Verifier ($r -notmatch 'complet : true') "un autre programme n'obtient pas l'accès complet"
-$i.Kill()
+# Les gestes passent par l'agent pour l'hôte installé, et directement pour l'autre. Indicatif, dans une zone de texte.
+$champ = "$tmp/champ.ps1"
+[IO.File]::WriteAllText($champ, @'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$f = New-Object Windows.Forms.Form -Property @{ StartPosition = 'Manual'; Location = '100,100'; Size = '500,300'; TopMost = $true; Text = 'essai' }
+$f.Controls.Add((New-Object Windows.Forms.TextBox -Property @{ Multiline = $true; Dock = 'Fill'; WordWrap = $true }))
+[Windows.Forms.Application]::Run($f)
+'@)
+$c = Start-Process powershell "-STA -ExecutionPolicy Bypass -WindowStyle Hidden -File $champ" -PassThru
+for ($k = 0; $k -lt 40; $k++) { $c.Refresh(); if ($c.MainWindowTitle -eq 'essai') { break }; Start-Sleep -Milliseconds 250 }
+Start-Sleep 1
+foreach ($k in 1, 2) {
+    foreach ($v in @(@('agent', 47110), @('direct', 47299))) {
+        "    -- $($v[0])"
+        Client "touches-$($v[0])-$k" @('wait 700', 'move 22000 23000', 'wait 100', 'down', 'up', 'listen 500', 'latency 15') $v[1] | Select-String 'latence|Error'
+    }
+}
+foreach ($q in $c, $i) { if (-not $q.HasExited) { $q.Kill() } }
 
 "`n== session verrouillée"
 # Mot de passe connu d'elle seule, pour cette machine qui disparaît après l'essai.

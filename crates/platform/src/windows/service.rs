@@ -384,8 +384,11 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
     }
 }
 
+/// S'arrête quand cette valeur est abandonnée, ou si le service disparaît.
 struct Agent {
     process: OwnedHandle,
+    /// Un groupe par agent : Windows n'y accepte que des processus de la même session.
+    _job: OwnedHandle,
     session: u32,
     since: Instant,
 }
@@ -394,16 +397,9 @@ struct Agent {
 fn watch(ready: impl FnOnce()) -> Result<()> {
     // Transmis à l'agent par héritage, donc sans nom qu'un autre programme pourrait prendre.
     let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, bInheritHandle: true.into(), ..Default::default() };
-    // SAFETY: événements gardés jusqu'à la fin du processus ; le groupe ferme l'agent si le service disparaît.
-    let (stop, change, keys, job) = unsafe {
-        let stop = CreateEventW(Some(&sa), true, false, None)?;
-        let change = CreateEventW(None, false, false, None)?;
-        let keys = CreateEventW(Some(&sa), false, false, None)?;
-        let job = CreateJobObjectW(None, None)?;
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32)?;
-        (stop, change, keys, job)
+    // SAFETY: événements gardés jusqu'à la fin du processus.
+    let (stop, change, keys) = unsafe {
+        (CreateEventW(Some(&sa), true, false, None)?, CreateEventW(None, false, false, None)?, CreateEventW(Some(&sa), false, false, None)?)
     };
     let _ = EVENTS.set([stop.0 as isize, change.0 as isize, keys.0 as isize]);
     ready();
@@ -422,10 +418,10 @@ fn watch(ready: impl FnOnce()) -> Result<()> {
             let pause = last.map_or(Duration::ZERO, |t| RETRY.saturating_sub(t.elapsed()));
             if pause.is_zero() {
                 last = Some(Instant::now());
-                match launch(shown, stop, keys, job) {
-                    Ok(process) => {
+                match launch(shown, stop, keys) {
+                    Ok(a) => {
                         log::info!("agent lancé dans la session {shown}");
-                        agent = Some(Agent { process, session: shown, since: Instant::now() });
+                        agent = Some(a);
                     }
                     Err(e) => {
                         log::warn!("agent non lancé dans la session {shown} : {e:#}");
@@ -472,12 +468,16 @@ fn finish(a: &Agent, wait_ms: u32) {
 }
 
 /// Lance l'agent sous l'identité de ce service, dans la session affichée.
-fn launch(session: u32, stop: HANDLE, keys: HANDLE, job: HANDLE) -> Result<OwnedHandle> {
+fn launch(session: u32, stop: HANDLE, keys: HANDLE) -> Result<Agent> {
     let exe = std::env::current_exe()?;
     let mut line = zero(&format!("\"{}\" service agent {} {}", exe.display(), stop.0 as usize, keys.0 as usize));
     let mut desktop = zero(r"winsta0\default");
-    // SAFETY: les jetons sont fermés par `OwnedHandle`, les chaînes vivent pendant l'appel qui les lit.
+    // SAFETY: jetons, groupe et processus sont fermés par `OwnedHandle`, les chaînes vivent pendant l'appel qui les lit.
     unsafe {
+        let job = OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(HANDLE(job.as_raw_handle()), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32)?;
         let mut own = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut own)?;
         let own = OwnedHandle::from_raw_handle(own.0);
@@ -490,9 +490,13 @@ fn launch(session: u32, stop: HANDLE, keys: HANDLE, job: HANDLE) -> Result<Owned
         let mut pi = PROCESS_INFORMATION::default();
         CreateProcessAsUserW(Some(token), None, Some(PWSTR(line.as_mut_ptr())), None, None, true, CREATE_SUSPENDED, None, None, &si, &mut pi)?;
         let (process, thread) = (OwnedHandle::from_raw_handle(pi.hProcess.0), OwnedHandle::from_raw_handle(pi.hThread.0));
-        AssignProcessToJobObject(job, HANDLE(process.as_raw_handle()))?;
+        if let Err(e) = AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(process.as_raw_handle())) {
+            // Sinon, il resterait suspendu pour toujours.
+            let _ = TerminateProcess(HANDLE(process.as_raw_handle()), 1);
+            return Err(e).context("groupe de l'agent");
+        }
         ResumeThread(HANDLE(thread.as_raw_handle()));
-        Ok(process)
+        Ok(Agent { process, _job: job, session, since: Instant::now() })
     }
 }
 

@@ -522,6 +522,7 @@ impl Control {
     fn start(self) -> std::thread::JoinHandle<()> {
         let Self { session, mut screen, actions, input, alive, local } = self;
         let (pointer, ctl) = (screen.pointer.clone(), screen.ctl.clone());
+        crate::sound::send(screen.conn.clone(), screen.flow.clone());
         alive.fetch_add(1, Ordering::AcqRel);
         std::thread::Builder::new()
             .name("vifdesk-input".into())
@@ -941,6 +942,10 @@ fn input_loop(rx: std::sync::mpsc::Receiver<Action>, pointer: &Pointer, ctl: &mp
                 Ok(())
             }
             _ => Ok(()),
+        };
+        let r = match r {
+            Ok(()) if crate::platform::guard::refused() => Err(anyhow::anyhow!("la fenêtre Vifdesk de ce poste n'obéit qu'à la personne sur place")),
+            r => r,
         };
         if let Err(e) = r {
             log::debug!("injection : {e:#}");

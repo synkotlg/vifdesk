@@ -18,6 +18,7 @@ rcgen.workspace = true
 rand.workspace = true
 zstd = { version = "0.13", default-features = false }
 jpeg-encoder = { version = "0.7", features = ["simd"] }
+opusic-sys = "0.7"
 zune-jpeg = "0.5"
 zune-core = "0.5"
 openh264 = "0.9"

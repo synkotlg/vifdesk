@@ -2,6 +2,7 @@
 
 use crate::clip::{Clip, Item};
 use crate::files::{self, Progress, Summary};
+use crate::sound::Ear;
 use crate::{clip, directory, discovery, door, rendezvous};
 use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::HashMap;
@@ -372,6 +373,7 @@ pub struct Session {
     /// Derniers fichiers copiés sur ce poste, tant que rien d'autre n'a été copié d'un côté ou de l'autre.
     copied: Arc<Mutex<Option<Vec<PathBuf>>>>,
     share: Arc<Share>,
+    ear: Ear,
     rt: tokio::runtime::Handle,
     _net: Arc<Bound>,
 }
@@ -406,6 +408,11 @@ impl Session {
     /// Fichiers copiés sur ce poste et pas encore envoyés. Ne les rend qu'une fois.
     pub fn take_copied(&self) -> Option<Vec<PathBuf>> {
         self.copied.lock().unwrap().take()
+    }
+
+    /// Paquets de son reçus, et retard ajouté pour absorber les irrégularités du réseau, en ms.
+    pub fn sound(&self) -> (u64, usize) {
+        self.ear.stats()
     }
 
     /// Demande l'écran, dans une session ouverte pour des fichiers.
@@ -451,6 +458,7 @@ impl Link {
             Arc::new(Mutex::new(Screen { dec, dirty: Vec::new(), resized: false, stats: ScreenStats::default() }));
         let copied = Arc::new(Mutex::new(None));
         let share = Arc::new(Share::default());
+        let ear = Ear::default();
         share.control.store(purpose == Purpose::Control, Ordering::Relaxed);
         let clip = {
             let (out, copied, share) = (out.downgrade(), copied.clone(), share.clone());
@@ -476,7 +484,7 @@ impl Link {
             turn: Semaphore::new(1),
             stops: Default::default(),
         });
-        tokio::spawn(run(self.conn.clone(), tx, rx, out.clone(), out_rx, screen.clone(), events, clip, copied.clone(), share.clone()));
+        tokio::spawn(run(self.conn.clone(), tx, rx, out.clone(), out_rx, screen.clone(), events, clip, copied.clone(), share.clone(), ear.clone()));
         Ok(Session {
             host_name,
             secret,
@@ -488,6 +496,7 @@ impl Link {
             transfers,
             copied,
             share,
+            ear,
             rt: tokio::runtime::Handle::current(),
             _net: self._net,
         })
@@ -508,6 +517,7 @@ async fn run(
     clip: Clip,
     copied: Arc<Mutex<Option<Vec<PathBuf>>>>,
     share: Arc<Share>,
+    ear: Ear,
 ) {
     let _boost = vifdesk_platform::Boost::new();
     let (packets, packets_rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -542,7 +552,8 @@ async fn run(
         Ok::<_, anyhow::Error>(())
     };
     let images = async {
-        let mut s = rescue::Rx::new(conn.clone(), MAX_VIDEO_MSG);
+        let player = ear.clone();
+        let mut s = rescue::Rx::new(conn.clone(), MAX_VIDEO_MSG).on_aside(move |p| player.packet(p));
         loop {
             if packets.send(s.recv().await?).is_err() {
                 bail!("image illisible");
@@ -595,6 +606,7 @@ async fn run(
         None => end.err().map(|e| format!("{e:#}")).unwrap_or_default(),
     };
     conn.close(0u32.into(), b"");
+    ear.stop();
     drop(packets);
     let _ = tokio::task::spawn_blocking(move || decoder.join()).await;
     events(Event::Closed { why, lost });

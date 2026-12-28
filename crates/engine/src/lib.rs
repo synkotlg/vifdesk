@@ -18,6 +18,7 @@ pub mod directory;
 mod discovery;
 mod flow;
 mod rendezvous;
+mod sound;
 pub mod stun;
 
 pub use vifdesk_core as core;

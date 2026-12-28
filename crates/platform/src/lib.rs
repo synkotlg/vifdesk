@@ -19,8 +19,10 @@ pub mod files;
 // Employé sous Windows ; compilé et testé partout.
 #[cfg(any(windows, test))]
 mod firewall;
+pub mod guard;
 pub mod keygrab;
 pub mod presence;
+pub mod sound;
 
 /// Écran physique, dans les coordonnées du bureau.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,9 +174,10 @@ pub fn cursor() -> Result<Box<dyn Cursor>> {
 
 trait Inject: Send {
     fn mouse_move(&mut self, x: i32, y: i32) -> Result<()>;
-    fn mouse_button(&mut self, b: MouseButton, down: bool) -> Result<()>;
+    /// Faux : refusé, une fenêtre protégée l'aurait reçu.
+    fn mouse_button(&mut self, b: MouseButton, down: bool) -> Result<bool>;
     fn wheel(&mut self, dx: i16, dy: i16) -> Result<()>;
-    fn key(&mut self, scancode: u16, down: bool) -> Result<()>;
+    fn key(&mut self, scancode: u16, down: bool) -> Result<bool>;
     /// Le système répète-t-il de lui-même une touche virtuelle maintenue ?
     fn auto_repeats(&self) -> bool;
     /// Attend que le système ait pris en compte tout ce qui précède.
@@ -200,13 +203,18 @@ impl Input {
     pub fn mouse_button(&mut self, b: MouseButton, down: bool) -> Result<()> {
         let held = self.buttons.contains(&b);
         self.buttons.retain(|o| *o != b);
-        if down {
-            self.buttons.push(b);
-        } else if !held {
-            // Déjà relâché de force : le relâcher encore ouvrirait un menu avec le bouton droit.
+        if !down && !held {
+            // Jamais enfoncé, ou déjà relâché de force : le relâcher ouvrirait un menu avec le bouton droit.
             return Ok(());
         }
-        self.imp.mouse_button(b, down)
+        if down {
+            // Noté d'abord : même après une erreur, il faudra le relâcher.
+            self.buttons.push(b);
+        }
+        if !self.imp.mouse_button(b, down)? {
+            self.buttons.retain(|o| *o != b);
+        }
+        Ok(())
     }
 
     pub fn wheel(&mut self, dx: i16, dy: i16) -> Result<()> {
@@ -221,7 +229,10 @@ impl Input {
         } else if !self.keys.remove(&scancode) {
             return Ok(());
         }
-        self.imp.key(scancode, down)
+        if !self.imp.key(scancode, down)? {
+            self.keys.remove(&scancode);
+        }
+        Ok(())
     }
 
     pub fn release_all(&mut self) {

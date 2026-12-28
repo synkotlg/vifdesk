@@ -77,20 +77,20 @@ pub fn version() -> String {
 fn run(args: &[&str]) -> Result<()> {
     match args {
         [] => shell::run(
-            shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 600.0), min: (760.0, 460.0) },
+            shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 600.0), min: (760.0, 460.0), local_only: true },
             home::Home::new()?,
         ),
         ["view", target @ ..] if !target.is_empty() => {
             let target = target.join(" ").parse()?;
             shell::run(
-                shell::WindowSpec { title: format!("{target} - Vifdesk"), size: (1280.0, 760.0), min: (480.0, 320.0) },
+                shell::WindowSpec { title: format!("{target} - Vifdesk"), size: (1280.0, 760.0), min: (480.0, 320.0), local_only: false },
                 viewer::Viewer::new(target, false)?,
             )
         }
         ["files", target @ ..] if !target.is_empty() => {
             let target = target.join(" ").parse()?;
             shell::run(
-                shell::WindowSpec { title: format!("Fichiers, {target} - Vifdesk"), size: (560.0, 600.0), min: (440.0, 420.0) },
+                shell::WindowSpec { title: format!("Fichiers, {target} - Vifdesk"), size: (560.0, 600.0), min: (440.0, 420.0), local_only: false },
                 viewer::Viewer::new(target, true)?,
             )
         }

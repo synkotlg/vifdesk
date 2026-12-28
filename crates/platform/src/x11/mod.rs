@@ -18,6 +18,7 @@ use x11rb::protocol::xproto::{self, ConnectionExt as _, ImageFormat};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 fn connect() -> Result<(RustConnection, xproto::Screen)> {
     if std::env::var_os("DISPLAY").is_none() {
@@ -288,6 +289,24 @@ struct XTest {
     conn: RustConnection,
     root: xproto::Window,
     wheel: (i32, i32),
+    mark: xproto::Atom,
+    /// Alt est tenue.
+    alt: bool,
+}
+
+const ALT: u16 = 0x38;
+/// Fenêtres emboîtées examinées au plus.
+const DEPTH: usize = 16;
+
+/// Propriété portée par les fenêtres qui n'obéissent qu'à la personne sur place.
+fn mark(conn: &RustConnection) -> Result<xproto::Atom> {
+    Ok(conn.intern_atom(false, b"_VIFDESK_LOCAL")?.reply()?.atom)
+}
+
+pub fn protect(window: u32) -> Result<()> {
+    let (conn, _) = connect()?;
+    conn.change_property32(xproto::PropMode::REPLACE, window, mark(&conn)?, xproto::AtomEnum::CARDINAL, &[1])?.check()?;
+    Ok(())
 }
 
 pub fn inject() -> Result<Box<dyn Inject>> {
@@ -298,7 +317,8 @@ pub fn inject() -> Result<Box<dyn Inject>> {
     );
     // Sans cela, une application qui bloque le serveur bloquerait aussi nos entrées.
     conn.xtest_grab_control(true)?;
-    Ok(Box::new(XTest { conn, root: screen.root, wheel: (0, 0) }))
+    let mark = mark(&conn)?;
+    Ok(Box::new(XTest { conn, root: screen.root, wheel: (0, 0), mark, alt: false }))
 }
 
 impl XTest {
@@ -307,6 +327,58 @@ impl XTest {
         self.conn.flush()?;
         Ok(())
     }
+
+    /// Agit seulement si `hit` répond non. Le serveur est figé entre les deux : aucune fenêtre ne peut venir se glisser
+    /// sous le clic. Faux si l'action a été refusée.
+    fn unless(&self, hit: impl Fn(&Self) -> Result<bool>, act: impl Fn(&Self) -> Result<()>) -> Result<bool> {
+        self.conn.grab_server()?;
+        let r = hit(self).and_then(|hit| if hit { Ok(false) } else { act(self).map(|()| true) });
+        self.conn.ungrab_server()?;
+        self.conn.flush()?;
+        if let Ok(false) = r {
+            crate::guard::refuse();
+        }
+        r
+    }
+
+    fn marked(&self, w: xproto::Window) -> Result<bool> {
+        Ok(self.conn.get_property(false, w, self.mark, xproto::AtomEnum::CARDINAL, 0, 1)?.reply()?.value_len > 0)
+    }
+
+    /// Une fenêtre protégée est-elle sous le pointeur ?
+    fn pointed(&self) -> Result<bool> {
+        let mut w = self.root;
+        for _ in 0..DEPTH {
+            w = self.conn.query_pointer(w)?.reply()?.child;
+            if w == x11rb::NONE {
+                break;
+            }
+            if self.marked(w)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Une fenêtre protégée reçoit-elle le clavier ?
+    fn focused(&self) -> Result<bool> {
+        let mut w = self.conn.get_input_focus()?.reply()?.focus;
+        for _ in 0..DEPTH {
+            // Aucune fenêtre, celle sous le pointeur, ou le bureau.
+            if w == x11rb::NONE || w == self.root {
+                break;
+            }
+            if w == u32::from(xproto::InputFocus::POINTER_ROOT) {
+                return self.pointed();
+            }
+            if self.marked(w)? {
+                return Ok(true);
+            }
+            w = self.conn.query_tree(w)?.reply()?.parent;
+        }
+        Ok(false)
+    }
+
     fn button(&self, n: u8, down: bool) -> Result<()> {
         self.fake(if down { xproto::BUTTON_PRESS_EVENT } else { xproto::BUTTON_RELEASE_EVENT }, n, 0, 0)
     }
@@ -317,7 +389,7 @@ impl Inject for XTest {
         self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x as i16, y as i16)
     }
 
-    fn mouse_button(&mut self, b: MouseButton, down: bool) -> Result<()> {
+    fn mouse_button(&mut self, b: MouseButton, down: bool) -> Result<bool> {
         let n = match b {
             MouseButton::Left => 1,
             MouseButton::Middle => 2,
@@ -325,7 +397,10 @@ impl Inject for XTest {
             MouseButton::Back => 8,
             MouseButton::Forward => 9,
         };
-        self.button(n, down)
+        if down {
+            return self.unless(Self::pointed, |x| x.button(n, true));
+        }
+        self.button(n, false).map(|()| true)
     }
 
     fn wheel(&mut self, dx: i16, dy: i16) -> Result<()> {
@@ -344,13 +419,22 @@ impl Inject for XTest {
         Ok(())
     }
 
-    fn key(&mut self, scancode: u16, down: bool) -> Result<()> {
+    fn key(&mut self, scancode: u16, down: bool) -> Result<bool> {
         let Some(code) = evdev(scancode) else {
             log::debug!("touche {scancode:#06x} sans équivalent");
-            return Ok(());
+            return Ok(true);
         };
         let kind = if down { xproto::KEY_PRESS_EVENT } else { xproto::KEY_RELEASE_EVENT };
-        self.fake(kind, code + 8, 0, 0)
+        let act = |x: &Self| x.fake(kind, code + 8, 0, 0);
+        if scancode == ALT {
+            self.alt = down;
+        }
+        // Les touches de combinaison seules sont sans effet, et Alt+Tab permet d'aller vers une autre fenêtre.
+        let free = matches!(scancode, 0x1D | 0xE01D | 0x2A | 0x36 | ALT | 0xE038 | 0xE05B | 0xE05C) || scancode == 0x0F && self.alt;
+        if down && !free {
+            return self.unless(Self::focused, act);
+        }
+        act(self).map(|()| true)
     }
 
     fn auto_repeats(&self) -> bool {

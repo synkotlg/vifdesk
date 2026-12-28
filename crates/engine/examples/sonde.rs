@@ -24,7 +24,7 @@ use vifdesk_engine::core::{auth::{Credential, Secret}, proto::*};
 use vifdesk_engine::{config::Config, host};
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,quinn=warn")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,quinn=warn")).format_timestamp_millis().init();
     vifdesk_engine::platform::init();
     let a: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| a.get(i).cloned().unwrap_or_default();

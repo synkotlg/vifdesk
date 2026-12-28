@@ -85,6 +85,11 @@ impl Flow {
         !i.stop && i.heard()
     }
 
+    /// Attend `max`, moins si la session finit.
+    pub fn pause(&self, max: Duration) {
+        drop(self.cv.wait_timeout_while(self.lock(), max, |i| !i.stop));
+    }
+
     fn until(&self, ready: impl Fn(&Inner) -> bool) -> bool {
         self.cv.wait_while(self.lock(), |i| !i.stop && !ready(i)).is_ok_and(|i| !i.stop)
     }

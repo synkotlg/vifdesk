@@ -6,5 +6,6 @@ mod congestion;
 pub mod proto;
 pub mod quic;
 pub mod rescue;
+pub mod sound;
 
 pub use quinn;

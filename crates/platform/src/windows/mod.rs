@@ -380,6 +380,27 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> Result<()> {
     })
 }
 
+/// Clic dans une fenêtre, ou touche, simulés par [`SendInputs`]. Les déplacements, la molette et les relâchements passent.
+///
+/// # Safety
+/// `msg` désigne le dernier message rendu par `GetMessage` sur ce thread.
+pub unsafe fn from_guest(msg: *const MSG) -> bool {
+    let press = matches!(
+        (*msg).message,
+        WM_LBUTTONDOWN
+            | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONDBLCLK
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONDBLCLK
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONDBLCLK
+            | WM_KEYDOWN
+            | WM_SYSKEYDOWN
+    );
+    press && GetMessageExtraInfo().0 as usize == INJECTED_TAG
+}
+
 impl Inject for SendInputs {
     fn mouse_move(&mut self, x: i32, y: i32) -> Result<()> {
         // SAFETY: appels sans pointeur.
@@ -396,7 +417,7 @@ impl Inject for SendInputs {
         mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, n(x - vx, vw), n(y - vy, vh), 0)
     }
 
-    fn mouse_button(&mut self, b: MouseButton, down: bool) -> Result<()> {
+    fn mouse_button(&mut self, b: MouseButton, down: bool) -> Result<bool> {
         // Si les boutons sont inversés sur ce poste, Windows les réinverse : on compense.
         // SAFETY: appel sans pointeur.
         let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
@@ -417,7 +438,7 @@ impl Inject for SendInputs {
             (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, 2),
             (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, 2),
         };
-        mouse(flags, 0, 0, data)
+        mouse(flags, 0, 0, data).map(|()| true)
     }
 
     fn wheel(&mut self, dx: i16, dy: i16) -> Result<()> {
@@ -430,7 +451,7 @@ impl Inject for SendInputs {
         Ok(())
     }
 
-    fn key(&mut self, scancode: u16, down: bool) -> Result<()> {
+    fn key(&mut self, scancode: u16, down: bool) -> Result<bool> {
         let mut flags = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
         let mut ki = KEYBDINPUT { dwExtraInfo: INJECTED_TAG, ..Default::default() };
         match scancode {
@@ -445,7 +466,7 @@ impl Inject for SendInputs {
             }
         }
         ki.dwFlags = flags;
-        send(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } })
+        send(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }).map(|()| true)
     }
 
     fn auto_repeats(&self) -> bool {

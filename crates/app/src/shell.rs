@@ -37,6 +37,8 @@ pub struct WindowSpec {
     pub title: String,
     pub size: (f64, f64),
     pub min: (f64, f64),
+    /// N'obéit qu'à la personne sur place, pas à l'invité qui contrôle ce poste.
+    pub local_only: bool,
 }
 
 pub trait View {
@@ -55,7 +57,14 @@ pub trait View {
 }
 
 pub fn run(spec: WindowSpec, view: impl View) -> Result<()> {
-    let el = EventLoop::<Ev>::with_user_event().build().context("affichage graphique indisponible")?;
+    let mut el = EventLoop::<Ev>::with_user_event();
+    #[cfg(windows)]
+    if spec.local_only {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        // SAFETY: winit appelle cette fonction sur chaque message dès que `GetMessage` l'a rendu.
+        el.with_msg_hook(|m| unsafe { vifdesk_engine::platform::guard::ignores(m) });
+    }
+    let el = el.build().context("affichage graphique indisponible")?;
     let mut app = Shell { spec, view, waker: Waker(el.create_proxy()), gfx: None, repaint_at: None, error: None };
     el.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
@@ -127,6 +136,16 @@ impl Gfx {
             None => glutin_winit::finalize_window(el, attrs, &config)?,
         };
         let handle = win.window_handle()?.as_raw();
+        #[cfg(target_os = "linux")]
+        if spec.local_only {
+            use winit::raw_window_handle::RawWindowHandle;
+            let id = match handle {
+                RawWindowHandle::Xlib(h) => h.window as u32,
+                RawWindowHandle::Xcb(h) => h.window.get(),
+                _ => anyhow::bail!("fenêtre d'un type inattendu"),
+            };
+            vifdesk_engine::platform::guard::protect(id)?;
+        }
         let display = config.display();
         // SAFETY: la fenêtre vit plus longtemps que le contexte et la surface (ordre des champs).
         let (ctx, surface) = unsafe {

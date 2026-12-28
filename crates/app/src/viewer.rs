@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use vifdesk_engine::client::{self, Hint, Me, Event, RelayConfig, Session, Target, Via};
 use vifdesk_engine::config::Config;
 use vifdesk_engine::core::auth::{Credential, LoginError, Secret};
-use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DisplayInfo, MouseButton, Purpose, Quality, Rights, Settings, Tool, PEN_COLOR};
+use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DisplayInfo, MouseButton, Purpose, Quality, Rights, Settings, Tool, ALL_DISPLAYS, PEN_COLOR};
 use vifdesk_engine::platform::{self, keygrab};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -167,7 +167,11 @@ pub struct Viewer {
     focused: bool,
     fullscreen: bool,
     displays: Vec<DisplayInfo>,
-    display: usize,
+    /// Taille de l'image de tous les écrans réunis, si l'hôte la propose.
+    all: Option<(u32, u32)>,
+    display: u8,
+    /// Écran choisi ici, redemandé après une coupure.
+    wanted: u8,
     settings: Settings,
     shape: Option<Option<CursorShape>>,
     cursor: Option<CustomCursor>,
@@ -251,7 +255,9 @@ impl Viewer {
             focused: true,
             fullscreen: false,
             displays: Vec::new(),
+            all: None,
             display: 0,
+            wanted: 0,
             settings: Settings { sound: !cfg.muted, ..Default::default() },
             shape: None,
             cursor: None,
@@ -314,7 +320,7 @@ impl Viewer {
         let Some(waker) = self.waker.clone() else { return };
         self.phase = Phase::Connecting;
         self.rights = Rights::default();
-        let purpose = if self.files { Purpose::Files } else { Purpose::Control };
+        let purpose = if self.files { Purpose::Files } else { Purpose::Control { display: self.wanted } };
         self.far = false;
         let (target, relay, me, tx) = (self.target.clone(), self.relay.clone(), self.me.clone(), self.tx.clone());
         self.rt.spawn(async move {
@@ -394,8 +400,9 @@ impl Viewer {
                         }
                     }
                 }
-                Msg::Event(Event::Displays { list, current }) => {
+                Msg::Event(Event::Displays { list, current, all }) => {
                     self.displays = list;
+                    self.all = all;
                     self.display = current;
                 }
                 Msg::Event(Event::Cursor(c)) => self.shape = Some(c),
@@ -516,7 +523,11 @@ impl Viewer {
         while self.echo.front().is_some_and(|e| e.at.elapsed() > keep) {
             self.echo.pop_front();
         }
-        let height = self.displays.get(self.display).map_or(1080, |d| d.height);
+        let height = match self.display {
+            ALL_DISPLAYS => self.all.map(|a| a.1),
+            n => self.displays.get(n as usize).map(|d| d.height),
+        };
+        let height = height.unwrap_or(1080);
         let width = |t: Tool| (t.width(height) as f64 * self.place.h / height as f64 / k) as f32;
         let p = ui.ctx().layer_painter(egui::LayerId::background());
         let [r, g, b] = PEN_COLOR;
@@ -660,7 +671,8 @@ impl Viewer {
         }
         let Some(s) = self.session.clone() else { return };
         // Dans une petite fenêtre, il ne reste que les icônes ; leur nom apparaît sous la souris.
-        let wide = ui.ctx().content_rect().width() >= 1080.0;
+        let screens = if self.displays.len() > 1 { 80.0 * (self.displays.len() + 1) as f32 } else { 0.0 };
+        let wide = ui.ctx().content_rect().width() >= 1030.0 + screens + if self.secure { 40.0 } else { 0.0 };
         let shown = egui::Area::new(egui::Id::unique("barre")).anchor(egui::Align2::CENTER_TOP, [0.0, 8.0]).show(ui.ctx(), |ui| {
             theme::floating(theme::LINE).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -673,11 +685,16 @@ impl Viewer {
                     }
                     if self.displays.len() > 1 {
                         let named = |(i, d): (usize, &DisplayInfo)| {
-                            (i, format!("Écran {}", i + 1), format!("{} ({} x {})", d.name, d.width, d.height))
+                            (i as u8, format!("Écran {}", i + 1), format!("{} ({} x {})", d.name, d.width, d.height))
                         };
-                        let all: Vec<_> = self.displays.iter().enumerate().map(named).collect();
-                        if let Some(i) = theme::segments(ui, self.display, &all) {
-                            s.send(ClientMsg::SelectDisplay(i as u8));
+                        let mut all: Vec<_> = self.displays.iter().enumerate().map(named).collect();
+                        // Une image plus large que ce que gère la carte graphique d'ici ne s'afficherait pas.
+                        if let Some((w, h)) = self.all.filter(|a| self.quad.as_ref().is_some_and(|q| a.0.max(a.1) <= q.max_side)) {
+                            all.push((ALL_DISPLAYS, "Tous".into(), format!("Tous les écrans ensemble ({w} x {h})")));
+                        }
+                        if let Some(n) = theme::segments(ui, self.display, &all) {
+                            self.wanted = n;
+                            s.send(ClientMsg::SelectDisplay(n));
                         }
                     }
                     let all = [

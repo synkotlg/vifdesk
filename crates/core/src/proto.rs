@@ -1,10 +1,15 @@
-//! Messages échangés sur le réseau. Tout changement incompatible doit incrémenter [`VERSION`].
+//! Messages échangés sur le réseau.
+//!
+//! Un message ajouté à la fin d'une énumération est ignoré par les versions qui ne le connaissent pas : il suffit d'augmenter
+//! [`VERSION`]. Toute modification d'un message existant change aussi [`OLDEST`], et oblige à mettre à jour les deux postes.
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, str::FromStr};
 
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
+/// Plus ancienne version avec laquelle celle-ci sait parler.
+pub const OLDEST: u16 = 6;
 /// Port UDP d'écoute par défaut d'un hôte.
 pub const HOST_PORT: u16 = 47110;
 /// Port UDP de découverte sur le réseau local.
@@ -82,7 +87,8 @@ pub struct Response {
 /// Ce que vient faire le client. Rien d'autre ne démarre chez l'hôte.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
-    Control,
+    /// Piloter le poste, en commençant par cet écran, comme [`ClientMsg::SelectDisplay`].
+    Control { display: u8 },
     /// Échanger des fichiers, sans voir l'écran ni le piloter, jusqu'à un éventuel [`ClientMsg::Control`].
     Files,
 }
@@ -201,6 +207,8 @@ pub enum ClientMsg {
     SecureAttention,
 }
 
+/// Désigne tous les écrans à la fois.
+pub const ALL_DISPLAYS: u8 = u8::MAX;
 /// Points acceptés dans un message `Draw` ; le reste est ignoré.
 pub const MAX_POINTS: usize = 512;
 /// Couleur du crayon : rouge, vert, bleu.
@@ -252,7 +260,8 @@ impl CursorShape {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum HostMsg {
-    Displays { list: Vec<DisplayInfo>, current: u8 },
+    /// `all` : taille de l'image de tous les écrans, si l'hôte peut les montrer ensemble.
+    Displays { list: Vec<DisplayInfo>, current: u8, all: Option<(u32, u32)> },
     /// `None` : curseur masqué par l'application distante.
     Cursor(Option<CursorShape>),
     /// Le curseur distant a bougé sans que ce client en soit la cause.

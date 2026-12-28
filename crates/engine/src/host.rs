@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use vifdesk_core::auth::{self, Secret, Throttle, WrongPassword};
-use vifdesk_core::codec::{EncodeParams, Encoder, FrameRef, Half};
+use vifdesk_core::codec::{EncodeParams, Encoder, FrameRef, Half, MAX_DIM, MAX_PIXELS};
 use vifdesk_core::proto::{
-    self, ClientMsg, DeskId, DisplayInfo, FileAsk, HostMsg, Purpose, Rights, Tool, Verdict, MAX_CLIPBOARD, MAX_CONTROL_MSG,
-    MAX_POINTS, PEN_COLOR,
+    self, ClientMsg, DeskId, DisplayInfo, FileAsk, HostMsg, Purpose, Rights, Tool, Verdict, ALL_DISPLAYS, MAX_CLIPBOARD,
+    MAX_CONTROL_MSG, MAX_POINTS, PEN_COLOR,
 };
 use vifdesk_core::quic::{Bound, Identity};
 use vifdesk_core::quinn::{Connection, Incoming, RecvStream, SendStream};
@@ -566,7 +566,7 @@ impl Control {
 async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: RecvStream, shared: &Arc<Shared>) {
     let session = shared.next.fetch_add(1, Ordering::Relaxed);
     let addr = conn.remote_address();
-    let control = guest.purpose == Purpose::Control;
+    let control = guest.purpose != Purpose::Files;
     let (permit, mut changes) = watch::channel(Permit { rights: *shared.rights.read().unwrap(), control });
     let permit = Arc::new(permit);
     shared.sessions.lock().unwrap().insert(session, Open { conn: conn.clone(), permit: permit.clone() });
@@ -577,6 +577,9 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
 
     let flow = Arc::new(Flow::default());
     flow.set_rights(permit.borrow().now());
+    if let Purpose::Control { display } = guest.purpose {
+        flow.set_display(display);
+    }
     let pointer = Arc::new(Pointer::default());
     let (ctl, mut ctl_rx) = mpsc::unbounded_channel::<HostMsg>();
     let (video, video_rx) = mpsc::channel::<Vec<u8>>(1);
@@ -668,14 +671,21 @@ async fn session(conn: Connection, guest: Guest, mut tx: SendStream, _login: Rec
     let reader = async {
         let mut rx = rescue::Rx::new(conn.clone(), MAX_CONTROL_MSG);
         loop {
-            let m = proto::parse(&rx.recv().await?)?;
+            let m = match proto::parse(&rx.recv().await?) {
+                Ok(m) => m,
+                Err(e) => {
+                    // Sans doute un client plus récent.
+                    log::debug!("message inconnu : {e:#}");
+                    continue;
+                }
+            };
             let may = permit.borrow().now();
             match m {
                 ClientMsg::FrameAck { seq } => flow.ack(seq),
                 ClientMsg::Settings(s) => flow.set_settings(s),
                 ClientMsg::SelectDisplay(n) => {
                     *board.lock().unwrap() = None;
-                    flow.set_display(n as usize);
+                    flow.set_display(n);
                 }
                 ClientMsg::Draw { tool, start, points } if may.drawing => {
                     if let Err(e) = draw(&mut board.lock().unwrap(), &pointer, tool, start, &points) {
@@ -999,6 +1009,12 @@ struct Screen {
     video: mpsc::Sender<Vec<u8>>,
 }
 
+/// L'encodeur accepte une image de cette taille.
+fn encodable(d: &Display) -> bool {
+    let (w, h) = (d.width as usize, d.height as usize);
+    w <= MAX_DIM && h <= MAX_DIM && w * h <= MAX_PIXELS
+}
+
 fn now_ms(start: Instant) -> u64 {
     // Décalage : le temps 0 signifie « jamais » dans l'encodeur.
     start.elapsed().as_millis() as u64 + 10_000
@@ -1014,18 +1030,24 @@ impl Screen {
         let mut cursor = platform::cursor().ok();
         let mut failing: Option<Instant> = None;
         let mut noticed = false;
-        let mut announced: Option<(Vec<Display>, usize)> = None;
+        let mut announced: Option<(Vec<Display>, u8)> = None;
         'capture: loop {
             if !self.flow.shown() {
                 return Ok(());
             }
             // (Re)création : début de session, changement d'écran, de résolution ou de bureau.
             let opened = platform::displays().and_then(|list| {
-                let n = self.flow.view().0;
-                let n = if n < list.len() { n } else { 0 };
-                Ok((platform::capture(&list[n])?, list, n))
+                let all = platform::whole(&list).filter(|_| list.len() > 1).filter(encodable);
+                Ok(match (self.flow.view().0, &all) {
+                    (ALL_DISPLAYS, Some(d)) => (platform::capture_all(&list)?, d.clone(), ALL_DISPLAYS, list, all),
+                    (n, _) => {
+                        let n = if (n as usize) < list.len() { n } else { 0 };
+                        let d = &list[n as usize];
+                        (platform::capture(d)?, d.clone(), n, list, all)
+                    }
+                })
             });
-            let (mut cap, list, index) = match opened {
+            let (mut cap, shown, index, list, all) = match opened {
                 Ok(o) => o,
                 Err(e) => {
                     let since = *failing.get_or_insert_with(Instant::now);
@@ -1041,9 +1063,9 @@ impl Screen {
             };
             failing = None;
             noticed = false;
-            log::info!("capture de {} ({}x{}) par {}", list[index].name, list[index].width, list[index].height, cap.method());
-            let pixels = list[index].width as usize * list[index].height as usize;
-            *self.pointer.display.lock().unwrap() = Some(list[index].clone());
+            log::info!("capture de {} ({}x{}) par {}", shown.name, shown.width, shown.height, cap.method());
+            let pixels = shown.width as usize * shown.height as usize;
+            *self.pointer.display.lock().unwrap() = Some(shown);
             let state = (list, index);
             if announced.as_ref() != Some(&state) {
                 let list = state.0.iter().map(|d| DisplayInfo {
@@ -1052,7 +1074,7 @@ impl Screen {
                     height: d.height,
                     primary: d.primary,
                 });
-                let _ = self.ctl.send(HostMsg::Displays { list: list.collect(), current: index as u8 });
+                let _ = self.ctl.send(HostMsg::Displays { list: list.collect(), current: index, all: all.map(|d| (d.width, d.height)) });
                 announced = Some(state);
             }
             let asked = self.flow.view().0;

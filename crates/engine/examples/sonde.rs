@@ -13,7 +13,7 @@
 //! Actions lues sur l'entrée standard, une par ligne :
 //!   move X Y (0..65535) | down | up | wheel DY | key CODE_HEXA | wait MS | shot FICHIER.ppm
 //!   envoie FICHIER|FICHIER... | recupere NUMERO (avec « + » à la suite du verbe : sans attendre la fin)
-//!   controle (demande l'écran après « fichiers ») | listen MS
+//!   controle (demande l'écran après « fichiers ») | listen MS | ecran N ou « tous » (ECRAN donne celui du début)
 //!   clip TEXTE | latency N | pen X Y X Y ... | erase X Y X Y ... | clear
 
 use anyhow::{Context, Result};
@@ -135,7 +135,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         "client" | "fichiers" => {
-            let purpose = if arg(0) == "client" { Purpose::Control } else { Purpose::Files };
+            let purpose = if arg(0) == "client" { Purpose::Control { display: screen(&std::env::var("ECRAN").unwrap_or_default())? } } else { Purpose::Files };
             let target: Target = arg(1).parse()?;
             let relay = RelayConfig { host: arg(4), key: arg(5) };
             let (tx, rx) = channel();
@@ -151,7 +151,7 @@ fn main() -> Result<()> {
                     .map_err(|e| anyhow::anyhow!("{e:?}"))
             })?;
             let s = Arc::new(s);
-            if purpose == Purpose::Control {
+            if purpose != Purpose::Files {
                 wait_frame(&rx, Duration::from_secs(5))?;
                 println!("première image {:?} en {:?} chez {}", s.screen().size(), t.elapsed(), s.host_name);
             }
@@ -239,6 +239,10 @@ fn wait_frame(rx: &std::sync::mpsc::Receiver<Event>, max: Duration) -> Result<bo
             Ok(Event::Closed { why: w, .. }) => anyhow::bail!("fermé : {w}"),
             Ok(Event::Notice(n)) => println!("avis : {n}"),
             Ok(Event::Rights(r)) => println!("permis : {r:?}"),
+            Ok(Event::Displays { list, current, all }) => {
+                let list: Vec<_> = list.iter().map(|d| format!("{} {}x{}", d.name, d.width, d.height)).collect();
+                println!("écrans : {}, montre {current}, ensemble {all:?}", list.join(", "));
+            }
             Ok(Event::Secure(on)) => println!("accès complet : {on}"),
             Ok(Event::Offer(o)) => println!("copiés sur l'hôte : {o:?}"),
             Ok(Event::LocalControl(on)) => println!("main {}", if on { "prise sur place" } else { "rendue" }),
@@ -247,6 +251,15 @@ fn wait_frame(rx: &std::sync::mpsc::Receiver<Event>, max: Duration) -> Result<bo
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// Numéro d'écran à partir de 1, ou « tous ».
+fn screen(s: &str) -> Result<u8> {
+    Ok(match s {
+        "" => 0,
+        "tous" => ALL_DISPLAYS,
+        n => n.parse::<u8>()?.saturating_sub(1),
+    })
 }
 
 fn act(s: &Session, rx: &std::sync::mpsc::Receiver<Event>, line: &str) -> Result<()> {
@@ -266,6 +279,7 @@ fn act(s: &Session, rx: &std::sync::mpsc::Receiver<Event>, line: &str) -> Result
             s.send(ClientMsg::Key { scancode, down: false });
         }
         "attention" => s.send(ClientMsg::SecureAttention),
+        "ecran" => s.send(ClientMsg::SelectDisplay(screen(rest)?)),
         // Lettres et chiffres, sur un clavier américain.
         "type" => {
             const ROWS: [(&str, u16); 4] = [("1234567890", 0x02), ("qwertyuiop", 0x10), ("asdfghjkl", 0x1E), ("zxcvbnm", 0x2C)];

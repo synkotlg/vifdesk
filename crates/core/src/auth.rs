@@ -100,7 +100,7 @@ pub async fn login(
 ) -> Result<(String, Secret), LoginError> {
     proto::send(tx, &Hello { version: proto::VERSION, name: name.into() }).await?;
     let ch: Challenge = proto::recv(rx, MAX_MSG).await?;
-    if ch.version != proto::VERSION {
+    if ch.version < proto::OLDEST {
         return Err(LoginError::Version { host: ch.version });
     }
     if ch.methods.is_empty() || ch.methods.len() > MAX_METHODS {
@@ -165,7 +165,7 @@ pub async fn accept(
         methods.push(PakeOffer { salt: s.salt, msg });
     }
     proto::send(tx, &Challenge { version: proto::VERSION, name: name.into(), methods }).await?;
-    if hello.version != proto::VERSION {
+    if hello.version < proto::OLDEST {
         bail!("version du client incompatible : {}", hello.version);
     }
     let resp: Response = proto::recv(rx, MAX_MSG).await?;
@@ -316,7 +316,7 @@ mod tests {
         let c = async {
             let conn = client.connect(mitm_addr).unwrap().await.unwrap();
             let (mut tx, mut rx) = conn.open_bi().await.unwrap();
-            let r = login(&conn, &mut tx, &mut rx, "client", Credential::Password("bon mot de passe".into()), Purpose::Control).await;
+            let r = login(&conn, &mut tx, &mut rx, "client", Credential::Password("bon mot de passe".into()), Purpose::Control { display: 0 }).await;
             conn.close(0u32.into(), b"");
             r
         };

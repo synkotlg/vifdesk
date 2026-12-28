@@ -13,7 +13,7 @@ use vifdesk_core::proto::{Quality, Rights, Settings};
 #[derive(Default)]
 struct Inner {
     stop: bool,
-    display: usize,
+    display: u8,
     settings: Settings,
     rights: Rights,
     inflight: VecDeque<(u32, usize, Instant)>,
@@ -60,7 +60,7 @@ impl Flow {
         self.cv.notify_all();
     }
 
-    pub fn set_display(&self, n: usize) {
+    pub fn set_display(&self, n: u8) {
         self.lock().display = n;
         self.cv.notify_all();
     }
@@ -94,7 +94,7 @@ impl Flow {
         self.cv.wait_while(self.lock(), |i| !i.stop && !ready(i)).is_ok_and(|i| !i.stop)
     }
 
-    pub fn view(&self) -> (usize, Settings) {
+    pub fn view(&self) -> (u8, Settings) {
         let i = self.lock();
         (i.display, i.settings)
     }

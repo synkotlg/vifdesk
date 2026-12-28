@@ -242,7 +242,8 @@ impl Screen {
 pub enum Event {
     /// Une nouvelle image est prête dans [`Session::screen`].
     Frame,
-    Displays { list: Vec<DisplayInfo>, current: usize },
+    /// `all` : taille de l'image de tous les écrans réunis, que l'on demande par [`proto::ALL_DISPLAYS`].
+    Displays { list: Vec<DisplayInfo>, current: u8, all: Option<(u32, u32)> },
     Cursor(Option<CursorShape>),
     CursorPos { x: u16, y: u16 },
     /// La personne sur place a pris la main, ou l'a rendue.
@@ -461,7 +462,7 @@ impl Link {
         let copied = Arc::new(Mutex::new(None));
         let share = Arc::new(Share::default());
         let ear = Ear::default();
-        share.control.store(purpose == Purpose::Control, Ordering::Relaxed);
+        share.control.store(purpose != Purpose::Files, Ordering::Relaxed);
         let clip = {
             let (out, copied, share) = (out.downgrade(), copied.clone(), share.clone());
             clip::spawn(move |i| {
@@ -566,8 +567,16 @@ async fn run(
     };
     let reader = async {
         loop {
-            match proto::recv::<HostMsg>(&mut rx, MAX_CONTROL_MSG).await? {
-                HostMsg::Displays { list, current } => events(Event::Displays { list, current: current as usize }),
+            let m = match proto::parse(&proto::recv_bytes(&mut rx, MAX_CONTROL_MSG).await?) {
+                Ok(m) => m,
+                Err(e) => {
+                    // Sans doute un hôte plus récent.
+                    log::debug!("message inconnu : {e:#}");
+                    continue;
+                }
+            };
+            match m {
+                HostMsg::Displays { list, current, all } => events(Event::Displays { list, current, all }),
                 HostMsg::Cursor(s) => events(Event::Cursor(s.filter(CursorShape::is_valid))),
                 HostMsg::CursorPos { x, y } => events(Event::CursorPos { x, y }),
                 HostMsg::Clipboard(t) if t.len() <= MAX_CLIPBOARD => {

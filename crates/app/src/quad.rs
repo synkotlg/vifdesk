@@ -11,6 +11,8 @@ pub struct Quad {
     tex: glow::Texture,
     place: Option<glow::UniformLocation>,
     size: (usize, usize),
+    /// Plus grand côté d'image que gère la carte graphique.
+    pub max_side: u32,
 }
 
 /// Position de l'image dans la fenêtre, en pixels réels.
@@ -91,7 +93,8 @@ impl Quad {
             let tex = gl.create_texture().map_err(|e| anyhow!(e))?;
             let vao = gl.create_vertex_array().map_err(|e| anyhow!(e))?;
             let place = gl.get_uniform_location(program, "place");
-            Ok(Self { program, vao, tex, place, size: (0, 0) })
+            let max_side = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
+            Ok(Self { program, vao, tex, place, size: (0, 0), max_side })
         }
     }
 

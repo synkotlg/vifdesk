@@ -24,6 +24,7 @@ pub mod guard;
 pub mod keygrab;
 pub mod presence;
 pub mod sound;
+mod together;
 
 /// Écran physique, dans les coordonnées du bureau.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +171,13 @@ pub trait Capture {
 
 pub fn capture(d: &Display) -> Result<Box<dyn Capture>> {
     imp::capture(d)
+}
+
+pub use together::whole;
+
+/// Capture de tous ces écrans en une image, celle que décrit [`whole`].
+pub fn capture_all(list: &[Display]) -> Result<Box<dyn Capture>> {
+    Ok(Box::new(together::Together::new(list, imp::capture)?))
 }
 
 #[derive(Default)]

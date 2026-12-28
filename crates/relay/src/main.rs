@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use vifdesk_core::proto::{self, DeskId, FromRelay, SessionToken, ToRelay, RELAY_PORT, VERSION};
+use vifdesk_core::proto::{self, DeskId, FromRelay, SessionToken, ToRelay, OLDEST, RELAY_PORT, VERSION};
 use vifdesk_core::quic::{self, Identity};
 use vifdesk_core::quinn::{Connection, Incoming};
 
@@ -178,7 +178,7 @@ async fn serve(inc: Incoming, st: &Arc<State>) -> Result<()> {
     let (version, key) = match &m {
         ToRelay::Register { version, key, .. } | ToRelay::Lookup { version, key, .. } => (*version, key),
     };
-    let refusal = if version != VERSION {
+    let refusal = if version < OLDEST {
         Some(FromRelay::Version { relay: VERSION })
     } else if !same(key, &st.args.key) {
         Some(FromRelay::BadKey)

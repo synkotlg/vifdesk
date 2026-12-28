@@ -408,15 +408,24 @@ if ($env:MESA) {
     $w = Add-Type -Name Fenetre -Namespace Essai -PassThru -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
 [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+[DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+// `MainWindowHandle` désigne une fenêtre interne de winit quand celle de Vifdesk est réduite.
+public static IntPtr De(int pid) {
+    IntPtr h = IntPtr.Zero; int p;
+    while ((h = FindWindowEx(IntPtr.Zero, h, null, "Vifdesk")) != IntPtr.Zero) { GetWindowThreadProcessId(h, out p); if (p == pid) return h; }
+    return IntPtr.Zero;
+}
 '@
     $un = Start-Process "$logiciel/vifdesk.exe" 'reduit' -PassThru -RedirectStandardError "$out/relais-1.log"
     Start-Sleep 4
-    $un.Refresh()
-    Verifier ($w::IsIconic($un.MainWindowHandle)) "ouverte réduite avec Windows"
+    $f1 = $w::De($un.Id)
+    Verifier ($f1 -ne [IntPtr]::Zero -and $w::IsIconic($f1)) "ouverte réduite avec Windows"
     # Le même programme relancé montre la fenêtre déjà ouverte.
     $bis = Start-Process "$logiciel/vifdesk.exe" -PassThru -RedirectStandardError "$out/relais-bis.log"
     Start-Sleep 3
-    Verifier ($bis.HasExited -and -not $w::IsIconic($un.MainWindowHandle)) "relancé, il ramène la fenêtre déjà ouverte"
+    Verifier ($bis.HasExited -and -not $w::IsIconic($f1)) "relancé, il ramène la fenêtre déjà ouverte"
     if (-not $bis.HasExited) { $bis.Kill() }
     # Une autre version se trouve ailleurs.
     $neuf = New-Item -ItemType Directory -Force "$tmp/neuf"
@@ -424,14 +433,14 @@ if ($env:MESA) {
     $deux = Start-Process "$neuf/vifdesk.exe" -PassThru -RedirectStandardError "$out/relais-2.log"
     Start-Sleep 4
     Photo 'relais-avant'
-    $deux.Refresh()
-    [void]$w::ShowWindow($deux.MainWindowHandle, 6)
-    [void]$un.CloseMainWindow()
+    $f2 = $w::De($deux.Id)
+    [void]$w::ShowWindow($f2, 6)
+    [void]$w::PostMessage($f1, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep 3
     Verifier $un.HasExited "première fenêtre fermée"
     $env:VIFDESK_DIR = "$tmp/client"
     '' | & "$bin/examples/sonde.exe" client 127.0.0.1 essai-local 1 2>$null | ForEach-Object { "    $_" }
-    [void]$w::ShowWindow($deux.MainWindowHandle, 9)
+    [void]$w::ShowWindow($f2, 9)
     Start-Sleep 1
     Photo 'relais-apres'
     foreach ($p in $deux, $un) { if (-not $p.HasExited) { $p.Kill() } }

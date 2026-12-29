@@ -78,8 +78,9 @@ impl Topic {
     }
 }
 
-/// Clés des fiches d'un poste, tirées de son identifiant. Leur calcul est volontairement coûteux : parcourir tous les
-/// identifiants pour en dresser la carte demanderait des années de processeur.
+/// Clés des fiches d'un poste, tirées de son identifiant. Leur calcul est volontairement coûteux (18 ms mesurées), ce qui freine
+/// qui voudrait parcourir tous les identifiants sans l'empêcher : six mois pour un cœur, quelques jours pour une grosse machine.
+/// Seul le mot de passe protège l'accès.
 struct Key {
     sign: Ed25519KeyPair,
     seal: aead::LessSafeKey,

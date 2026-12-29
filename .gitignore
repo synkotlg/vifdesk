@@ -1,3 +1,15 @@
 /target
 /dist
 *.log
+# Écrits par Vifdesk et son relais : clés, mots de passe étirés, adresses. Jamais dans le dépôt.
+config.json
+annuaire.txt
+box.txt
+internet.json
+host.lock
+relay-identity.json
+relay-ids.json
+.env*
+*.pem
+*.key
+*.pfx

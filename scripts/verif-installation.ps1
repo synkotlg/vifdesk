@@ -27,6 +27,7 @@ public static class Main {
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint f);
     [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
 }
 '@
@@ -115,6 +116,8 @@ Verifier (-not (Get-Service Vifdesk -ErrorAction SilentlyContinue)) "aucun servi
 
 "`n== barre de titre"
 $q = (Ouverts $perso)[0]
+# Windows place chaque nouvelle fenêtre un peu plus loin : ses boutons pourraient sortir de ce petit écran.
+[void][Main]::SetWindowPos($q.MainWindowHandle, [IntPtr]::Zero, 20, 20, 0, 0, 0x15); Start-Sleep -Milliseconds 500
 $r = Cadre $q
 "    fenêtre de $($r.Right - $r.Left) x $($r.Bottom - $r.Top)"
 Clic $q ($r.Right - $r.Left - 68) 20

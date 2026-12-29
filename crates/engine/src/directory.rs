@@ -602,6 +602,32 @@ pub enum Listing {
     Unlisted(String),
 }
 
+/// Cherche les machines où guetter les invités : celles où mènent les machines retenues, et celles où arrive un invité, qui part
+/// de l'entrée du réseau. Un seul des deux chemins finit parfois ailleurs que lui, et toujours au même endroit : il aurait beau
+/// rappeler, l'hôte ne l'entendrait pas.
+async fn lookout(net: &mut Net, key: &Key) -> Result<(Option<(i64, Vec<SocketAddrV4>)>, Vec<SocketAddrV4>)> {
+    let entry = async { Net::open(None).await?.search(key, Topic::Guest).await };
+    let (mut best, mut keepers, mut failed) = (None, Vec::new(), None);
+    let (known, entry) = tokio::join!(net.search(key, Topic::Guest), entry);
+    for r in [known, entry] {
+        match r {
+            Ok((seen, k)) => {
+                best = best.max(seen);
+                for k in k.iter().take(NEAR) {
+                    if !keepers.contains(&k.at) {
+                        keepers.push(k.at);
+                    }
+                }
+            }
+            Err(e) => failed = Some(e),
+        }
+    }
+    match failed {
+        Some(e) if keepers.is_empty() => Err(e),
+        _ => Ok((best, keepers)),
+    }
+}
+
 /// Tient la fiche à jour et signale les invités par `call`, jusqu'à son abandon. `door` : adresse de la porte des invités.
 pub async fn serve(
     id: DeskId,
@@ -643,9 +669,9 @@ pub async fn serve(
             }
         }
         let seen = if keepers.is_empty() || silent >= 5 || past(found_at, REFRESH) {
-            match net.search(&key, Topic::Guest).await {
+            match lookout(&mut net, &key).await {
                 Ok((seen, k)) => {
-                    keepers = k.iter().map(|k| k.at).take(NEAR).collect();
+                    keepers = k;
                     (found_at, silent) = (SystemTime::now(), 0);
                     seen
                 }

@@ -53,12 +53,12 @@ jobs:
           name: engine
       - run: |
           $rates = 0
-          foreach ($i in 1..6) {
+          foreach ($i in 1..10) {
             $t = Get-Date
             & ./engine.exe > "$i.txt" 2>&1
             $code = $LASTEXITCODE
             "passage $i : code $code en $([int]((Get-Date) - $t).TotalSeconds) s"
             if ($code) { $rates++; Get-Content "$i.txt" -Tail 220 }
           }
-          "echecs : $rates sur 6"
+          "echecs : $rates sur 10"
           if ($rates) { exit 1 }

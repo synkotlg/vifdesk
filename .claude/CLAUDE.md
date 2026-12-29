@@ -135,7 +135,9 @@ pour mesurer ce qu'il apporte.
 - Annuaire : ne jamais y mettre quoi que ce soit tiré du mot de passe, qui pourrait alors être essayé hors ligne. N'importe qui
   connaissant l'identifiant peut y écrire : un invité annoncé (`Door::call`) a peu de place et de temps, et ne chasse personne.
   Plus de la moitié des machines annoncées sont muettes : ne jamais attendre l'une d'elles pour en essayer une autre, sinon hôte
-  et invité n'aboutissent pas au même endroit. « Prêt » seulement après relecture par le chemin d'un invité (`Net::post`).
+  et invité n'aboutissent pas au même endroit. L'hôte guette là où mènent ses deux chemins (`lookout`) : avec un seul, 1 à 2 % des
+  appels se perdaient sur le réseau simulé, parfois tous ceux d'un même invité. « Prêt » seulement après relecture par le chemin
+  d'un invité (`Net::post`).
   Une ancienne fiche survit chez certaines machines après un changement d'adresse : `look` repart donc d'un autre chemin à chaque
   recherche et ne garde que la plus récente.
   Le vrai réseau est injoignable depuis un conteneur : l'essayer par le workflow `annuaire.yml` (deux machines).

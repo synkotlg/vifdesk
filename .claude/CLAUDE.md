@@ -7,6 +7,8 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 
 - Interface, documentation et commentaires en français ; identifiants du code en anglais.
 - Aucun emoji, nulle part.
+- Dépôt destiné à être public, journaux et pièces jointes de GitHub compris : jamais de nom, d'e-mail, d'adresse IP réelle, de capture
+  d'un vrai poste ni de clé. Actions GitHub épinglées par leur empreinte.
 - Priorités, dans l'ordre : réactivité, sobriété (0 % de processeur quand rien ne bouge), qualité d'image.
 - Ne pas annoncer de gain sans mesure. Aucune comparaison directe avec AnyDesk n'a été faite.
 

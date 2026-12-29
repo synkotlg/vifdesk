@@ -223,17 +223,20 @@ la fibre simulée, une vidéo garde 57 images par seconde ou plus ; son délai p
   rien ne s'écrit hors de Téléchargements.
 - Accès par Internet : qui connaît l'identifiant peut trouver l'adresse Internet du poste dans l'annuaire, ou y déposer une
   fausse adresse pour empêcher la connexion. Cela ne donne ni le mot de passe, ni l'accès. L'annuaire n'est utilisé que si la
-  case est cochée, ou pour chercher un identifiant absent du réseau local.
+  case est cochée, ou pour chercher un identifiant absent du réseau local. L'identifiant n'est pas un secret : avec beaucoup de
+  calcul, quelqu'un pourrait les essayer tous et dresser la liste des postes inscrits. Seul le mot de passe protège l'accès : pour
+  l'accès permanent, en choisir un long, qui ne sert nulle part ailleurs.
+- « Copier le diagnostic » ne contient aucun mot de passe, mais peut contenir l'adresse Internet du poste : ne pas le publier.
 - Un bouton « Déconnecter » reste visible sur le poste contrôlé tant que l'accueil est ouvert.
 - `vifdesk host` et le démarrage automatique partagent le poste sans rien afficher : à réserver à ses
   propres machines.
-
-Ce code n'a pas fait l'objet d'un audit de sécurité externe.
 - « Accès complet » sépare les droits : le réseau, les fichiers et le presse-papiers restent dans le programme ordinaire de la
   session. Un second, qui a les droits du système, se borne à montrer l'écran et à transmettre les gestes ; il n'obéit qu'au Vifdesk
   installé dans `Program Files`. Il n'utilise lui-même le réseau que devant l'écran de connexion, quand personne n'a de session.
 - En contrepartie, une autorisation d'administrateur peut être acceptée à distance. Un logiciel malveillant déjà présent dans la
   session pourrait chercher à en profiter : n'activer « Accès complet » que là où il sert.
+
+Ce code n'a pas fait l'objet d'un audit de sécurité externe.
 
 ## Limites
 

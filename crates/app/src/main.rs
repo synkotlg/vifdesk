@@ -6,6 +6,7 @@ mod home;
 mod keys;
 mod quad;
 mod rights;
+mod setup;
 mod shell;
 mod theme;
 mod transfers;
@@ -28,6 +29,8 @@ const HELP: &str = "\
 Vifdesk : contrôle de poste à distance
 
   vifdesk                    ouvre la fenêtre d'accueil
+  vifdesk installer          Windows : ouvre le menu d'installation (« installer oui bureau demarrage » s'en passe)
+  vifdesk desinstaller       Windows : retire Vifdesk de ce PC
   vifdesk files CIBLE        échange des fichiers avec un poste, sans voir ni contrôler son écran
   vifdesk view CIBLE         contrôle un poste (identifiant à 9 chiffres ou adresse[:port])
   vifdesk host               partage ce poste sans fenêtre
@@ -58,7 +61,7 @@ fn main() {
     if !matches!(args[..], ["service", "run" | "agent" | "update", ..]) {
         logger().init();
     }
-    let window = matches!(args[..], [] | ["view" | "files" | "reduit", ..] | ["suite"] | ["suite", "reduit"]);
+    let window = matches!(args[..], [] | ["view" | "files" | "reduit", ..] | ["suite"] | ["suite", "reduit"] | ["installer" | "desinstaller"]);
     if window {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -90,13 +93,17 @@ pub fn version() -> String {
 fn run(args: &[&str]) -> Result<()> {
     match args {
         [] | ["reduit"] => {
-            if full::moved() {
+            if setup::moved() {
                 return Ok(());
             }
             let minimized = !args.is_empty();
+            let cfg = Config::load()?;
             // Déjà ouvert, peut-être réduit : le montrer plutôt qu'ouvrir une seconde fenêtre, qui ne partagerait rien.
-            if single_instance(&Config::load()?)?.is_none() && platform::find_twin("Vifdesk", !minimized) {
+            if single_instance(&cfg)?.is_none() && platform::find_twin("Vifdesk", !minimized) {
                 return Ok(());
+            }
+            if !minimized && setup::wanted(&cfg) {
+                return setup::command(&["installer"]);
             }
             home(minimized, None)
         }
@@ -110,6 +117,7 @@ fn run(args: &[&str]) -> Result<()> {
             }
         }
         ["service", what @ ..] => full::command(what),
+        ["installer" | "desinstaller", ..] => setup::command(args),
         ["view", target @ ..] if !target.is_empty() => {
             let target: Target = target.join(" ").parse()?;
             let name = Config::load()?.title(&target.to_string());
@@ -182,7 +190,7 @@ fn run(args: &[&str]) -> Result<()> {
 fn home(minimized: bool, temporary: Option<String>) -> Result<()> {
     let discreet = temporary.is_some();
     shell::run(
-        shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 600.0), min: (760.0, 460.0), local_only: true, minimized, discreet },
+        shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 560.0), min: (760.0, 420.0), local_only: true, minimized, discreet },
         home::Home::new(temporary)?,
     )
 }
@@ -335,20 +343,12 @@ async fn stop_requested() {
 }
 
 #[cfg(windows)]
-const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-
-#[cfg(windows)]
 fn autostart(on: bool) -> Result<()> {
-    let mut c = std::process::Command::new("reg");
     if on {
         check_unattended()?;
-        let exe = format!("\"{}\" host", std::env::current_exe()?.display());
-        c.args(["add", RUN_KEY, "/v", "Vifdesk", "/t", "REG_SZ", "/d", &exe, "/f"]);
-    } else {
-        c.args(["delete", RUN_KEY, "/v", "Vifdesk", "/f"]);
     }
-    let out = c.output().context("commande reg")?;
-    ensure!(out.status.success(), "registre : {}", String::from_utf8_lossy(&out.stderr).trim());
+    let line = format!("\"{}\" host", std::env::current_exe()?.display());
+    platform::setup::set_startup(on.then_some(&line))?;
     println!("Démarrage automatique {}.", if on { "activé" } else { "désactivé" });
     Ok(())
 }

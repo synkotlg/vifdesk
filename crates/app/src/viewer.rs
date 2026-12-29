@@ -1,7 +1,7 @@
 //! Fenêtre de contrôle d'un poste distant, ou d'échange de fichiers seulement.
 
 use crate::quad::{Placement, Quad};
-use crate::shell::{View, Waker};
+use crate::shell::{self, View, Waker};
 use crate::theme::{self, icon};
 use crate::{keys, rights};
 use crate::transfers::Transfers;
@@ -169,6 +169,8 @@ pub struct Viewer {
     buttons: Vec<MouseButton>,
     focused: bool,
     fullscreen: bool,
+    /// Le titre de la fenêtre a changé : l'échange de fichiers est devenu un contrôle.
+    renamed: bool,
     displays: Vec<DisplayInfo>,
     /// Taille de l'image de tous les écrans réunis, si l'hôte la propose.
     all: Option<(u32, u32)>,
@@ -258,6 +260,7 @@ impl Viewer {
             buttons: Vec::new(),
             focused: true,
             fullscreen: false,
+            renamed: false,
             displays: Vec::new(),
             all: None,
             display: 0,
@@ -487,11 +490,16 @@ impl Viewer {
         self.bar_shown && self.bar_rect.expand(6.0).contains(p)
     }
 
-    /// Vrai si le pointeur est sur la barre ou sur les échanges de fichiers : ses clics ne vont pas à l'hôte.
+    /// Vrai si le pointeur est tout en haut de l'image, ou sur la barre de titre.
+    fn at_top(&self, win: &Window) -> bool {
+        self.pointer.1 <= shell::top(win) * win.scale_factor() + REVEAL
+    }
+
+    /// Vrai si le pointeur est sur une des barres ou sur les échanges de fichiers : ses clics ne vont pas à l'hôte.
     fn over_ui(&self, win: &Window) -> bool {
         let k = win.scale_factor();
         let p = egui::pos2((self.pointer.0 / k) as f32, (self.pointer.1 / k) as f32);
-        self.over_bar(win) || self.transfers.rect.contains(p)
+        self.pointer.1 < shell::top(win) * k || self.over_bar(win) || self.transfers.rect.contains(p)
     }
 
     fn update_grab(&self) {
@@ -670,7 +678,7 @@ impl Viewer {
 
     fn bar(&mut self, ui: &mut egui::Ui, win: &Window) {
         let now = Instant::now();
-        if self.pointer.1 <= REVEAL && self.focused || self.over_bar(win) {
+        if self.at_top(win) && self.focused || self.over_bar(win) {
             self.bar_until = now + Duration::from_millis(900);
         }
         if self.tool.is_some() {
@@ -688,7 +696,7 @@ impl Viewer {
         // Dans une petite fenêtre, il ne reste que les icônes ; leur nom apparaît sous la souris.
         let screens = if self.displays.len() > 1 { 80.0 * (self.displays.len() + 1) as f32 } else { 0.0 };
         let wide = ui.ctx().content_rect().width() >= 1030.0 + screens + if self.secure { 40.0 } else { 0.0 };
-        let shown = egui::Area::new(egui::Id::unique("barre")).anchor(egui::Align2::CENTER_TOP, [0.0, 8.0]).show(ui.ctx(), |ui| {
+        let shown = egui::Area::new(egui::Id::unique("barre")).anchor(egui::Align2::CENTER_TOP, [0.0, 8.0 + shell::top(win) as f32]).show(ui.ctx(), |ui| {
             theme::floating(theme::LINE).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -787,7 +795,7 @@ impl Viewer {
     fn files_window(&mut self, ui: &mut egui::Ui, win: &Window) {
         let Some(s) = self.session.clone() else { return };
         let may = self.may();
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(20)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(theme::page()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(theme::glyph(icon::FILES, 20.0, theme::ACCENT));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -799,9 +807,9 @@ impl Viewer {
                         self.files = false;
                         s.take_control();
                         s.send(ClientMsg::Settings(self.settings));
-                        win.set_title(&format!("{} - Vifdesk", self.title));
-                        win.set_min_inner_size(Some(winit::dpi::LogicalSize::new(480.0, 320.0)));
-                        let _ = win.request_inner_size(winit::dpi::LogicalSize::new(1280.0, 760.0));
+                        self.renamed = true;
+                        win.set_min_inner_size(Some(shell::around((480.0, 320.0))));
+                        let _ = win.request_inner_size(shell::around((1280.0, 760.0)));
                         self.bar_until = Instant::now() + Duration::from_secs(4);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -950,6 +958,14 @@ impl View for Viewer {
         self.drain();
     }
 
+    fn title(&mut self) -> Option<String> {
+        std::mem::take(&mut self.renamed).then(|| format!("{} - Vifdesk", self.title))
+    }
+
+    fn cursor(&self, win: &Window) {
+        self.sync_cursor(win);
+    }
+
     fn event(&mut self, ev: &WindowEvent, win: &Window) -> bool {
         if let WindowEvent::Focused(f) = ev {
             self.focused = *f;
@@ -1021,7 +1037,7 @@ impl View for Viewer {
                 }
                 // L'interface n'a besoin de la souris que près de la barre ; ailleurs, la lui donner
                 // redessinerait la fenêtre à chaque mouvement.
-                !(was || is || position.y <= REVEAL || self.bar_shown)
+                !(was || is || self.at_top(win) || self.bar_shown)
             }
             // En fenêtre, le bord haut est trop fin pour s'y arrêter : sortir par là montre aussi la barre.
             WindowEvent::CursorLeft { .. } => {
@@ -1182,7 +1198,8 @@ impl View for Viewer {
         let size = win.inner_size().into();
         let mut screen = s.screen();
         let up = screen.take_update();
-        self.place = Placement::fit(screen.size(), size, self.fullscreen);
+        let (corner, room) = shell::room(win);
+        self.place = Placement::fit(screen.size(), corner, room, self.fullscreen);
         if up.resized || !up.dirty.is_empty() {
             quad.upload(gl, screen.size(), screen.pixels(), up);
         }

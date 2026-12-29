@@ -1,9 +1,10 @@
 //! Fenêtre d'accueil : partager ce poste, se connecter à un autre.
 
 use crate::full;
-use crate::shell::{icon_rgba, View, Waker};
+use crate::shell::{View, Waker};
 use crate::theme::{self, icon};
 use crate::rights;
+use crate::setup::{self, Place, Wishes};
 use crate::update::{self, Next, State, Updates};
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -53,7 +54,7 @@ pub struct Home {
     settings: Option<SettingsForm>,
     /// Accès complet, et le changement en cours : il attend la confirmation demandée par Windows.
     full: full::State,
-    changing: Option<Receiver<Result<bool, String>>>,
+    changing: Option<Receiver<Result<(), String>>>,
     /// Le programme installé prend la suite.
     leaving: bool,
     /// Une autre session Windows est affichée : son agent partage le poste à notre place.
@@ -70,7 +71,6 @@ pub struct Home {
     renewed: bool,
     /// Visionneuses ouvertes d'ici.
     viewers: Arc<AtomicUsize>,
-    logo: Option<egui::TextureHandle>,
 }
 
 /// Poste à qui l'on a demandé de s'allumer.
@@ -101,6 +101,10 @@ struct SettingsForm {
     relay: String,
     relay_key: String,
     message: String,
+    /// Ce programme est-il celui qui est installé ? Rien si ce système n'est pas concerné. Demandé à Windows une seule fois.
+    installed: Option<bool>,
+    desktop: bool,
+    startup: bool,
 }
 
 impl Home {
@@ -140,7 +144,6 @@ impl Home {
             updates: None,
             asked: false,
             viewers: Arc::default(),
-            logo: None,
         })
     }
 
@@ -291,6 +294,16 @@ impl Home {
         ui.horizontal(|ui| {
             ui.heading("Ce poste");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::icon_button(ui, icon::SETTINGS, "Réglages").clicked() {
+                    self.settings = Some(SettingsForm {
+                        relay: self.cfg.relay.clone(),
+                        relay_key: self.cfg.relay_key.clone(),
+                        installed: (setup::place() != Place::Impossible).then(setup::here),
+                        desktop: setup::on_desktop(),
+                        startup: setup::at_startup(),
+                        ..Default::default()
+                    });
+                }
                 ui.label(theme::muted(match self.sessions.values().map(|g| g.control).max() {
                     None => "Personne ne le contrôle",
                     Some(true) => "Contrôlé en ce moment",
@@ -708,12 +721,54 @@ impl Home {
         }
         if let (Some(on), Some(waker)) = (wanted, self.waker.clone()) {
             f.message.clear();
+            let w = Wishes { system: on, desktop: setup::on_desktop(), ..setup::current(&self.cfg) };
             let (tx, rx) = channel();
             self.changing = Some(rx);
             std::thread::spawn(move || {
-                let _ = tx.send(full::change(on).map(|()| on).map_err(|e| format!("{e:#}")));
+                let _ = tx.send(setup::install(&w).map_err(|e| format!("{e:#}")));
                 waker.wake();
             });
+        }
+    }
+
+    /// Vifdesk sur ce PC : l'installer, ou ce que l'installation a posé.
+    fn installation(&mut self, ui: &mut egui::Ui, f: &mut SettingsForm) {
+        let Some(here) = f.installed else { return };
+        ui.separator();
+        let mut open = None;
+        if here {
+            let (mut desktop, mut startup) = (f.desktop, f.startup);
+            theme::option(ui, icon::MONITOR, "Icône sur le bureau", "Pour ouvrir Vifdesk d'un double clic.", &mut desktop);
+            ui.separator();
+            let about = "Réduit dans la barre des tâches : ce PC est joignable dès que la session est ouverte.";
+            theme::option(ui, icon::POWER, "Ouvrir au démarrage de Windows", about, &mut startup);
+            let mut done = Ok(());
+            if desktop != f.desktop {
+                done = setup::set_desktop(desktop);
+            } else if startup != f.startup {
+                done = setup::set_startup(startup);
+            }
+            match done {
+                Ok(()) => (f.desktop, f.startup) = (desktop, startup),
+                Err(e) => f.message = format!("Réglage non enregistré : {e:#}"),
+            }
+            if theme::danger(ui, icon::TRASH, "Désinstaller", true).clicked() {
+                open = Some("desinstaller");
+            }
+        } else {
+            let about = "Vifdesk sert ici sans être installé. L'installer le met dans le menu Démarrer et, au choix, sur le bureau, au \
+                         démarrage de Windows et dans les dossiers du système.";
+            theme::section(ui, icon::DOWNLOAD, "Installation", about);
+            if theme::button(ui, icon::DOWNLOAD, "Installer").clicked() {
+                open = Some("installer");
+            }
+        }
+        if let Some(what) = open {
+            match setup::open(what) {
+                // Il rend la place : un programme ouvert ne se remplace pas, et un poste ne se partage qu'une fois.
+                Ok(()) => self.leaving = true,
+                Err(e) => f.message = format!("{e:#}"),
+            }
         }
     }
 
@@ -748,23 +803,20 @@ impl Home {
         let Some(r) = self.changing.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
         self.changing = None;
         self.full = full::state();
-        let message = match r {
-            Ok(true) => {
-                self.leaving = true;
-                return;
-            }
-            Ok(false) => "Accès complet retiré.".into(),
-            Err(e) => format!("Accès complet : {e}"),
+        // Le programme installé prend la suite.
+        let Err(e) = r else {
+            self.leaving = true;
+            return;
         };
         if let Some(f) = &mut self.settings {
-            f.message = message;
+            f.message = format!("Accès complet : {e}");
         }
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
         let Some(mut f) = self.settings.take() else { return };
         let mut open = true;
-        let shown = egui::Modal::new(egui::Id::unique("reglages")).frame(theme::card()).show(ui.ctx(), |ui| {
+        let shown = theme::modal("reglages").show(ui.ctx(), |ui| {
             ui.set_width(420.0);
             ui.horizontal(|ui| {
                 ui.heading("Réglages");
@@ -774,7 +826,7 @@ impl Home {
             });
             ui.separator();
             // Une petite fenêtre ne montre pas tout : la suite défile.
-            let height = ui.ctx().content_rect().height() - 150.0;
+            let height = ui.ctx().content_rect().height() - 190.0;
             theme::scroll("réglages").max_height(height).min_scrolled_height(height).show(ui, |ui| {
                 theme::section(ui, icon::KEY, "Accès permanent", "Pour prendre le contrôle sans personne devant ce poste.");
                 let hint = if self.cfg.has_password() { "Défini. Nouveau mot de passe" } else { "Nouveau mot de passe" };
@@ -810,6 +862,7 @@ impl Home {
                         h.set_default_rights(may);
                     }
                 }
+                self.installation(ui, &mut f);
                 self.full_access(ui, &mut f);
                 self.card(ui);
                 self.updating(ui);
@@ -888,10 +941,9 @@ impl Drop for Home {
 }
 
 impl View for Home {
-    fn start(&mut self, ctx: &egui::Context, waker: Waker) {
-        let image = egui::ColorImage::from_rgba_unmultiplied([96, 96], &icon_rgba(96));
-        self.logo = Some(ctx.load_texture("logo", image, egui::TextureOptions::LINEAR));
+    fn start(&mut self, _: &egui::Context, waker: Waker) {
         self.waker = Some(waker);
+        setup::refresh();
         if self.lock.is_none() {
             self.wait_turn();
         }
@@ -972,23 +1024,7 @@ impl View for Home {
                 HostEvent::Newer => {}
             }
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(20)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(logo) = &self.logo {
-                    ui.image((logo.id(), egui::vec2(28.0, 28.0)));
-                }
-                ui.label(theme::strong("Vifdesk", 20.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::button(ui, icon::SETTINGS, "Réglages").clicked() {
-                        self.settings = Some(SettingsForm {
-                            relay: self.cfg.relay.clone(),
-                            relay_key: self.cfg.relay_key.clone(),
-                            ..Default::default()
-                        });
-                    }
-                });
-            });
-            ui.add_space(6.0);
+        egui::CentralPanel::default().frame(theme::page()).show(ui, |ui| {
             self.controlled(ui);
             self.novelty(ui);
             self.received(ui);

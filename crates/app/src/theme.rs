@@ -135,8 +135,19 @@ fn shadow() -> Shadow {
     Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(110) }
 }
 
+/// Contenu d'une fenêtre, sous sa barre de titre.
+pub fn page() -> egui::Frame {
+    egui::Frame::new().fill(BG).inner_margin(Margin { left: 20, right: 20, top: 4, bottom: 20 })
+}
+
 pub fn card() -> egui::Frame {
     egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(20))
+}
+
+/// Panneau au premier plan, au milieu de la place laissée par la barre de titre.
+pub fn modal(name: &str) -> egui::Modal {
+    let id = egui::Id::unique(name);
+    egui::Modal::new(id).area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, vec2(0.0, BAR / 2.0))).frame(card())
 }
 
 /// Panneau posé sur l'image distante.
@@ -334,6 +345,65 @@ pub fn switch(ui: &mut Ui, on: bool, name: &str) -> bool {
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
     ui.painter().circle_filled(egui::pos2(x, rect.center().y), 7.5, mix(MUTED, BG));
     r.clicked()
+}
+
+/// Hauteur de la barre de titre.
+pub const BAR: f32 = 40.0;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Caption {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Bouton de la barre de titre, tracé au pixel près. La zone sensible va jusqu'au bord : dans une fenêtre agrandie, le coin de l'écran
+/// la ferme.
+pub fn caption(ui: &mut Ui, what: Caption) -> Response {
+    let name = match what {
+        Caption::Minimize => "Réduire",
+        Caption::Maximize => "Agrandir",
+        Caption::Restore => "Rétablir",
+        Caption::Close => "Fermer",
+    };
+    let (rect, r) = ui.allocate_exact_size(vec2(44.0, BAR), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let near = r.hovered() || r.is_pointer_button_down_on();
+    if near {
+        ui.painter().rect_filled(rect.shrink2(vec2(4.0, 6.0)), 8.0, if what == Caption::Close { Color32::from_rgb(196, 58, 44) } else { HOVER });
+    }
+    let line = Stroke::new(1.2, if near { TEXT } else { MUTED });
+    // Au milieu d'un pixel : un trait fin reste net.
+    let px = 1.0 / ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v / px).floor() * px + px / 2.0;
+    let c = egui::pos2(snap(rect.center().x), snap(rect.center().y));
+    let square = |at: egui::Pos2, half: f32| ui.painter().rect_stroke(egui::Rect::from_center_size(at, vec2(half, half) * 2.0), 1.5, line, StrokeKind::Middle);
+    match what {
+        Caption::Minimize => drop(ui.painter().line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], line)),
+        Caption::Maximize => drop(square(c, 5.0)),
+        Caption::Restore => {
+            square(c + vec2(-1.0, 1.0), 4.0);
+            let corner = [vec2(-2.0, -5.0), vec2(5.0, -5.0), vec2(5.0, 2.0)].map(|d| c + d);
+            ui.painter().line(corner.to_vec(), line);
+        }
+        Caption::Close => {
+            for s in [1.0, -1.0] {
+                ui.painter().line_segment([c - vec2(4.5, 4.5 * s), c + vec2(4.5, 4.5 * s)], line);
+            }
+        }
+    }
+    r.on_hover_text(name)
+}
+
+/// Choix à activer : icône, nom, interrupteur à droite, explication dessous.
+pub fn option(ui: &mut Ui, icon: &str, title: &str, about: &str, on: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(glyph(icon, 16.0, ACCENT));
+        ui.label(strong(title, 15.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| *on ^= switch(ui, *on, title));
+    });
+    ui.add(egui::Label::new(muted(about)).wrap());
 }
 
 /// Champ de saisie d'une ligne, avec une icône à gauche.

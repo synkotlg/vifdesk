@@ -389,6 +389,8 @@ function Photo($nom) {
 "`n== application"
 $env:VIFDESK_DIR = "$tmp/appli"
 'essai-local' | & "$bin/vifdesk.exe" password | Out-Null
+# Le menu d'installation a son propre essai.
+& "$bin/vifdesk.exe" installer non
 $a = Start-Process "$bin/vifdesk.exe" -PassThru -RedirectStandardError "$out/application.log"
 Start-Sleep 4
 Photo 'application'
@@ -439,7 +441,7 @@ if ($env:MESA) {
     $p = New-Object Essai.Cadre+P
     $cadre = $fen | Where-Object Name -eq 'Cadre'
     [void]$cadre::ClientToScreen($accueil.MainWindowHandle, [ref]$p)
-    $sx = $p.X + 172; $sy = $p.Y + 137
+    $sx = $p.X + 172; $sy = $p.Y + 112
     "    bouton Souris attendu en $sx,$sy"
     $u = "$([int]($sx * 65535 / ($ecran.Width - 1))) $([int]($sy * 65535 / ($ecran.Height - 1)))"
     $env:VIFDESK_DIR = "$tmp/client"
@@ -471,7 +473,7 @@ if ($env:MESA) {
     $accueil.Refresh()
     $p = New-Object Essai.Cadre+P
     [void]$cadre::ClientToScreen($accueil.MainWindowHandle, [ref]$p)
-    [void]$cadre::SetCursorPos($p.X + 830, $p.Y + 36); Start-Sleep -Milliseconds 200
+    [void]$cadre::SetCursorPos($p.X + 402, $p.Y + 80); Start-Sleep -Milliseconds 200
     [Main]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [Main]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
     Start-Sleep 1
     Photo 'reglages'

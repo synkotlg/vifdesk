@@ -2,6 +2,7 @@
 //! Voir `crate::agent`.
 
 use super::agent::{image, same_path, zero};
+use super::setup;
 use anyhow::{bail, ensure, Context, Result};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -30,7 +31,7 @@ const RULE: &str = "Vifdesk (accès complet)";
 /// Un agent qui s'arrête sans cesse ne doit pas occuper le processeur.
 const RETRY: Duration = Duration::from_secs(3);
 
-fn folder(id: &windows::core::GUID) -> Result<PathBuf> {
+pub(super) fn folder(id: &windows::core::GUID) -> Result<PathBuf> {
     // SAFETY: la chaîne rendue est copiée puis libérée.
     unsafe {
         let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
@@ -178,6 +179,17 @@ pub enum Spare {
     Everyone,
 }
 
+const FRESH: &str = "vifdesk.nouveau";
+
+/// Copie `me` dans `dir`, sous un nom d'attente. À faire avant de toucher au reste : un disque plein laisse alors tout en place.
+pub(super) fn copy_beside(me: &Path, dir: &Path) -> Result<PathBuf> {
+    let fresh = dir.join(FRESH);
+    std::fs::copy(me, &fresh).with_context(|| format!("copie dans {}", dir.display()))?;
+    // La marque « venu d'Internet » suit la copie : Windows demanderait une confirmation à chaque ouverture.
+    let _ = std::fs::remove_file(format!("{}:Zone.Identifier", fresh.display()));
+    Ok(fresh)
+}
+
 /// Copie le programme à l'abri, crée le service et le démarre. Demande les droits d'administrateur. Pour une mise à jour
 /// ([`Spare::Everyone`]), la version d'avant revient si celle-ci ne démarre pas.
 pub fn install(version: &str, spare: Spare) -> Result<()> {
@@ -185,14 +197,8 @@ pub fn install(version: &str, spare: Spare) -> Result<()> {
     let (dir, exe) = (home()?, program()?);
     std::fs::create_dir_all(&dir)?;
     let me = std::env::current_exe()?;
-    let fresh = dir.join("vifdesk.nouveau");
     let moves = !same_path(&me, &exe);
-    if moves {
-        // Copié avant de toucher au reste : un disque plein laisse tout en place.
-        std::fs::copy(&me, &fresh).with_context(|| format!("copie dans {}", dir.display()))?;
-        // La marque « venu d'Internet » suit la copie : Windows demanderait une seconde confirmation à chaque ouverture.
-        let _ = std::fs::remove_file(format!("{}:Zone.Identifier", fresh.display()));
-    }
+    let fresh = if moves { copy_beside(&me, &dir)? } else { dir.join(FRESH) };
     let old = scm.service(SERVICE_ALL_ACCESS).ok();
     let before = std::fs::read_to_string(dir.join("version.txt")).ok();
     let line = old.as_ref().and_then(|s| s.line().ok());
@@ -229,7 +235,11 @@ pub fn install(version: &str, spare: Spare) -> Result<()> {
         // SAFETY: service ouvert.
         unsafe { StartServiceW(s.0, None) }.context("retour à la version d'avant")?;
     }
-    done
+    done?;
+    if let Err(e) = setup::register(HKEY_LOCAL_MACHINE, &exe, version) {
+        log::warn!("{e:#}");
+    }
+    Ok(())
 }
 
 /// Crée ou règle le service pour ce programme, puis le démarre.
@@ -267,7 +277,7 @@ fn set_up(scm: &Scm, exe: &Path) -> Result<()> {
     if let Err(e) = tool("netsh.exe", &rule) {
         log::warn!("pare-feu : {e:#}");
     }
-    if let Err(e) = shortcut(exe) {
+    if let Err(e) = menu().and_then(|m| shortcut(exe, &m)) {
         log::warn!("menu Démarrer : {e:#}");
     }
     // SAFETY: service ouvert.
@@ -285,6 +295,7 @@ pub fn remove(spare: Spare) -> Result<()> {
     }
     forget_rule();
     let _ = std::fs::remove_file(menu()?);
+    setup::unregister(HKEY_LOCAL_MACHINE);
     let dir = home()?;
     put_aside(&program()?, spare)?;
     let _ = std::fs::remove_file(dir.join("version.txt"));
@@ -299,7 +310,7 @@ pub fn remove(spare: Spare) -> Result<()> {
 
 /// Libère la place du programme installé : ferme ceux qui tournent, sauf `spare`, et supprime l'ancien fichier, ou le met de côté
 /// et dit où.
-fn put_aside(exe: &Path, spare: Spare) -> Result<Option<PathBuf>> {
+pub(super) fn put_aside(exe: &Path, spare: Spare) -> Result<Option<PathBuf>> {
     let Some(dir) = exe.parent() else { return Ok(None) };
     for f in std::fs::read_dir(dir)?.flatten() {
         if f.path().extension().is_some_and(|e| e == "ancien") {
@@ -394,8 +405,9 @@ fn menu() -> Result<PathBuf> {
     Ok(folder(&FOLDERID_CommonPrograms)?.join("Vifdesk.lnk"))
 }
 
-fn shortcut(exe: &Path) -> Result<()> {
-    let (exe, link) = (zero(&exe.to_string_lossy()), zero(&menu()?.to_string_lossy()));
+/// Pose le raccourci `link`, qui ouvre `exe`.
+pub(super) fn shortcut(exe: &Path, link: &Path) -> Result<()> {
+    let (exe, link) = (zero(&exe.to_string_lossy()), zero(&link.to_string_lossy()));
     // SAFETY: COM est ouvert pour ce thread, les chaînes vivent pendant les appels.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

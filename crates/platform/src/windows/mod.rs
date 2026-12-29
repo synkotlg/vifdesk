@@ -8,6 +8,7 @@ mod gdi;
 pub mod http;
 pub mod presence;
 pub mod service;
+pub mod setup;
 
 use crate::firewall::{self, Profile, Rule};
 use crate::{Capture, Cursor, CursorUpdate, Display, Inject};
@@ -499,24 +500,22 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> Result<()> {
     })
 }
 
-/// Clic dans une fenêtre, ou touche, simulés par [`SendInputs`]. Les déplacements, la molette et les relâchements passent.
+/// Clic dans une fenêtre, ou touche, simulés par [`SendInputs`]. Les déplacements, la molette et les relâchements passent, et les
+/// clics dans les `bar` pixels du haut aussi.
 ///
 /// # Safety
 /// `msg` désigne le dernier message rendu par `GetMessage` sur ce thread.
-pub unsafe fn from_guest(msg: *const MSG) -> bool {
-    let press = matches!(
-        (*msg).message,
-        WM_LBUTTONDOWN
-            | WM_LBUTTONDBLCLK
-            | WM_RBUTTONDOWN
-            | WM_RBUTTONDBLCLK
-            | WM_MBUTTONDOWN
-            | WM_MBUTTONDBLCLK
-            | WM_XBUTTONDOWN
-            | WM_XBUTTONDBLCLK
-            | WM_KEYDOWN
-            | WM_SYSKEYDOWN
-    );
+pub unsafe fn from_guest(msg: *const MSG, bar: i32) -> bool {
+    let press = match (*msg).message {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_XBUTTONDOWN
+        | WM_XBUTTONDBLCLK => {
+            // Position dans la fenêtre, y dans les 16 bits du haut.
+            let y = ((*msg).lParam.0 >> 16) as i16 as i32;
+            !(0..bar).contains(&y)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => true,
+        _ => false,
+    };
     press && GetMessageExtraInfo().0 as usize == INJECTED_TAG
 }
 

@@ -71,6 +71,9 @@ pub struct Config {
     /// Ne pas chercher ni installer les nouvelles versions de soi-même.
     #[serde(default)]
     pub no_update: bool,
+    /// Sert sans être installé : ne plus le proposer à l'ouverture.
+    #[serde(default)]
+    pub portable: bool,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -155,6 +158,7 @@ impl Config {
                     muted: false,
                     no_card: false,
                     no_update: false,
+                    portable: false,
                     path,
                 };
                 c.save()?;
@@ -171,6 +175,22 @@ impl Config {
         f(&mut c);
         c.save()?;
         Ok(c)
+    }
+
+    /// Efface les réglages de ce poste : son identité, ses accès et ses choix. Seulement ce que Vifdesk a écrit, car
+    /// `VIFDESK_DIR` peut désigner n'importe quel dossier.
+    pub fn erase() -> Result<()> {
+        let dir = default_dir()?;
+        for name in ["config.json", "config.tmp", "internet.json", "annuaire.txt", "box.txt", "host.lock"] {
+            match std::fs::remove_file(dir.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("suppression de {name}")),
+                _ => {}
+            }
+        }
+        // Reste d'un téléchargement. Le dossier lui-même ne part que s'il est vide.
+        let _ = std::fs::remove_dir_all(dir.join("maj"));
+        let _ = std::fs::remove_dir(&dir);
+        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {

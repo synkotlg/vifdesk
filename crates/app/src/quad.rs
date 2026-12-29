@@ -25,15 +25,16 @@ pub struct Placement {
 }
 
 impl Placement {
-    /// Centre l'image. Elle n'est agrandie que si `grow` : un agrandissement la rend floue.
-    pub fn fit(img: (usize, usize), win: (u32, u32), grow: bool) -> Self {
+    /// Centre l'image dans la place donnée par son coin et sa taille. Elle n'est agrandie que si `grow` : un agrandissement la rend
+    /// floue.
+    pub fn fit(img: (usize, usize), corner: (f64, f64), room: (f64, f64), grow: bool) -> Self {
         if img.0 == 0 || img.1 == 0 {
             return Self::default();
         }
-        let s = (win.0 as f64 / img.0 as f64).min(win.1 as f64 / img.1 as f64);
+        let s = (room.0 / img.0 as f64).min(room.1 / img.1 as f64);
         let s = if grow { s } else { s.min(1.0) };
         let (w, h) = ((img.0 as f64 * s).round(), (img.1 as f64 * s).round());
-        Self { x: ((win.0 as f64 - w) / 2.0).floor(), y: ((win.1 as f64 - h) / 2.0).floor(), w, h }
+        Self { x: corner.0 + ((room.0 - w) / 2.0).floor(), y: corner.1 + ((room.1 - h) / 2.0).floor(), w, h }
     }
 
     /// Position normalisée (0 à 65535), ramenée au bord si le pointeur est dans la marge.
@@ -187,13 +188,13 @@ mod tests {
 
     #[test]
     fn placement() {
-        let p = Placement::fit((1920, 1080), (1920, 1200), false);
+        let p = Placement::fit((1920, 1080), (0.0, 0.0), (1920.0, 1200.0), false);
         assert_eq!(p, Placement { x: 0.0, y: 60.0, w: 1920.0, h: 1080.0 });
         assert_eq!(p.normalize(0.0, 60.0), Some((0, 0)));
         assert_eq!(p.normalize(1919.0, 1139.0), Some((65535, 65535)));
         assert_eq!(p.normalize(5000.0, 0.0), Some((65535, 0)));
-        assert_eq!(Placement::fit((800, 600), (1600, 1200), false).w, 800.0);
-        assert_eq!(Placement::fit((800, 600), (1600, 1200), true).w, 1600.0);
-        assert_eq!(Placement::fit((0, 0), (10, 10), true).normalize(1.0, 1.0), None);
+        assert_eq!(Placement::fit((800, 600), (0.0, 0.0), (1600.0, 1200.0), false).w, 800.0);
+        assert_eq!(Placement::fit((800, 600), (0.0, 0.0), (1600.0, 1200.0), true).w, 1600.0);
+        assert_eq!(Placement::fit((0, 0), (0.0, 0.0), (10.0, 10.0), true).normalize(1.0, 1.0), None);
     }
 }

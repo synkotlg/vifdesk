@@ -45,7 +45,7 @@ pub fn displays() -> Result<Vec<Display>> {
 
 /// Service Windows de l'accès complet.
 #[cfg(windows)]
-pub use imp::service;
+pub use imp::{service, setup};
 
 /// À appeler une fois, avant toute autre fonction : coordonnées en pixels réels sous Windows.
 pub fn init() {

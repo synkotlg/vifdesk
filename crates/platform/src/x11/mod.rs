@@ -317,9 +317,9 @@ fn mark(conn: &RustConnection) -> Result<xproto::Atom> {
     Ok(conn.intern_atom(false, b"_VIFDESK_LOCAL")?.reply()?.atom)
 }
 
-pub fn protect(window: u32) -> Result<()> {
+pub fn protect(window: u32, bar: u32) -> Result<()> {
     let (conn, _) = connect()?;
-    conn.change_property32(xproto::PropMode::REPLACE, window, mark(&conn)?, xproto::AtomEnum::CARDINAL, &[1])?.check()?;
+    conn.change_property32(xproto::PropMode::REPLACE, window, mark(&conn)?, xproto::AtomEnum::CARDINAL, &[bar])?.check()?;
     Ok(())
 }
 
@@ -355,11 +355,13 @@ impl XTest {
         r
     }
 
-    fn marked(&self, w: xproto::Window) -> Result<bool> {
-        Ok(self.conn.get_property(false, w, self.mark, xproto::AtomEnum::CARDINAL, 0, 1)?.reply()?.value_len > 0)
+    /// Hauteur de la barre de titre, si cette fenêtre est protégée.
+    fn marked(&self, w: xproto::Window) -> Result<Option<u32>> {
+        let r = self.conn.get_property(false, w, self.mark, xproto::AtomEnum::CARDINAL, 0, 1)?.reply()?;
+        Ok(r.value32().and_then(|mut v| v.next()))
     }
 
-    /// Une fenêtre protégée est-elle sous le pointeur ?
+    /// Une fenêtre protégée est-elle sous le pointeur, ailleurs que par sa barre de titre ?
     fn pointed(&self) -> Result<bool> {
         let mut w = self.root;
         for _ in 0..DEPTH {
@@ -367,8 +369,9 @@ impl XTest {
             if w == x11rb::NONE {
                 break;
             }
-            if self.marked(w)? {
-                return Ok(true);
+            if let Some(bar) = self.marked(w)? {
+                let y = self.conn.query_pointer(w)?.reply()?.win_y;
+                return Ok(!(0..bar as i32).contains(&(y as i32)));
             }
         }
         Ok(false)
@@ -385,7 +388,7 @@ impl XTest {
             if w == u32::from(xproto::InputFocus::POINTER_ROOT) {
                 return self.pointed();
             }
-            if self.marked(w)? {
+            if self.marked(w)?.is_some() {
                 return Ok(true);
             }
             w = self.conn.query_tree(w)?.reply()?.parent;

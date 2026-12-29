@@ -1,4 +1,4 @@
-//! Accès complet, sous Windows seulement : activation depuis les réglages, et programmes du service. Voir `platform::agent`.
+//! Accès complet, sous Windows seulement : son état, et les programmes du service. Voir `platform::agent`, et `setup` pour l'activer.
 
 use anyhow::Result;
 use std::path::PathBuf;
@@ -22,14 +22,8 @@ mod imp {
     pub fn state() -> State {
         State::Impossible
     }
-    pub fn change(_on: bool) -> Result<()> {
-        anyhow::bail!("l'accès complet n'existe que sous Windows")
-    }
     pub fn command(_args: &[&str]) -> Result<()> {
-        change(true)
-    }
-    pub fn moved() -> bool {
-        false
+        anyhow::bail!("l'accès complet n'existe que sous Windows")
     }
     pub fn by_service() -> bool {
         false
@@ -42,7 +36,7 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use anyhow::{bail, ensure, Context};
+    use anyhow::bail;
     use std::io::{Seek, Write};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -67,39 +61,6 @@ mod imp {
             Some(v) if here() && v == crate::version() => State::On,
             Some(_) => State::Other,
         }
-    }
-
-    /// Active ou retire l'accès complet. Windows demande une confirmation ; à l'aboutissement, le programme installé démarre.
-    pub fn change(on: bool) -> Result<()> {
-        let pid = std::process::id();
-        service::elevate(&format!("service {} {pid}", if on { "install" } else { "remove" }))?;
-        autostart(on)?;
-        if on {
-            Command::new(service::program()?).spawn().context("lancement du programme installé")?;
-        }
-        Ok(())
-    }
-
-    /// Ouvre Vifdesk, réduit, à l'ouverture de la session : il prend la suite de l'agent, avec les fichiers et le son.
-    fn autostart(on: bool) -> Result<()> {
-        let mut c = Command::new("reg");
-        c.creation_flags(CREATE_NO_WINDOW);
-        if on {
-            let line = format!("\"{}\" reduit", service::program()?.display());
-            c.args(["add", crate::RUN_KEY, "/v", "Vifdesk", "/t", "REG_SZ", "/d", &line, "/f"]);
-        } else {
-            c.args(["delete", crate::RUN_KEY, "/v", "Vifdesk", "/f"]);
-        }
-        let out = c.output().context("commande reg")?;
-        ensure!(out.status.success() || !on, "ouverture automatique : {}", String::from_utf8_lossy(&out.stderr).trim());
-        Ok(())
-    }
-
-    /// Lance le programme installé à la place de celui-ci, s'il est de la même version ou plus récent : lui seul a l'accès complet,
-    /// et il s'est peut-être mis à jour depuis.
-    pub fn moved() -> bool {
-        let fit = service::installed().is_some_and(|v| v == crate::version() || v.parse::<Number>().is_ok_and(|v| v > Number::ours()));
-        fit && !here() && service::program().is_ok_and(|p| Command::new(p).spawn().is_ok())
     }
 
     /// Ce programme est celui de l'accès complet : seul le service peut le remplacer.

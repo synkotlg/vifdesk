@@ -104,29 +104,41 @@ mod tests {
         }
     }
 
-    /// Sans box entre les deux : l'éventail reconnaît celui à qui il est ouvert, et la prise trouvée reste utilisable.
+    /// Sans box entre les deux : l'éventail reconnaît celui à qui il est ouvert, par sa porte ou par celle de côté, et la prise trouvée
+    /// reste utilisable.
     #[tokio::test]
     async fn eventail_trouve() {
-        let (me, other) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
-        let SocketAddr::V4(at) = me.local_addr().unwrap() else { panic!() };
-        let task = tokio::spawn(open(at));
-        let found = tokio::task::spawn_blocking(move || {
-            let mut b = [0u8; 64];
-            let mut last = None;
-            for _ in 0..WIDTH {
-                last = Some(me.recv_from(&mut b).unwrap().1);
-            }
-            let msg = proto::punch(&Default::default());
-            other.send_to(&msg, last.unwrap()).unwrap();
-            me.send_to(b"autre chose", last.unwrap()).unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-            (me, last.unwrap(), msg)
-        });
-        let (me, last, msg) = found.await.unwrap();
-        assert!(!task.is_finished());
-        me.send_to(&msg, last).unwrap();
-        let (s, from) = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
-        assert_eq!(from, at);
-        assert_eq!(s.local_addr().unwrap().port(), last.port());
+        let bind = |port: u16| UdpSocket::bind((Ipv4Addr::LOCALHOST, port));
+        let at = |s: &UdpSocket| SocketAddrV4::new(Ipv4Addr::LOCALHOST, s.local_addr().unwrap().port());
+        for beside in [false, true] {
+            // Tenir aussi la porte de côté : sur une seule machine, une prise de l'éventail pourrait la prendre et s'écrire à elle-même.
+            let (me, side) = loop {
+                let me = bind(0).unwrap();
+                if let Some(Ok(side)) = at(&me).port().checked_add(SIDE).map(bind) {
+                    break (me, side);
+                }
+            };
+            let other = bind(0).unwrap();
+            let knocker = if beside { side.try_clone() } else { me.try_clone() }.unwrap();
+            let task = tokio::spawn(open(at(&me)));
+            let found = tokio::task::spawn_blocking(move || {
+                let mut b = [0u8; 64];
+                let mut last = None;
+                for _ in 0..WIDTH {
+                    last = Some(me.recv_from(&mut b).unwrap().1);
+                }
+                let msg = proto::punch(&Default::default());
+                other.send_to(&msg, last.unwrap()).unwrap();
+                me.send_to(b"autre chose", last.unwrap()).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                (last.unwrap(), msg, side)
+            });
+            let (last, msg, _side) = found.await.unwrap();
+            assert!(!task.is_finished());
+            knocker.send_to(&msg, last).unwrap();
+            let (s, from) = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+            assert_eq!(from, at(&knocker));
+            assert_eq!(s.local_addr().unwrap().port(), last.port());
+        }
     }
 }

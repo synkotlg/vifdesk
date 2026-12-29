@@ -11,6 +11,10 @@ use tokio::task::JoinSet;
 use vifdesk_core::proto;
 
 const WIDTH: usize = 256;
+/// Porte de côté de l'autre poste, d'où il frappe une fois sur deux (voir `SIDES` dans `door.rs`), et portée des paquets qui y sont
+/// envoyés : au-delà du routeur de l'opérateur, en deçà de la box d'en face.
+pub const SIDE: u16 = 3;
+const REACH: u32 = 7;
 /// Une box ou un opérateur oublie souvent en 30 secondes ce qui est sorti.
 const KEEP: Duration = Duration::from_secs(10);
 const SHOTS: u32 = 2048;
@@ -22,8 +26,9 @@ const BURST: u32 = 20;
 pub const BRISK: Duration = Duration::from_millis(100);
 pub const CALM: Duration = Duration::from_millis(400);
 
-/// Ouvre l'éventail vers `to` et rend la première prise à laquelle il a frappé.
-pub async fn open(to: SocketAddrV4) -> Result<UdpSocket> {
+/// Ouvre l'éventail vers `to` et rend la première prise à laquelle il a frappé, avec le port d'où il l'a fait.
+pub async fn open(to: SocketAddrV4) -> Result<(UdpSocket, SocketAddrV4)> {
+    let side = to.port().checked_add(SIDE).map(|p| SocketAddrV4::new(*to.ip(), p));
     let knock = proto::punch(&Default::default());
     let mut all = JoinSet::new();
     for _ in 0..WIDTH {
@@ -33,24 +38,31 @@ pub async fn open(to: SocketAddrV4) -> Result<UdpSocket> {
             let mut b = [0u8; 64];
             loop {
                 let _ = s.send_to(&knock, to).await;
+                if let (Some(side), Ok(usual)) = (side, s.ttl()) {
+                    if s.set_ttl(REACH).is_ok() {
+                        let _ = s.send_to(&knock, side).await;
+                    }
+                    let _ = s.set_ttl(usual);
+                }
                 let hit = async {
                     loop {
                         match s.recv_from(&mut b).await {
-                            Ok((n, SocketAddr::V4(from))) if from == to && proto::parse_punch(&b[..n]).is_some() => return,
+                            Ok((n, SocketAddr::V4(from))) if (from == to || Some(from) == side) && proto::parse_punch(&b[..n]).is_some() => return from,
                             Ok(_) => {}
                             // Windows signale ici qu'un envoi précédent a été refusé.
                             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
                         }
                     }
                 };
-                if tokio::time::timeout(KEEP, hit).await.is_ok() {
-                    return s;
+                if let Ok(from) = tokio::time::timeout(KEEP, hit).await {
+                    return (s, from);
                 }
             }
         });
     }
     ensure!(all.len() >= WIDTH / 4, "trop peu de prises réseau disponibles");
-    Ok(all.join_next().await.context("éventail fermé")??.into_std()?)
+    let (s, from) = all.join_next().await.context("éventail fermé")??;
+    Ok((s.into_std()?, from))
 }
 
 /// Ports à essayer, tous différents. Le pas les répartit dans la plage : un opérateur qui donne des ports voisins est trouvé
@@ -60,14 +72,15 @@ fn ports(start: u32) -> impl Iterator<Item = u16> {
     (0..PORTS).map(move |i| (FIRST + (start + i * STEP) % PORTS) as u16)
 }
 
-/// Frappe à la porte d'un poste qui a ouvert son éventail vers `from`. `rest` : pause entre deux groupes d'envois.
-pub async fn knock(from: &UdpSocket, ip: Ipv4Addr, rest: Duration) {
+/// Frappe à la porte d'un poste qui a ouvert son éventail vers `from`, une prise ou deux tour à tour. `rest` : pause entre deux
+/// groupes d'envois.
+pub async fn knock(from: &[&UdpSocket], ip: Ipv4Addr, rest: Duration) {
     let msg = proto::punch(&Default::default());
     let mut to = ports(rand::random_range(0..PORTS)).take(SHOTS as usize);
     loop {
-        for _ in 0..BURST {
+        for i in 0..BURST as usize {
             let Some(p) = to.next() else { return };
-            let _ = from.send_to(&msg, (ip, p));
+            let _ = from[i % from.len()].send_to(&msg, (ip, p));
         }
         tokio::time::sleep(rest).await;
     }
@@ -112,7 +125,8 @@ mod tests {
         let (me, last, msg) = found.await.unwrap();
         assert!(!task.is_finished());
         me.send_to(&msg, last).unwrap();
-        let s = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+        let (s, from) = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+        assert_eq!(from, at);
         assert_eq!(s.local_addr().unwrap().port(), last.port());
     }
 }

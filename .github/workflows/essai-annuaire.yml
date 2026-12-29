@@ -1,4 +1,4 @@
-# Temporaire : répète sur Windows les tests du moteur, pour confirmer la correction de l'annuaire.
+# Temporaire : répète sur Windows les tests du moteur, pour confirmer les corrections de l'annuaire et des portes de côté.
 name: Essai annuaire
 on:
   push:

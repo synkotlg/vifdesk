@@ -12,12 +12,12 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use sha2::{Digest, Sha256};
 use std::io::IoSliceMut;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as Task, Poll};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 const ALPN: &[u8] = b"vifdesk/1";
 
@@ -151,7 +151,7 @@ pub const STUN_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 struct Tap {
     inner: Arc<dyn AsyncUdpSocket>,
     stun: mpsc::Sender<Vec<u8>>,
-    knocks: mpsc::Sender<SocketAddr>,
+    knocks: broadcast::Sender<SocketAddr>,
 }
 
 impl AsyncUdpSocket for Tap {
@@ -163,6 +163,14 @@ impl AsyncUdpSocket for Tap {
     }
     fn poll_recv(&self, cx: &mut Task, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> Poll<std::io::Result<usize>> {
         let r = self.inner.poll_recv(cx, bufs, meta);
+        if let Poll::Ready(Err(e)) = &r {
+            // Windows signale ainsi un paquet arrêté en chemin (voir `Bound::whisper`). Quinn fermerait la prise : seule une
+            // liaison refusée le laisse continuer.
+            const NET_RESET: i32 = 10052;
+            if cfg!(windows) && e.raw_os_error() == Some(NET_RESET) {
+                return Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+            }
+        }
         if let Poll::Ready(Ok(n)) = r {
             for (m, b) in meta.iter_mut().zip(bufs.iter()).take(n) {
                 let b = &b[..m.len];
@@ -171,7 +179,7 @@ impl AsyncUdpSocket for Tap {
                     let _ = self.stun.try_send(b.to_vec());
                     m.len = 0;
                 } else if parse_punch(b).is_some() {
-                    let _ = self.knocks.try_send(m.addr);
+                    let _ = self.knocks.send(m.addr);
                     m.len = 0;
                 }
             }
@@ -197,15 +205,27 @@ pub struct Bound {
     /// Réponses STUN reçues par cette prise.
     pub stun: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
     /// Qui a envoyé un datagramme d'ouverture à cette prise.
-    pub knocks: tokio::sync::Mutex<mpsc::Receiver<SocketAddr>>,
+    pub knocks: broadcast::Sender<SocketAddr>,
     /// Même prise UDP que `endpoint`, pour envoyer des datagrammes bruts (ouverture de NAT).
     pub raw: UdpSocket,
+    /// Portée ordinaire des paquets.
+    ttl: std::sync::Mutex<u32>,
     client: quinn::ClientConfig,
 }
 
 impl Bound {
     pub fn connect(&self, addr: SocketAddr) -> Result<quinn::Connecting> {
         Ok(self.endpoint.connect_with(self.client.clone(), addr, "vifdesk")?)
+    }
+
+    /// Datagramme d'ouverture arrêté en chemin, après `hops` machines : il prépare notre box sans atteindre celle d'en face.
+    pub fn whisper(&self, to: SocketAddrV4, hops: u32) {
+        // La portée vaut pour toute la prise, le temps d'un envoi : QUIC renverrait un paquet parti au même instant.
+        let usual = self.ttl.lock().unwrap();
+        if self.raw.set_ttl(hops).is_ok() {
+            let _ = self.raw.send_to(&crate::proto::punch(&Default::default()), to);
+        }
+        let _ = self.raw.set_ttl(*usual);
     }
 }
 
@@ -256,10 +276,38 @@ pub fn adopt(sock: UdpSocket, identity: Option<&Identity>) -> Result<Bound> {
     let buffers = socket2::SockRef::from(&sock);
     let _ = buffers.set_recv_buffer_size(4 << 20);
     let _ = buffers.set_send_buffer_size(4 << 20);
-    let raw = sock.try_clone()?;
+    let (raw, ttl) = (sock.try_clone()?, sock.ttl()?);
     let runtime = quinn::default_runtime().context("exécuteur tokio requis")?;
-    let ((stun, answers), (knocks, callers)) = (mpsc::channel(8), mpsc::channel(8));
-    let tap = Arc::new(Tap { inner: runtime.wrap_udp_socket(sock)?, stun, knocks });
+    let ((stun, answers), knocks) = (mpsc::channel(8), broadcast::Sender::new(16));
+    let tap = Arc::new(Tap { inner: runtime.wrap_udp_socket(sock)?, stun, knocks: knocks.clone() });
     let endpoint = Endpoint::new_with_abstract_socket(EndpointConfig::default(), server, tap, runtime)?;
-    Ok(Bound { endpoint, stun: answers.into(), knocks: callers.into(), raw, client })
+    Ok(Bound { endpoint, stun: answers.into(), knocks, raw, ttl: ttl.into(), client })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Des paquets arrêtés en chemin ne changent ni la portée des suivants, ni la prise : sous Windows, la réponse du routeur qui les
+    /// arrête est une erreur de lecture.
+    #[tokio::test]
+    async fn paquets_arretes_en_chemin() {
+        let host = bind(0, Some(&Identity::generate().unwrap())).unwrap();
+        let guest = bind(0, None).unwrap();
+        let usual = guest.raw.ttl().unwrap();
+        // Adresse réservée à la documentation : personne n'y répond.
+        for hops in [1, 2, 3, 1, 2, 3] {
+            guest.whisper("192.0.2.1:41001".parse().unwrap(), hops);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(guest.raw.ttl().unwrap(), usual);
+        let mut knocks = guest.knocks.subscribe();
+        let to: SocketAddr = (Ipv4Addr::LOCALHOST, host.raw.local_addr().unwrap().port()).into();
+        let me: SocketAddr = (Ipv4Addr::LOCALHOST, guest.raw.local_addr().unwrap().port()).into();
+        host.raw.send_to(&crate::proto::punch(&Default::default()), me).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), knocks.recv()).await.unwrap().unwrap(), to);
+        let accept = async { host.endpoint.accept().await.unwrap().await.unwrap() };
+        let link = async { tokio::join!(guest.connect(to).unwrap(), accept) };
+        assert!(tokio::time::timeout(Duration::from_secs(5), link).await.unwrap().0.is_ok());
+    }
 }

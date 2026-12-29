@@ -1,7 +1,7 @@
 //! Côté poste contrôlé.
 
 use crate::flow::{Credit, Effort, Flow, Path, Rate};
-use crate::door::{self, Door, Invite};
+use crate::door::{self, Door, Entry, Invite};
 use crate::clip::{Copies, Item};
 use crate::directory::{self, Listing};
 use crate::card::{self, CARD};
@@ -210,6 +210,11 @@ impl Host {
         door.context("L'accès par Internet n'est pas prêt : réessayez dans un instant.")?.let_in(code)
     }
 
+    /// Suite donnée au dernier code laissé entrer, et depuis combien de temps.
+    pub fn entry(&self) -> Option<(Entry, Duration)> {
+        self.shared.door.lock().unwrap().as_ref()?.door.entry()
+    }
+
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -223,11 +228,16 @@ impl Host {
     pub fn diagnostic(&self) -> String {
         format!(
             "port de ce PC : {}\npare-feu Windows : {}\ninvitation : {}, {} poste(s) déjà venu(s)\n\
-             annuaire : {}, {} demande(s) d'entrée\ncarte graphique : {}",
+             code de l'autre poste : {}\nannuaire : {}, {} demande(s) d'entrée\ncarte graphique : {}",
             self.port,
             if platform::firewall_blocks(self.port) { "bloque les postes du réseau local" } else { "aucun blocage trouvé" },
-            if self.shared.door.lock().unwrap().is_some() { "prête" } else { "non" },
+            self.shared.door.lock().unwrap().as_ref().map_or("non", |d| d.door.kind()),
             self.shared.guests.lock().unwrap().len(),
+            match self.entry() {
+                None => "aucun".into(),
+                Some((Entry::Entered, _)) => "saisi, le poste est entré".into(),
+                Some((_, since)) => format!("saisi il y a {} s, rien n'est arrivé", since.as_secs()),
+            },
             match &*self.shared.listed.lock().unwrap() {
                 Some(Listing::Listed) => "inscrit",
                 Some(Listing::Unlisted(why)) => why,

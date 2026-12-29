@@ -610,7 +610,10 @@ impl Viewer {
                         });
                         ui.label(theme::muted(
                             "Elle le colle dans « Code de l'autre poste », sous son code d'invitation, puis clique sur « Laisser entrer ». \
-                             La connexion se fait alors toute seule. Gardez cette fenêtre ouverte.",
+                             La connexion se fait alors toute seule, en quelques secondes. Gardez cette fenêtre ouverte.",
+                        ));
+                        ui.label(theme::muted(
+                            "Rien ne se passe ? L'autre PC dit pourquoi sous son code. Il lui faut la même version de Vifdesk que celui-ci.",
                         ));
                         ui.add_space(4.0);
                         self.quit |= theme::button(ui, icon::CLOSE, "Annuler").clicked();

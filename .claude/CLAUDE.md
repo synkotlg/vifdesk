@@ -31,7 +31,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `windows/encoder.rs` : encodeurs H.264 des cartes graphiques (Media Foundation), chacun sur son thread.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
   `stun.rs` : adresse sous laquelle la box montre une prise. Le port 0 veut dire « change à chaque correspondant » (4G).
-  `door.rs` : connexion directe sans rien ouvrir sur la box (les deux postes s'écrivent en même temps), et codes d'invitation.
+  `door.rs` : connexion directe sans rien ouvrir sur la box (les deux postes s'écrivent en même temps), portes de côté, codes d'invitation.
   `fan.rs` : trouver le port de celui qui en change (256 prises d'un côté, des ports essayés de l'autre).
   `directory.rs` : annuaire public (DHT de BitTorrent), pour entrer par Internet avec le seul identifiant.
   `files.rs` : envoi et réception de fichiers, reprise après coupure. `clip.rs` : surveillance du presse-papiers.
@@ -134,6 +134,14 @@ pour mesurer ce qu'il apporte.
 - Recherche de port : elle envoie des paquets vers une adresse lue dans l'annuaire, où n'importe qui écrit. D'où une recherche à la
   fois et le compte de `Door::search`, rendu seulement quand un invité entre avec le mot de passe. Ne pas le relâcher : Vifdesk
   servirait à inonder un tiers.
+- Box qui notent tout paquet inconnu (elles y répondent, ou l'envoient à une « DMZ ») : les paquets de l'invité, partis avant ceux de
+  l'hôte, y prennent la place de l'hôte. Dès ce premier conflit, tout ce que l'hôte envoie de cette prise sort par un autre port, et
+  rien ne débloque la liaison. Un poste ne doit donc jamais écrire en premier au port d'où l'autre lui répondra : c'est le rôle des
+  portes de côté (`SIDES`) et de `Bound::whisper`, dont les paquets s'arrêtent avant la box d'en face. Le bon rang est celui du code + 1 à 6,
+  ce qui ne vaut que si la box garde les ports (`kept`) ; les autres n'ont pas ce défaut.
+- `Bound::whisper` change la portée (TTL) de toute la prise le temps d'un envoi, sous un verrou. Sous Windows, le routeur qui arrête le
+  paquet provoque l'erreur de lecture 10052, que quinn prend pour une panne : `Tap` la change en 10054, qu'il ignore.
+- « Code accepté » n'est pas « entré » : l'accueil ne dit « entré » qu'après `Door::entered`, et avoue l'échec après 30 s (`Entry`).
 - Annuaire : ne jamais y mettre quoi que ce soit tiré du mot de passe, qui pourrait alors être essayé hors ligne. N'importe qui
   connaissant l'identifiant peut y écrire : un invité annoncé (`Door::call`) a peu de place et de temps, et ne chasse personne.
   Plus de la moitié des machines annoncées sont muettes : ne jamais attendre l'une d'elles pour en essayer une autre, sinon hôte

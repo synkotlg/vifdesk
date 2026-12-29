@@ -124,14 +124,18 @@ serveurs publics (STUN de Cloudflare et de Google), qui ne voient que cette adre
 
 **Connexions qui changent de port à chaque correspondant** (4G, 5G, certaines entreprises) : Vifdesk cherche le bon port, sans
 serveur. Cela marche quand un seul des deux postes est dans ce cas, avec la version 0.17 ou plus récente sur les deux, et demande
-quelques secondes de plus, parfois davantage. Essayé sur un Internet simulé, pas encore avec un vrai opérateur. Quand les deux y sont, aucune liaison directe n'est possible : Vifdesk le
-dit, et il faut alors un des moyens de la fin de cette partie.
+quelques secondes de plus, parfois davantage. Essayé sur un Internet simulé, pas encore avec un vrai opérateur. Quand les deux y sont,
+aucune liaison directe n'est possible : Vifdesk le dit, et il faut alors un des moyens de la fin de cette partie.
+
+**Box qui répondent aux paquets inconnus**, ou qui les confient à un appareil (« DMZ ») : jusqu'à la 0.17, la connexion pouvait ne
+jamais aboutir, sans rien dire, même avec les codes. La version 0.18 passe, si les deux postes l'ont. Essayé sur des box simulées.
 
 **Code d'invitation**, si l'annuaire est bloqué : le bouton « Code d'invitation » de l'accueil en donne un.
 
 1. Saisir ce code sur l'autre poste, à la place de l'identifiant, puis cliquer sur « Contrôler ».
 2. La première fois, l'autre poste affiche un code à son tour : le coller dans « Code de l'autre poste » du poste à contrôler,
-   puis cliquer sur « Laisser entrer ». La connexion se fait alors toute seule.
+   puis cliquer sur « Laisser entrer ». La connexion se fait alors toute seule. Si l'autre poste n'arrive pas, l'accueil le dit au
+   bout de 30 secondes.
 
 Les fois suivantes, le premier code suffit, même après un redémarrage de Vifdesk. Il en faut de nouveaux si une des box change
 d'adresse ou de port, par exemple après une coupure. Les codes ne remplacent pas le mot de passe : ils disent seulement où se trouve

@@ -55,6 +55,12 @@ Changement de version : ouvrir deux accueils avec le même `VIFDESK_DIR`, fermer
 connexion que le second répond.
 
 Comparer toujours au résultat obtenu avant le changement, sur la même machine.
+Entrée par Internet : `.claude/skills/essai-complet/deux-box.sh code|id BOX_HOTE BOX_INVITE` monte deux box et fait entrer l'invité, par
+codes ou par identifiant. Après tout changement de `door.rs`, `fan.rs`, `directory.rs` ou `stun.rs`, essayer au moins `simple simple`,
+`repond simple`, `dmz simple`, `repond repond`, `repond double`, `repond 4g`, `4g repond` et `simple 4g`, dans les deux modes. Attendu :
+moins d'une seconde après le code retour (jusqu'à 15 s si l'hôte est en 4G), 3 à 7 s par identifiant (9 s en 4G) ; `4g 4g` donne un
+message clair. Une box `simple` seule ne prouve rien : elle a longtemps caché un défaut qui bloquait deux des autres types.
+
 Internet simulé : deux espaces réseau derrière deux NAT (`iptables MASQUERADE`), `vifdesk-relay` au milieu ;
 `--random-fully` empêche la liaison directe et force le relais.
 

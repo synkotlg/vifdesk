@@ -19,7 +19,7 @@ use vifdesk_engine::core::auth::{self, Secret};
 use vifdesk_engine::core::proto::Rights;
 use vifdesk_engine::directory::Listing;
 use vifdesk_engine::discovery;
-use vifdesk_engine::door::Invite;
+use vifdesk_engine::door::{Entry, Invite};
 use vifdesk_engine::card::CARD;
 use vifdesk_engine::host::{Host, HostEvent};
 use vifdesk_engine::platform;
@@ -429,7 +429,19 @@ impl Home {
             }
         }
         match &self.answer {
-            Some(Ok(())) => theme::status(ui, theme::ACCENT, "Porte ouverte à ce poste : la connexion se fait dans les secondes qui suivent."),
+            Some(Ok(())) => match self.host.as_ref().and_then(|h| h.entry()) {
+                Some((Entry::Entered, _)) => theme::status(ui, theme::ACCENT, "L'autre PC est entré."),
+                Some((Entry::Stuck, _)) => theme::status(
+                    ui,
+                    theme::DANGER,
+                    "Le code est bon, mais l'autre PC n'arrive pas jusqu'ici. Vérifiez qu'il affiche toujours ce code et que les deux Vifdesk ont \
+                     la même version. Sinon, reliez l'un des deux PC à une autre connexion, par exemple le partage d'un téléphone.",
+                ),
+                _ => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                    theme::status(ui, theme::MUTED, "Code accepté. En attente de l'autre PC, quelques secondes : gardez sa fenêtre ouverte.");
+                }
+            },
             Some(Err(why)) => theme::status(ui, theme::DANGER, why),
             None => {}
         }

@@ -88,6 +88,6 @@ et l'action `ecran N|tous` de `sonde client`. Arrêter puis relancer l'hôte : l
 
 Images du presse-papiers : `sonde copie L H` d'un côté (à garder ouvert, le contenu disparaît avec lui sous X11), `sonde colle` de
 l'autre, comparer les sommes. Dans les deux sens, en 3840x2160, suivie d'un texte, avec l'autorisation retirée, et avec l'hôte et le
-client sur le même écran virtuel (une seule image reçue).
+client sur le même écran virtuel (au moins une image reçue, jamais deux dans le même sens).
 
 Rallumage : écouter le port UDP 9 pendant le clic sur le bouton d'un poste récent ; 102 octets, dont seize fois l'adresse.

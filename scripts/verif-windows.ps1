@@ -263,9 +263,10 @@ Dessin 500 300 ([Drawing.Color]::Crimson)
 $tenu = [Papiers]::OpenClipboard([IntPtr]::Zero); Start-Sleep -Milliseconds 1200; [void][Papiers]::CloseClipboard()
 Verifier $tenu "presse-papiers retenu 1,2 s par un autre programme"
 Start-Sleep 5
-# Les deux postes partagent ici le même presse-papiers : l'image ne doit passer qu'une fois.
-$n = @(Select-String -Path "$out/image-hote.log" 'image 500x300 reçue').Count
-Verifier ($n -eq 1) "image envoyée à l'autre poste une seule fois ($n)"
+# Les deux postes partagent ici le même presse-papiers : l'image part de celui qui la voit le premier, ou des deux s'ils la voient
+# ensemble. Elle doit passer, et jamais deux fois dans le même sens, sinon elle tourne en rond.
+$n, $m = 'hote', 'client' | ForEach-Object { @(Select-String -Path "$out/image-$_.log" 'image 500x300 reçue').Count }
+Verifier ($n + $m -ge 1 -and $n -le 1 -and $m -le 1) "image passée d'un poste à l'autre, sans tourner en rond ($n vers l'hôte, $m vers le client)"
 $i = [Windows.Forms.Clipboard]::GetImage()
 $p = if ($i) { $i.GetPixel(250, 150) }
 Verifier ($i -and $i.Width -eq 500 -and $i.Height -eq 300 -and $p.R -eq 220 -and $p.G -eq 20 -and $p.B -eq 60) "image reçue lisible par un autre programme : $($i.Width) x $($i.Height), $p"

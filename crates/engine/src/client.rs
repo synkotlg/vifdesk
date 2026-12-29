@@ -372,6 +372,7 @@ async fn pull_image(conn: Connection, id: u32, clip: Clip, copy: Copy) {
         files::put(cancel.0, &FileAsk::PullImage(id)).await?;
         let p = files::take_image(cancel.1).await?;
         cancel.2 = false;
+        log::info!("{p:?} reçue");
         clip.image(p);
         Ok::<_, anyhow::Error>(())
     };

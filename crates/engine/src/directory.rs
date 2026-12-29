@@ -685,35 +685,40 @@ const KNOCK: Duration = Duration::from_secs(40);
 /// Recherches avant de conclure que l'hôte n'est pas dans l'annuaire.
 const LOOKS: u32 = 3;
 
+/// Cherche l'hôte jusqu'à son abandon, et tient `found` à jour : son adresse a pu changer depuis la fiche trouvée d'abord.
+async fn look(key: &Key, to: DeskId, memo: Option<&Path>, found: &watch::Sender<Vec<SocketAddrV4>>) -> Result<()> {
+    let (mut dir, mut last) = (Net::open(memo).await?, 0);
+    for n in 0.. {
+        match dir.search(key, Topic::Host).await {
+            // Certaines machines gardent encore une fiche plus ancienne que celle déjà lue.
+            Ok((Some((seq, at)), _)) if !at.is_empty() => {
+                if seq > last {
+                    last = seq;
+                    found.send_if_modified(|f| std::mem::replace(f, at.clone()) != at);
+                }
+            }
+            Ok(_) => ensure!(
+                n + 1 < LOOKS || !found.borrow().is_empty(),
+                "poste {to} introuvable. Sur ce poste, Vifdesk doit être ouvert, « Héberger l'accès par Internet » coché, \
+                 et indiquer « Prêt pour Internet »"
+            ),
+            Err(e) if n + 1 >= LOOKS && found.borrow().is_empty() => return Err(e),
+            Err(_) => {}
+        }
+        // Le même chemin mènerait aux mêmes machines, peut-être au mauvais endroit : repartir de l'entrée du réseau.
+        dir = Net::open(None).await?;
+        tokio::time::sleep(Duration::from_secs(if found.borrow().is_empty() || n == 0 { 1 } else { 10 })).await;
+    }
+    Ok(())
+}
+
 /// Entre chez l'hôte qui porte cet identifiant.
 pub async fn enter(me: DeskId, to: DeskId, memo: Option<PathBuf>) -> Result<(Arc<Bound>, Connection)> {
     let key = Key::new(to).await?;
     let net = Arc::new(listen(35000 + (me.number() % 6000) as u16, None)?);
     let mine = stun::mapped(&net).await;
     let (found, mut hosts) = watch::channel(Vec::<SocketAddrV4>::new());
-    let look = async {
-        let mut dir = Net::open(memo.as_deref()).await?;
-        for n in 0.. {
-            match dir.search(&key, Topic::Host).await {
-                Ok((Some((_, at)), _)) if !at.is_empty() => {
-                    found.send_if_modified(|f| std::mem::replace(f, at.clone()) != at);
-                }
-                Ok(_) => ensure!(
-                    n + 1 < LOOKS || !found.borrow().is_empty(),
-                    "poste {to} introuvable. Sur ce poste, Vifdesk doit être ouvert, « Héberger l'accès par Internet » coché, \
-                     et indiquer « Prêt pour Internet »"
-                ),
-                Err(e) if n + 1 >= LOOKS && found.borrow().is_empty() => return Err(e),
-                Err(_) => {}
-            }
-            if found.borrow().is_empty() {
-                // Les machines retenues mènent peut-être au mauvais endroit : repartir de l'entrée du réseau.
-                dir = Net::open(None).await?;
-            }
-            tokio::time::sleep(Duration::from_secs(if found.borrow().is_empty() { 1 } else { 10 })).await;
-        }
-        Ok(())
-    };
+    let look = look(&key, to, memo.as_deref(), &found);
     let call = async {
         if let Ok(at) = &mine {
             let mut dir = Net::open(memo.as_deref()).await?;
@@ -887,7 +892,13 @@ mod tests {
         where_.send(Whereabouts { open: Some(at("82.65.1.3:47110")), door: None }).unwrap();
         let l = listed.clone();
         until("réinscrit", Box::new(move || l.lock().unwrap().len() == 2)).await;
-        assert_eq!(Net::open(None).await.unwrap().search(&key, Topic::Host).await.unwrap().0.unwrap().1, [at("82.65.1.3:47110")]);
+        // Un invité finit par la trouver, même si l'ancienne lui est donnée d'abord.
+        let (found, mut hosts) = watch::channel(Vec::new());
+        let new = hosts.wait_for(|h| *h == [at("82.65.1.3:47110")]);
+        tokio::select! {
+            r = look(&key, id, None, &found) => panic!("{r:?}"),
+            r = tokio::time::timeout(Duration::from_secs(40), new) => { r.expect("nouvelle adresse").unwrap(); }
+        }
         host.abort();
     }
 

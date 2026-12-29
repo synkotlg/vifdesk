@@ -122,6 +122,8 @@ pour mesurer ce qu'il apporte.
   connaissant l'identifiant peut y écrire : un invité annoncé (`Door::call`) a peu de place et de temps, et ne chasse personne.
   Plus de la moitié des machines annoncées sont muettes : ne jamais attendre l'une d'elles pour en essayer une autre, sinon hôte
   et invité n'aboutissent pas au même endroit. « Prêt » seulement après relecture par le chemin d'un invité (`Net::post`).
+  Une ancienne fiche survit chez certaines machines après un changement d'adresse : `look` repart donc d'un autre chemin à chaque
+  recherche et ne garde que la plus récente.
   Le vrai réseau est injoignable depuis un conteneur : l'essayer par le workflow `annuaire.yml` (deux machines).
 - Noms Internet : les résoudre sur un thread à part, pas par tokio. Un nom introuvable retarderait la fermeture de 8 secondes.
 - Zones défilantes : `theme::scroll()`. La barre d'egui 0.38 redessine sans fin dès que le contenu dépasse (mesuré : 2,5 cœurs).

@@ -71,6 +71,19 @@ Un fichier placé ailleurs ou renommé est un nouveau programme pour le pare-feu
 
 Les deux postes doivent avoir des versions du même groupe (voir [versions](versions/LISEZMOI.md)) ; sinon, un message le signale.
 
+## Mises à jour
+
+Sous Windows, à partir de la version 0.17, Vifdesk se met à jour seul. Deux fois par jour, il demande à GitHub s'il existe une version
+plus récente dans ce dépôt, la télécharge, vérifie qu'elle est signée et l'essaie. Il se ferme et se rouvre alors aussitôt, au même
+endroit et avec le même mot de passe, mais jamais sous les yeux de quelqu'un : il attend que personne ne soit connecté à ce poste, et
+que sa fenêtre soit réduite ou que personne n'ait touché le PC depuis 5 minutes. « Relancer », dans l'accueil, le fait tout de suite.
+
+Quand un poste plus récent essaie d'entrer et que les deux versions ne se comprennent plus, celui qui est en retard cherche sa mise à
+jour sans attendre : la connexion marche une ou deux minutes plus tard, sans personne devant lui.
+
+Les Réglages permettent de vérifier à la demande, ou de tout arrêter : Vifdesk ne contacte alors plus GitHub. Les versions plus
+anciennes que la 0.17 se remplacent une dernière fois à la main.
+
 ## Accès par Internet
 
 Sur le poste à contrôler, cocher « Héberger l'accès par Internet » dans la fenêtre d'accueil (ou `vifdesk internet on`).
@@ -142,7 +155,8 @@ Avec un mot de passe permanent, le poste peut alors être rejoint dès son déma
 voit l'écran de connexion et peut s'y connecter. Les fichiers, le presse-papiers, le dessin et le son n'y sont pas disponibles ; ils
 le deviennent quand le Vifdesk de la session prend la suite, ce que l'autre poste suit de lui-même.
 
-« Retirer », au même endroit, enlève tout. Pour une nouvelle version de Vifdesk, la lancer puis choisir « Mettre à jour ».
+« Retirer », au même endroit, enlève tout. Le service se met lui aussi à jour seul, même devant un écran de connexion où personne n'a
+ouvert de session, et revient à la version d'avant si la nouvelle ne démarre pas.
 
 ## Pourquoi c'est rapide
 
@@ -230,6 +244,11 @@ la fibre simulée, une vidéo garde 57 images par seconde ou plus ; son délai p
 - Un bouton « Déconnecter » reste visible sur le poste contrôlé tant que l'accueil est ouvert.
 - `vifdesk host` et le démarrage automatique partagent le poste sans rien afficher : à réserver à ses
   propres machines.
+- Une mise à jour n'est acceptée que signée (Ed25519) par la clé de ce dépôt, avec la bonne empreinte et un numéro plus récent : un
+  fichier trafiqué ou une vieille version sont refusés, même servis à la place de GitHub. Avec « Accès complet », c'est le service qui
+  télécharge et vérifie, dans un dossier réservé au système ; le Vifdesk de la session peut seulement lui dire que le moment convient.
+  La clé est un secret du dépôt GitHub : qui prendrait le contrôle de ce dépôt pourrait publier une version signée.
+- GitHub voit l'adresse Internet de chaque poste qui cherche une mise à jour, sans identifiant ni nom.
 - « Accès complet » sépare les droits : le réseau, les fichiers et le presse-papiers restent dans le programme ordinaire de la
   session. Un second, qui a les droits du système, se borne à montrer l'écran et à transmettre les gestes ; il n'obéit qu'au Vifdesk
   installé dans `Program Files`. Il n'utilise lui-même le réseau que devant l'écran de connexion, quand personne n'a de session.

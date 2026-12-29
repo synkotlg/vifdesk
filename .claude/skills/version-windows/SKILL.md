@@ -18,10 +18,26 @@ Vérifier qu'aucune DLL étrangère à Windows n'est demandée ; cette commande 
     x86_64-w64-mingw32-objdump -p target/win/x86_64-pc-windows-gnu/release/vifdesk.exe |
       grep -iE 'DLL Name: (lib|vcruntime|msvcp)'
 
+## Livraison
+
+1. Tous les postes de `windows.yml` verts, prendre `vifdesk.exe` dans l'artefact `vifdesk-windows` : lui seul connaît sa révision.
+2. L'ajouter dans `versions/0.N`, avec sa ligne et son empreinte dans `versions/LISEZMOI.md`.
+3. Pousser sur `main` : `publication.yml` signe et publie. Vérifier que ce passage est vert, puis que
+   `https://github.com/synkotlg/vifdesk/releases/latest/download/version.txt` annonce la bonne version.
+
+Clé de signature, à créer une seule fois, par le propriétaire du dépôt et sans jamais la montrer à personne. Dans PowerShell, cette ligne
+la met dans le presse-papiers :
+
+    $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); Set-Clipboard ([Convert]::ToBase64String($b))
+
+Puis, sur GitHub : Settings, Environments, publication, « Add environment secret », nom `CLE_SIGNATURE`. Le passage suivant de
+`publication.yml` affiche la clé publique, à inscrire dans `crates/engine/assets/cles-publiques.txt`. Dans le même environnement,
+« Required reviewers » fait demander l'accord du propriétaire à chaque publication.
+
 ## Vérification
 
 `.github/workflows/windows.yml` compile une fois sur Windows (poste `compile`), puis quatre postes travaillent en parallèle :
-`tests`, `bureau`, `acces` et `son`. Une version se livre quand tous sont verts.
+`tests`, `bureau`, `acces`, `maj` et `son`. Une version se livre quand tous sont verts.
 
 Poste `bureau` : `scripts/verif-windows.ps1` fait cliquer et taper un
 client dans une fenêtre témoin, en capture DXGI puis GDI, et compare l'image reçue à une capture
@@ -35,6 +51,10 @@ sont pas essayées.
 
 Pour rejouer un seul essai sans recompiler (3 minutes au lieu de 15) : un workflow temporaire qui prend l'artefact `essais` d'un
 passage précédent (`actions/download-artifact` avec `run-id`, `github-token` et le droit `actions: read`), à retirer ensuite.
+
+Poste `maj` : `scripts/verif-maj.ps1` publie sur un serveur local des versions signées par une clé d'essai, et vérifie que le programme
+se remplace pendant qu'il tourne, attend le départ d'un invité, refuse une annonce mal signée, et que le service revient en arrière
+devant une version qui ne démarre pas. Preuves dans `preuves-maj`.
 
 Le poste `son` du même workflow installe une carte son virtuelle, puis `scripts/verif-son.ps1` joue un la et l'écoute. Il est à
 part et sans accès au dépôt, car ce pilote vient d'un tiers. S'il échoue à l'installation, c'est souvent le site du pilote.

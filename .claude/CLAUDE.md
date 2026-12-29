@@ -23,6 +23,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
   `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
   `sound.rs` : écoute de ce que joue le poste et lecture (WASAPI, PulseAudio). `guard.rs` : fenêtre qui ignore l'invité.
+  `windows/http.rs` : téléchargement par WinHTTP, pour les mises à jour.
   `agent.rs` et `windows/service.rs` : accès complet (écran de connexion, UAC, Ctrl+Alt+Suppr), service et agent.
   `files.rs` : dossier de réception, choix de fichiers, espace libre. `clipboard.rs` : texte, fichiers ou image copiés.
   `together.rs` : tous les écrans en une seule image, un thread de capture par écran.
@@ -36,10 +37,12 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `discovery.rs` : recherche d'un identifiant sur le réseau local, et rallumage d'un poste (`wake`).
   `sound.rs` : threads du son, d'un côté et de l'autre.
   `card.rs` : vidéo par la carte graphique, dont le premier essai se fait dans un programme à part (`vifdesk carte`).
+  `update.rs` : annonce signée, téléchargement vérifié et remplacement du programme.
   `agent.rs` : partage l'écran de connexion quand personne n'a ouvert de session Windows, puis passe la main.
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
   `transfers.rs` : cartes des échanges de fichiers dans la visionneuse. `rights.rs` : boutons d'autorisation. `full.rs` : accès complet.
+  `update.rs` : quand chercher et installer une nouvelle version, et passage de l'ancienne à la nouvelle.
   `theme.rs` : couleurs, polices, icônes et composants. `home.rs` et `viewer.rs` n'utilisent que ces composants,
   sans couleur ni taille de bouton en dur.
 - `scripts/polices.sh` : refait les polices réduites de `crates/app/assets/polices` (voir son `LISEZMOI.md`).
@@ -51,7 +54,9 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - Contrôle : `cargo clippy --workspace --all-targets`
 - Mesure du codec seul : `cargo run --profile fast -p vifdesk-core --example banc`
 - Production : `cargo build --release --workspace`
-- Versions : à chaque version livrée, ajouter `versions/0.N/vifdesk.exe` et sa ligne dans `versions/LISEZMOI.md`.
+- Versions : à chaque version livrée, ajouter `versions/0.N/vifdesk.exe`, sa ligne et son empreinte dans `versions/LISEZMOI.md`. Sur
+  `main`, `publication.yml` la signe et la publie : tous les Vifdesk installés l'installent dans la journée. Ne rien y pousser
+  d'inachevé.
 - Essai réel sans interface et Windows : voir `.claude/skills/`.
 
 `VIFDESK_DIR` change le dossier de réglages (indispensable pour lancer deux postes sur une machine).
@@ -155,6 +160,14 @@ pour mesurer ce qu'il apporte.
 - Images du presse-papiers : une image en chemin ne doit pas remplacer ce qui a été copié depuis (`Copy::replaced`). Entre deux
   Vifdesk d'un même poste, elle tournerait en rond sans l'empreinte gardée par `clip.rs`. Ne pas l'essayer avec `xclip`, qui donne
   du PNG pour tout format demandé : `sonde copie L H` et `sonde colle`.
+- Mises à jour : un programme qui tourne se renomme mais ne se supprime pas sous Windows ; il reste donc au même endroit, avec sa règle
+  de pare-feu, et l'ancien (`.ancien`) est supprimé au lancement suivant. `current_exe` garde le chemin d'origine, alors que l'agent voit
+  le nouveau nom et refuse l'ancien Vifdesk : il doit se relancer (`full::renewed`). Seul celui qui tient `host.lock` s'en occupe.
+- Mises à jour du service : ne jamais lui désigner un fichier depuis la session. Le nouveau programme s'installe lui-même
+  (`service update`), donc l'ancien peut être en panne, pas le nouveau : un essai (`vifdesk version`) a lieu avant, et `install` revient
+  à la version d'avant si le service ne démarre pas.
+- Clé de signature : seule sa partie publique est dans le dépôt. La perdre obligerait chacun à remplacer son programme à la main ; pour
+  en changer, publier d'abord une version qui connaît les deux. `VIFDESK_MAJ="ADRESSE CLÉ"` remplace la source et la clé pour les essais.
 - Rallumage : aucun accusé de réception. Ne dire « allumé » qu'après une réponse du poste à `discovery::find`.
 
 ## Limites assumées

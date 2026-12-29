@@ -90,6 +90,31 @@ impl Scm {
         Ok(s.dwCurrentState)
     }
 
+    /// Commande que Windows lance pour ce service.
+    fn line(&self) -> Result<Vec<u16>> {
+        // En mots de 8 octets : la structure rendue contient des pointeurs.
+        const WORDS: usize = 1024;
+        let mut buf = [0u64; WORDS];
+        let config = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        let mut needed = 0;
+        // SAFETY: `self` est un service ouvert. La chaîne rendue pointe dans `buf`, et est copiée avant qu'il disparaisse.
+        unsafe {
+            QueryServiceConfigW(self.0, Some(config), (WORDS * 8) as u32, &mut needed)?;
+            let mut line = (*config).lpBinaryPathName.as_wide().to_vec();
+            line.push(0);
+            Ok(line)
+        }
+    }
+
+    /// Remet une commande rendue par [`Scm::line`], et ne touche pas au reste.
+    fn set_line(&self, line: &[u16]) -> Result<()> {
+        ensure!(line.last() == Some(&0));
+        let same = SERVICE_NO_CHANGE;
+        let line = PCWSTR(line.as_ptr());
+        // SAFETY: service ouvert avec tous les droits, chaîne terminée par zéro.
+        Ok(unsafe { ChangeServiceConfigW(self.0, ENUM_SERVICE_TYPE(same), SERVICE_START_TYPE(same), SERVICE_ERROR(same), line, None, None, None, None, None, None) }?)
+    }
+
     fn wait(&self, wanted: SERVICE_STATUS_CURRENT_STATE) -> Result<()> {
         let end = Instant::now() + Duration::from_secs(20);
         while self.state()? != wanted {
@@ -170,6 +195,7 @@ pub fn install(version: &str, spare: Spare) -> Result<()> {
     }
     let old = scm.service(SERVICE_ALL_ACCESS).ok();
     let before = std::fs::read_to_string(dir.join("version.txt")).ok();
+    let line = old.as_ref().and_then(|s| s.line().ok());
     let mut aside = None;
     let done = (|| {
         if let Some(s) = &old {
@@ -194,7 +220,11 @@ pub fn install(version: &str, spare: Spare) -> Result<()> {
             let _ = std::fs::remove_file(&fresh);
         }
         if let Some(v) = before {
-            std::fs::write(dir.join("version.txt"), v)?;
+            let _ = std::fs::write(dir.join("version.txt"), v);
+        }
+        // La nouvelle version a pu en vouloir une autre, que l'ancien programme ne comprendrait pas.
+        if let Some(l) = line {
+            s.set_line(&l).context("retour à la version d'avant")?;
         }
         // SAFETY: service ouvert.
         unsafe { StartServiceW(s.0, None) }.context("retour à la version d'avant")?;

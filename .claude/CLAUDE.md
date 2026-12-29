@@ -166,7 +166,7 @@ pour mesurer ce qu'il apporte.
   le nouveau nom et refuse l'ancien Vifdesk : il doit se relancer (`full::renewed`). Seul celui qui tient `host.lock` s'en occupe.
 - Mises à jour du service : ne jamais lui désigner un fichier depuis la session. Le nouveau programme s'installe lui-même
   (`service update`), donc l'ancien peut être en panne, pas le nouveau : un essai (`vifdesk version`) a lieu avant, et `install` revient
-  à la version d'avant si le service ne démarre pas.
+  à la version d'avant si le service ne démarre pas : programme, numéro et commande de lancement, sinon l'ancien ne redémarre pas.
 - Clé de signature : seule sa partie publique est dans le dépôt. La perdre obligerait chacun à remplacer son programme à la main ; pour
   en changer, publier d'abord une version qui connaît les deux. `VIFDESK_MAJ="ADRESSE CLÉ"` remplace la source et la clé pour les essais.
 - Rallumage : aucun accusé de réception. Ne dire « allumé » qu'après une réponse du poste à `discovery::find`.

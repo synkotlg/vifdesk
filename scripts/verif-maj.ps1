@@ -125,6 +125,8 @@ Start-Sleep 2
 $s = Get-Service Vifdesk
 Verifier ($s.Status -eq 'Running' -and (Version $installe) -like "$actuelle*" -and (Lire "$env:ProgramFiles\Vifdesk\version.txt") -like "$actuelle*") `
     "l'ancienne est revenue : $($s.Status), $(Version $installe)"
+$commande = (Get-CimInstance Win32_Service -Filter "Name='Vifdesk'").PathName
+Verifier ($commande -like '*service run') "avec sa commande de lancement : $commande"
 Verifier (-not $h.HasExited) "l'hôte de la session n'a pas bougé"
 $h.Kill()
 Publier 'service' "$tmp/bonne.exe" '0.99.0'

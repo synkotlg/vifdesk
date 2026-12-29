@@ -146,15 +146,18 @@ pub async fn login(
     }
 }
 
-/// Côté hôte. Renvoie le nom annoncé par le client, et ce qu'il vient faire.
+/// Côté hôte. Renvoie le nom annoncé par le client, et ce qu'il vient faire. `version` reçoit celle qu'il annonce, avant toute
+/// preuve : n'importe qui peut dire n'importe laquelle.
 pub async fn accept(
     conn: &Connection,
     tx: &mut SendStream,
     rx: &mut RecvStream,
     name: &str,
     secrets: &[Secret],
+    version: impl FnOnce(u16),
 ) -> Result<(String, Purpose)> {
     let hello: Hello = proto::recv(rx, MAX_MSG).await?;
+    version(hello.version);
     ensure!(!secrets.is_empty() && secrets.len() <= MAX_METHODS, "aucun mot de passe défini");
     let (a, b) = ids();
     let mut states = Vec::new();
@@ -257,7 +260,7 @@ mod tests {
         let host = async {
             let conn = server.endpoint.accept().await.unwrap().await.unwrap();
             let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
-            let r = accept(&conn, &mut tx, &mut rx, "hote", &secrets).await;
+            let r = accept(&conn, &mut tx, &mut rx, "hote", &secrets, |v| assert_eq!(v, proto::VERSION)).await;
             let _ = tx.finish();
             conn.closed().await;
             r
@@ -295,7 +298,7 @@ mod tests {
         let h = async {
             let conn = host.endpoint.accept().await.unwrap().await.unwrap();
             let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
-            let r = accept(&conn, &mut tx, &mut rx, "hote", &secrets).await;
+            let r = accept(&conn, &mut tx, &mut rx, "hote", &secrets, |v| assert_eq!(v, proto::VERSION)).await;
             conn.closed().await;
             r
         };

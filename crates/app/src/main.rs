@@ -9,6 +9,7 @@ mod rights;
 mod shell;
 mod theme;
 mod transfers;
+mod update;
 mod viewer;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -54,10 +55,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // Le service et l'agent ont leur propre journal.
-    if !matches!(args[..], ["service", "run" | "agent", ..]) {
+    if !matches!(args[..], ["service", "run" | "agent" | "update", ..]) {
         logger().init();
     }
-    let window = matches!(args[..], [] | ["view" | "files" | "reduit", ..]);
+    let window = matches!(args[..], [] | ["view" | "files" | "reduit", ..] | ["suite"] | ["suite", "reduit"]);
     if window {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -97,17 +98,23 @@ fn run(args: &[&str]) -> Result<()> {
             if single_instance(&Config::load()?)?.is_none() && platform::find_twin("Vifdesk", !minimized) {
                 return Ok(());
             }
-            shell::run(
-                shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 600.0), min: (760.0, 460.0), local_only: true, minimized },
-                home::Home::new()?,
-            )
+            home(minimized, None)
+        }
+        // Nouvelle version qui prend la suite de l'ancienne, avec son mot de passe temporaire : voir `update::hand_over`.
+        ["suite", how @ ..] => {
+            let temporary = read_line().filter(|p| p.chars().count() <= 64);
+            update::wait_turn(&Config::load()?);
+            match how {
+                ["host"] => host(temporary),
+                _ => home(*how == ["reduit"], Some(temporary.unwrap_or_else(auth::random_password))),
+            }
         }
         ["service", what @ ..] => full::command(what),
         ["view", target @ ..] if !target.is_empty() => {
             let target: Target = target.join(" ").parse()?;
             let name = Config::load()?.title(&target.to_string());
             shell::run(
-                shell::WindowSpec { title: format!("{name} - Vifdesk"), size: (1280.0, 760.0), min: (480.0, 320.0), local_only: false, minimized: false },
+                shell::WindowSpec { title: format!("{name} - Vifdesk"), size: (1280.0, 760.0), min: (480.0, 320.0), local_only: false, minimized: false, discreet: false },
                 viewer::Viewer::new(target, false)?,
             )
         }
@@ -115,11 +122,11 @@ fn run(args: &[&str]) -> Result<()> {
             let target: Target = target.join(" ").parse()?;
             let name = Config::load()?.title(&target.to_string());
             shell::run(
-                shell::WindowSpec { title: format!("Fichiers, {name} - Vifdesk"), size: (560.0, 600.0), min: (440.0, 420.0), local_only: false, minimized: false },
+                shell::WindowSpec { title: format!("Fichiers, {name} - Vifdesk"), size: (560.0, 600.0), min: (440.0, 420.0), local_only: false, minimized: false, discreet: false },
                 viewer::Viewer::new(target, true)?,
             )
         }
-        ["host"] => host(),
+        ["host"] => host(None),
         ["password"] => {
             let p = read_line().context("mot de passe attendu sur l'entrée standard")?;
             ensure!(p.chars().count() >= MIN_PASSWORD, "{MIN_PASSWORD} caractères au minimum");
@@ -172,6 +179,15 @@ fn run(args: &[&str]) -> Result<()> {
     }
 }
 
+/// `temporary` : mot de passe à garder, après une mise à jour.
+fn home(minimized: bool, temporary: Option<String>) -> Result<()> {
+    let discreet = temporary.is_some();
+    shell::run(
+        shell::WindowSpec { title: "Vifdesk".into(), size: (900.0, 600.0), min: (760.0, 460.0), local_only: true, minimized, discreet },
+        home::Home::new(temporary)?,
+    )
+}
+
 fn internet() -> Result<()> {
     let cfg = Config::load()?;
     ensure!(cfg.internet, "accès par Internet désactivé : vifdesk internet on");
@@ -215,16 +231,17 @@ pub fn announce(cfg: &Config) {
     }
 }
 
-fn host() -> Result<()> {
+fn host(temporary: Option<String>) -> Result<()> {
     let mut cfg = Config::load()?;
     let _lock = single_instance(&cfg)?.context("ce poste est déjà partagé par un autre processus Vifdesk")?;
     // Sans mot de passe permanent, un temporaire est créé et affiché.
-    let temporary = (!cfg.has_password()).then(auth::random_password);
+    let temporary = (!cfg.has_password()).then(|| temporary.unwrap_or_else(auth::random_password));
     println!("Identifiant : {}", cfg.id);
     if let Some(p) = &temporary {
         println!("Mot de passe temporaire : {p}");
     }
     let stamp = |c: &Config| std::fs::metadata(c.path()).and_then(|m| m.modified()).ok();
+    let updates = update::Updates::start(!cfg.no_update, || ());
     let share = async move {
         loop {
             while platform::agent::displaced() {
@@ -233,8 +250,9 @@ fn host() -> Result<()> {
             let secrets: Vec<Secret> = cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect();
             announce(&cfg);
             let host = {
-                let noted = cfg.clone();
+                let (noted, updates) = (cfg.clone(), updates.clone());
                 Host::start(cfg.host_options(secrets), move |e| match e {
+                    HostEvent::Newer => drop(updates.as_ref().map(update::Updates::called)),
                     HostEvent::Internet(s) => {
                         noted.note_hosting(Some(&s));
                         match s {
@@ -261,6 +279,12 @@ fn host() -> Result<()> {
                     host.hand_over();
                     break;
                 }
+                let ready = updates.as_ref().filter(|u| !cfg.no_update && matches!(u.state(), update::State::Ready(_)) && !host.busy());
+                if let Some(update::Next::Run(program)) = ready.and_then(|u| u.apply()) {
+                    println!("Une nouvelle version prend la suite.");
+                    host.hand_over();
+                    return update::hand_over(program, &["host"], temporary.as_deref().unwrap_or(""));
+                }
                 let now = stamp(&cfg);
                 if now == seen {
                     continue;
@@ -273,6 +297,9 @@ fn host() -> Result<()> {
                     break;
                 }
                 announce(&cfg);
+                if let Some(u) = &updates {
+                    u.set_automatic(!cfg.no_update);
+                }
                 host.set_internet(cfg.internet);
                 host.set_default_rights(cfg.rights);
                 host.set_secrets(cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect());

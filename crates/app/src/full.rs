@@ -1,6 +1,8 @@
 //! Accès complet, sous Windows seulement : activation depuis les réglages, et programmes du service. Voir `platform::agent`.
 
 use anyhow::Result;
+use std::path::PathBuf;
+use vifdesk_engine::update::Number;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -29,6 +31,12 @@ mod imp {
     pub fn moved() -> bool {
         false
     }
+    pub fn by_service() -> bool {
+        false
+    }
+    pub fn renewed() -> Option<(PathBuf, Number)> {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -40,8 +48,9 @@ mod imp {
     use std::process::Command;
     use std::sync::Arc;
     use std::time::Duration;
-    use vifdesk_engine::agent::Keeper;
+    use vifdesk_engine::agent::{Keeper, Service};
     use vifdesk_engine::platform::{self, service};
+    use vifdesk_engine::update::Source;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     /// Au-delà, le journal repart de zéro : l'agent peut tourner des mois.
@@ -86,40 +95,99 @@ mod imp {
         Ok(())
     }
 
-    /// Lance le programme installé à la place de celui-ci, s'il est de la même version : lui seul a l'accès complet.
+    /// Lance le programme installé à la place de celui-ci, s'il est de la même version ou plus récent : lui seul a l'accès complet,
+    /// et il s'est peut-être mis à jour depuis.
     pub fn moved() -> bool {
-        let same = service::installed().is_some_and(|v| v == crate::version());
-        same && !here() && service::program().is_ok_and(|p| Command::new(p).spawn().is_ok())
+        let fit = service::installed().is_some_and(|v| v == crate::version() || v.parse::<Number>().is_ok_and(|v| v > Number::ours()));
+        fit && !here() && service::program().is_ok_and(|p| Command::new(p).spawn().is_ok())
+    }
+
+    /// Ce programme est celui de l'accès complet : seul le service peut le remplacer.
+    pub fn by_service() -> bool {
+        here() && service::installed().is_some()
+    }
+
+    /// Programme installé, et sa version, si le service l'a mis à jour depuis le lancement de celui-ci.
+    pub fn renewed() -> Option<(PathBuf, Number)> {
+        let v = service::installed().filter(|_| here())?.parse().ok()?;
+        (v > Number::ours()).then_some((service::program().ok()?, v))
+    }
+
+    /// Cherche une nouvelle version, depuis le service, et la laisse s'installer. Rien ne vient des programmes de la session :
+    /// l'annonce, la signature et l'empreinte sont vérifiées ici, dans un dossier où seul le système écrit.
+    fn renew() {
+        let run = || -> Result<()> {
+            let Some(source) = Source::known() else { return Ok(()) };
+            let Some(release) = source.newer(Number::ours())? else {
+                log::info!("aucune version plus récente");
+                return Ok(());
+            };
+            log::info!("téléchargement de la version {}", release.version);
+            let program = source.bring(&release, &service::settings_dir()?.join("maj"))?;
+            log::info!("installation");
+            // Il arrête ce service, remplace son programme et le relance : la suite est entre ses mains.
+            Command::new(program).args(["service", "update"]).creation_flags(CREATE_NO_WINDOW).spawn()?;
+            Ok(())
+        };
+        if let Err(e) = run() {
+            log::warn!("mise à jour : {e:#}");
+        }
     }
 
     pub fn command(args: &[&str]) -> Result<()> {
         match args {
             [what @ ("install" | "remove"), asking @ ..] => {
                 let asking = asking.first().and_then(|p| p.parse().ok());
-                let r = if *what == "install" { service::install(&crate::version(), asking) } else { service::remove(asking) };
+                let spare = asking.map_or(service::Spare::Nobody, service::Spare::One);
+                let r = if *what == "install" { service::install(&crate::version(), spare) } else { service::remove(spare) };
                 if let (Err(e), Some(_)) = (&r, asking) {
                     // Lancé par la fenêtre des réglages : personne ne lirait la sortie texte.
                     platform::alert(&format!("Accès complet : {e:#}"));
                 }
                 r
             }
+            // Lancé par le service d'avant, avec les droits du système.
+            ["update"] => {
+                log_to("maj.log");
+                let r = service::install(&crate::version(), service::Spare::Everyone);
+                match &r {
+                    Ok(()) => log::info!("version {} installée", crate::version()),
+                    Err(e) => log::error!("version {} non installée : {e:#}", crate::version()),
+                }
+                r
+            }
             ["run"] => {
                 log_to("service.log");
-                service::run()
+                std::thread::spawn(|| {
+                    // Le programme qui vient d'installer celui-ci s'y trouve, et finit à peine.
+                    std::thread::sleep(Duration::from_secs(20));
+                    let _ = service::settings_dir().and_then(|d| Ok(std::fs::remove_dir_all(d.join("maj"))?));
+                });
+                service::run(renew)
             }
-            ["agent", stop, keys] => {
+            ["agent", stop, keys, update] => {
                 log_to("agent.log");
-                agent(stop, keys).inspect_err(|e| log::error!("agent arrêté : {e:#}"))
+                agent(service::Leash::new(stop, keys, update)?).inspect_err(|e| log::error!("agent arrêté : {e:#}"))
             }
             _ => bail!("commande inconnue : service install, ou service remove"),
         }
     }
 
-    fn agent(stop: &str, keys: &str) -> Result<()> {
+    struct Tied(Arc<service::Leash>);
+
+    impl Service for Tied {
+        fn attention(&self) {
+            self.0.attention();
+        }
+        fn update(&self) {
+            self.0.update();
+        }
+    }
+
+    fn agent(leash: service::Leash) -> Result<()> {
         log::info!("Vifdesk {}", crate::version());
-        let leash = Arc::new(service::Leash::new(stop, keys)?);
-        let by = leash.clone();
-        let keeper = Arc::new(Keeper::new(service::settings_dir()?, move || by.attention())?);
+        let leash = Arc::new(leash);
+        let keeper = Arc::new(Keeper::new(service::settings_dir()?, Tied(leash.clone()))?);
         let duty = keeper.clone();
         std::thread::spawn(move || {
             if let Err(e) = platform::agent::serve(duty) {

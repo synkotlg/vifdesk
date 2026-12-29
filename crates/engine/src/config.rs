@@ -44,6 +44,9 @@ pub struct Config {
     /// Encoder la vidéo par le processeur seulement, sans la carte graphique.
     #[serde(default)]
     pub no_card: bool,
+    /// Ne pas chercher ni installer les nouvelles versions de soi-même.
+    #[serde(default)]
+    pub no_update: bool,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -127,6 +130,7 @@ impl Config {
                     rights: Rights::default(),
                     muted: false,
                     no_card: false,
+                    no_update: false,
                     path,
                 };
                 c.save()?;

@@ -4,11 +4,13 @@ use crate::full;
 use crate::shell::{icon_rgba, View, Waker};
 use crate::theme::{self, icon};
 use crate::rights;
+use crate::update::{self, Next, State, Updates};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vifdesk_engine::client::Target;
 use vifdesk_engine::config::{Config, Recent};
@@ -21,8 +23,8 @@ use vifdesk_engine::card::CARD;
 use vifdesk_engine::host::{Host, HostEvent};
 use vifdesk_engine::hosting::Hosting;
 use vifdesk_engine::platform;
+use vifdesk_engine::update::Number;
 use winit::event::WindowEvent;
-use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 pub struct Home {
@@ -66,6 +68,14 @@ pub struct Home {
     /// Poste récent en cours de modification : comment le joindre, et son nom.
     editing: Option<(String, String)>,
     waking: Option<Waking>,
+    /// Absent si ce programme ne se met pas à jour, ou si un autre Vifdesk ouvert s'en occupe.
+    updates: Option<Updates>,
+    /// La personne a demandé la nouvelle version sans attendre.
+    asked: bool,
+    /// Vient de remplacer une version plus ancienne : le dire une fois.
+    renewed: bool,
+    /// Visionneuses ouvertes d'ici.
+    viewers: Arc<AtomicUsize>,
     logo: Option<egui::TextureHandle>,
 }
 
@@ -79,6 +89,9 @@ struct Waking {
 
 /// Temps laissé à un poste pour s'allumer.
 const BOOT: Duration = Duration::from_secs(150);
+
+/// Sans un geste pendant ce temps, personne n'est devant ce poste : la fenêtre peut se fermer et se rouvrir.
+const AWAY: Duration = Duration::from_secs(300);
 
 /// Poste connecté à celui-ci.
 struct Guest {
@@ -97,7 +110,8 @@ struct SettingsForm {
 }
 
 impl Home {
-    pub fn new() -> Result<Self> {
+    /// `temporary` : mot de passe à garder, après une mise à jour.
+    pub fn new(temporary: Option<String>) -> Result<Self> {
         let cfg = Config::load()?;
         let lock = crate::single_instance(&cfg)?;
         let (tx, rx) = channel();
@@ -107,7 +121,8 @@ impl Home {
             lock,
             freed: None,
             host: None,
-            temporary: auth::random_password(),
+            renewed: temporary.is_some(),
+            temporary: temporary.unwrap_or_else(auth::random_password),
             tx,
             rx,
             waker: None,
@@ -131,6 +146,9 @@ impl Home {
             moves: None,
             editing: None,
             waking: None,
+            updates: None,
+            asked: false,
+            viewers: Arc::default(),
             logo: None,
         })
     }
@@ -187,8 +205,17 @@ impl Home {
         self.answer = None;
         crate::announce(&self.cfg);
         let _guard = self.rt.enter();
-        let (tx, waker) = (Mutex::new(self.tx.clone()), self.waker.clone());
+        if self.updates.is_none() {
+            if let Some(w) = self.waker.clone() {
+                self.updates = Updates::start(!self.cfg.no_update, move || w.wake());
+            }
+        }
+        let (tx, waker, updates) = (Mutex::new(self.tx.clone()), self.waker.clone(), self.updates.clone());
         let host = Host::start(self.cfg.host_options(self.secrets()), move |e| {
+            if let (HostEvent::Newer, Some(u)) = (&e, &updates) {
+                // Sans passer par la fenêtre, qui ne lit rien tant qu'elle est réduite.
+                return u.called();
+            }
             let _ = tx.lock().unwrap().send(e);
             if let Some(w) = &waker {
                 w.wake();
@@ -210,7 +237,14 @@ impl Home {
         });
         match run {
             // Le processus est attendu à part, pour ne pas laisser de zombie sous Linux.
-            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Ok(mut child) => {
+                let viewers = self.viewers.clone();
+                viewers.fetch_add(1, Ordering::Relaxed);
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    viewers.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
             Err(e) => self.error = format!("{e:#}"),
         }
     }
@@ -561,6 +595,113 @@ impl Home {
         }
     }
 
+    /// Installe la version prête quand personne ne se sert de ce Vifdesk, puis lui laisse la place.
+    fn renew(&mut self, win: &Window) {
+        let Some(u) = self.updates.as_ref().filter(|u| !self.leaving && matches!(u.state(), State::Ready(_))) else { return };
+        if self.busy() || self.changing.is_some() {
+            return;
+        }
+        let reduced = win.is_minimized() == Some(true);
+        // Fermer et rouvrir une fenêtre sous les yeux de quelqu'un le gênerait.
+        let alone = || self.viewers.load(Ordering::Relaxed) == 0 && (reduced || !win.has_focus() && (u.urgent() || platform::idle() > AWAY));
+        if !self.asked && (self.cfg.no_update || !alone()) {
+            return;
+        }
+        let program = match u.apply() {
+            Some(Next::Run(p)) => p,
+            Some(Next::Wait) => return,
+            None => return self.asked = false,
+        };
+        self.host = None;
+        let how: &[&str] = if reduced { &["reduit"] } else { &[] };
+        match update::hand_over(program, how, &self.temporary) {
+            Ok(()) => self.leaving = true,
+            Err(e) => {
+                u.failed(format!("{e:#}"));
+                self.asked = false;
+                self.share();
+            }
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.host.as_ref().is_some_and(Host::busy)
+    }
+
+    /// Version prête, en cours d'installation, ou qui vient de l'être.
+    fn novelty(&mut self, ui: &mut egui::Ui) {
+        let state = self.updates.as_ref().map(Updates::state);
+        let text = match &state {
+            Some(State::Ready(v)) => format!("Vifdesk {v} est prêt"),
+            Some(State::Installing(v)) => format!("Installation de Vifdesk {v}"),
+            _ if self.renewed => format!("Vifdesk s'est mis à jour : version {}", Number::ours()),
+            _ => return,
+        };
+        let ready = matches!(state, Some(State::Ready(_)));
+        let busy = self.busy();
+        theme::card().inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::glyph(if ready { icon::DOWNLOAD } else { icon::CHECK }, 18.0, theme::ACCENT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ready && busy {
+                        ui.label(theme::muted("Il s'installera après la connexion en cours."));
+                    } else if ready {
+                        let tip = "Vifdesk se ferme et se rouvre aussitôt, avec le même mot de passe.";
+                        self.asked |= theme::button(ui, icon::REFRESH, "Relancer").on_hover_text(tip).clicked();
+                    } else if !matches!(state, Some(State::Installing(_))) && theme::icon_button(ui, icon::CLOSE, "Fermer").clicked() {
+                        self.renewed = false;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(theme::strong(text, 14.5)).truncate());
+                    });
+                });
+            });
+        });
+    }
+
+    /// Mises à jour, dans les réglages.
+    fn updating(&mut self, ui: &mut egui::Ui) {
+        let Some(u) = self.updates.clone() else { return };
+        ui.separator();
+        let on = !self.cfg.no_update;
+        let (mut flip, mut look) = (false, false);
+        ui.horizontal(|ui| {
+            ui.label(theme::glyph(icon::REFRESH, 16.0, theme::ACCENT));
+            ui.label(theme::strong("Mises à jour automatiques", 15.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                flip = theme::switch(ui, on, "Mises à jour automatiques");
+            });
+        });
+        ui.label(theme::muted(if on {
+            "Deux fois par jour, Vifdesk demande à GitHub s'il existe une version plus récente, vérifie sa signature et l'installe quand \
+             personne ne s'en sert."
+        } else {
+            "Vifdesk ne demande rien à GitHub, sauf avec le bouton ci-dessous."
+        }));
+        let state = u.state();
+        ui.horizontal(|ui| {
+            let calm = !matches!(state, State::Looking | State::Installing(_) | State::Ready(_));
+            look = ui.add_enabled_ui(calm, |ui| theme::button(ui, icon::REFRESH, "Vérifier maintenant")).inner.clicked();
+            match &state {
+                State::Unknown => {}
+                State::Looking => drop(ui.label(theme::muted("Recherche en cours"))),
+                State::Current => drop(ui.label(theme::muted("À jour."))),
+                State::Ready(v) => drop(ui.label(theme::muted(format!("Version {v} prête.")))),
+                State::Installing(v) => drop(ui.label(theme::muted(format!("Installation de la version {v}")))),
+                State::Failed(_) => {}
+            }
+        });
+        if let State::Failed(why) = &state {
+            theme::status(ui, theme::DANGER, &format!("Mise à jour impossible pour l'instant : {why}."));
+        }
+        if look {
+            u.look();
+        }
+        if flip && self.save(|c| c.no_update = on) {
+            u.set_automatic(!on);
+        }
+    }
+
     fn received(&mut self, ui: &mut egui::Ui) {
         let Some((text, first)) = &self.received else { return };
         let mut close = false;
@@ -741,6 +882,7 @@ impl Home {
                 }
                 self.full_access(ui, &mut f);
                 self.card(ui);
+                self.updating(ui);
                 ui.separator();
                 theme::section(
                     ui,
@@ -805,6 +947,16 @@ fn edit_recent(ui: &mut egui::Ui, r: &Recent, name: &mut String) -> Option<Edit>
     done
 }
 
+impl Drop for Home {
+    /// Fenêtre fermée alors qu'une version attendait : la prochaine ouverture sera la bonne.
+    fn drop(&mut self) {
+        let Some(u) = self.updates.as_ref().filter(|u| matches!(u.state(), State::Ready(_))) else { return };
+        if !self.leaving && !self.cfg.no_update && !std::thread::panicking() {
+            u.apply();
+        }
+    }
+}
+
 impl View for Home {
     fn start(&mut self, ctx: &egui::Context, waker: Waker) {
         let image = egui::ColorImage::from_rgba_unmultiplied([96, 96], &icon_rgba(96));
@@ -820,7 +972,7 @@ impl View for Home {
         self.share();
     }
 
-    fn woken(&mut self) {
+    fn woken(&mut self, win: &Window) {
         while let Some(away) = self.moves.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.away = away;
             match self.host.take() {
@@ -839,12 +991,11 @@ impl View for Home {
             self.share();
         }
         self.changed();
+        self.renew(win);
     }
 
-    fn after(&mut self, _: &Window, el: &ActiveEventLoop) {
-        if self.leaving {
-            el.exit();
-        }
+    fn done(&self) -> bool {
+        self.leaving
     }
 
     fn event(&mut self, ev: &WindowEvent, _: &Window) -> bool {
@@ -886,6 +1037,7 @@ impl View for Home {
                     self.received = Some((format!("{what} de {who}, dans Téléchargements"), first));
                 }
                 HostEvent::SessionEnded { session } => drop(self.sessions.remove(&session)),
+                HostEvent::Newer => {}
             }
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(20)).show(ui, |ui| {
@@ -906,6 +1058,7 @@ impl View for Home {
             });
             ui.add_space(6.0);
             self.controlled(ui);
+            self.novelty(ui);
             self.received(ui);
             ui.spacing_mut().item_spacing.x = 16.0;
             ui.columns(2, |c| {
@@ -930,5 +1083,8 @@ impl View for Home {
             });
         });
         self.settings(ui);
+        if self.asked {
+            self.renew(win);
+        }
     }
 }

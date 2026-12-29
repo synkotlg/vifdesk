@@ -143,38 +143,79 @@ pub fn elevate(arguments: &str) -> Result<()> {
     Ok(())
 }
 
-/// Copie le programme à l'abri, crée le service et le démarre. Demande les droits d'administrateur. `asking` est le Vifdesk
-/// qui l'a demandé : il se fermera de lui-même.
-pub fn install(version: &str, asking: Option<u32>) -> Result<()> {
+/// Vifdesk ouverts à ne pas fermer quand le programme installé change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Spare {
+    Nobody,
+    /// Celui qui l'a demandé : il se fermera de lui-même.
+    One(u32),
+    /// Mise à jour : chacun se relancera de lui-même, quand personne ne s'en sert.
+    Everyone,
+}
+
+/// Copie le programme à l'abri, crée le service et le démarre. Demande les droits d'administrateur. Pour une mise à jour
+/// ([`Spare::Everyone`]), la version d'avant revient si celle-ci ne démarre pas.
+pub fn install(version: &str, spare: Spare) -> Result<()> {
     let scm = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE).context("droits d'administrateur nécessaires")?;
     let (dir, exe) = (home()?, program()?);
-    let old = scm.service(SERVICE_ALL_ACCESS).ok();
-    if let Some(s) = &old {
-        s.stop()?;
-    }
     std::fs::create_dir_all(&dir)?;
     let me = std::env::current_exe()?;
-    if !same_path(&me, &exe) {
-        put_aside(&exe, asking)?;
-        std::fs::copy(&me, &exe).with_context(|| format!("copie dans {}", dir.display()))?;
+    let fresh = dir.join("vifdesk.nouveau");
+    let moves = !same_path(&me, &exe);
+    if moves {
+        // Copié avant de toucher au reste : un disque plein laisse tout en place.
+        std::fs::copy(&me, &fresh).with_context(|| format!("copie dans {}", dir.display()))?;
         // La marque « venu d'Internet » suit la copie : Windows demanderait une seconde confirmation à chaque ouverture.
-        let _ = std::fs::remove_file(format!("{}:Zone.Identifier", exe.display()));
+        let _ = std::fs::remove_file(format!("{}:Zone.Identifier", fresh.display()));
     }
-    private_dir(&settings_dir()?)?;
-    std::fs::write(dir.join("version.txt"), version)?;
+    let old = scm.service(SERVICE_ALL_ACCESS).ok();
+    let before = std::fs::read_to_string(dir.join("version.txt")).ok();
+    let mut aside = None;
+    let done = (|| {
+        if let Some(s) = &old {
+            s.stop()?;
+        }
+        if moves {
+            aside = put_aside(&exe, spare)?;
+            std::fs::rename(&fresh, &exe).with_context(|| format!("copie dans {}", dir.display()))?;
+        }
+        private_dir(&settings_dir()?)?;
+        std::fs::write(dir.join("version.txt"), version)?;
+        set_up(&scm, &exe)
+    })();
+    let _ = std::fs::remove_file(&fresh);
+    if let (Err(e), Spare::Everyone, Some(s)) = (&done, spare, &old) {
+        log::error!("mise à jour annulée : {e:#}");
+        let _ = s.stop();
+        if let Some(a) = &aside {
+            // Celui qui vient d'échouer peut encore être tenu par Windows : écarté plutôt que supprimé.
+            let _ = std::fs::rename(&exe, &fresh);
+            std::fs::rename(a, &exe).context("retour à la version d'avant")?;
+            let _ = std::fs::remove_file(&fresh);
+        }
+        if let Some(v) = before {
+            std::fs::write(dir.join("version.txt"), v)?;
+        }
+        // SAFETY: service ouvert.
+        unsafe { StartServiceW(s.0, None) }.context("retour à la version d'avant")?;
+    }
+    done
+}
 
+/// Crée ou règle le service pour ce programme, puis le démarre.
+fn set_up(scm: &Scm, exe: &Path) -> Result<()> {
     let line = zero(&format!("\"{}\" service run", exe.display()));
     let line = PCWSTR(line.as_ptr());
     let label = w!("Vifdesk, accès complet");
-    let service = match old {
-        Some(s) => {
+    let service = match scm.service(SERVICE_ALL_ACCESS) {
+        Ok(s) => {
             let (kind, start) = (SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START);
             // SAFETY: service ouvert avec tous les droits, chaînes vivantes pendant l'appel.
             unsafe { ChangeServiceConfigW(s.0, kind, start, SERVICE_ERROR_NORMAL, line, None, None, None, None, None, label) }?;
             s
         }
         // SAFETY: comme ci-dessus.
-        None => Scm(unsafe {
+        Err(_) => Scm(unsafe {
             CreateServiceW(scm.0, NAME, label, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, line, None, None, None, None, None)
         }
         .context("création du service")?),
@@ -196,7 +237,7 @@ pub fn install(version: &str, asking: Option<u32>) -> Result<()> {
     if let Err(e) = tool("netsh.exe", &rule) {
         log::warn!("pare-feu : {e:#}");
     }
-    if let Err(e) = shortcut(&exe) {
+    if let Err(e) = shortcut(exe) {
         log::warn!("menu Démarrer : {e:#}");
     }
     // SAFETY: service ouvert.
@@ -205,7 +246,7 @@ pub fn install(version: &str, asking: Option<u32>) -> Result<()> {
 }
 
 /// Retire tout ce que [`install`] a posé.
-pub fn remove(asking: Option<u32>) -> Result<()> {
+pub fn remove(spare: Spare) -> Result<()> {
     let scm = Scm::open(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE).context("droits d'administrateur nécessaires")?;
     if let Ok(s) = scm.service(SERVICE_ALL_ACCESS) {
         s.stop()?;
@@ -215,7 +256,7 @@ pub fn remove(asking: Option<u32>) -> Result<()> {
     forget_rule();
     let _ = std::fs::remove_file(menu()?);
     let dir = home()?;
-    put_aside(&program()?, asking)?;
+    put_aside(&program()?, spare)?;
     let _ = std::fs::remove_file(dir.join("version.txt"));
     if settings_dir()?.exists() {
         std::fs::remove_dir_all(settings_dir()?)?;
@@ -226,19 +267,21 @@ pub fn remove(asking: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-/// Libère la place du programme installé : ferme ceux qui tournent, sauf `keep`, et met l'ancien fichier de côté.
-fn put_aside(exe: &Path, keep: Option<u32>) -> Result<()> {
-    let Some(dir) = exe.parent() else { return Ok(()) };
+/// Libère la place du programme installé : ferme ceux qui tournent, sauf `spare`, et supprime l'ancien fichier, ou le met de côté
+/// et dit où.
+fn put_aside(exe: &Path, spare: Spare) -> Result<Option<PathBuf>> {
+    let Some(dir) = exe.parent() else { return Ok(None) };
     for f in std::fs::read_dir(dir)?.flatten() {
         if f.path().extension().is_some_and(|e| e == "ancien") {
             let _ = std::fs::remove_file(f.path());
         }
     }
     if !exe.exists() {
-        return Ok(());
+        return Ok(None);
     }
-    for pid in running(exe)? {
-        if Some(pid) == keep || pid == std::process::id() {
+    let open = if spare == Spare::Everyone { Vec::new() } else { running(exe)? };
+    for pid in open {
+        if spare == Spare::One(pid) || pid == std::process::id() {
             continue;
         }
         // SAFETY: processus de ce programme, trouvé à l'instant.
@@ -250,15 +293,15 @@ fn put_aside(exe: &Path, keep: Option<u32>) -> Result<()> {
             }
         }
     }
-    if std::fs::remove_file(exe).is_ok() {
-        return Ok(());
+    if spare != Spare::Everyone && std::fs::remove_file(exe).is_ok() {
+        return Ok(None);
     }
     // Windows ne supprime pas un programme qui tourne, mais accepte de le renommer.
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let aside = dir.join(format!("vifdesk-{stamp}.ancien"));
     std::fs::rename(exe, &aside).context("l'ancien programme est encore utilisé")?;
     at_reboot(&aside);
-    Ok(())
+    Ok(Some(aside))
 }
 
 fn at_reboot(p: &Path) {
@@ -336,11 +379,13 @@ fn shortcut(exe: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 // Service
 
-/// Événements du service : arrêt, changement de session, Ctrl+Alt+Suppr.
-static EVENTS: OnceLock<[isize; 3]> = OnceLock::new();
+/// Événements du service : arrêt et changement de session.
+static EVENTS: OnceLock<[isize; 2]> = OnceLock::new();
+static UPDATE: OnceLock<fn()> = OnceLock::new();
 
-/// Point d'entrée du service, lancé par Windows.
-pub fn run() -> Result<()> {
+/// Point d'entrée du service, lancé par Windows. `update` cherche et installe une nouvelle version, sur un thread à part.
+pub fn run(update: fn()) -> Result<()> {
+    let _ = UPDATE.set(update);
     let mut name = zero("Vifdesk");
     let table = [
         SERVICE_TABLE_ENTRYW { lpServiceName: PWSTR(name.as_mut_ptr()), lpServiceProc: Some(service_main) },
@@ -351,7 +396,7 @@ pub fn run() -> Result<()> {
 }
 
 unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
-    let Some([stop, change, _]) = EVENTS.get() else { return NO_ERROR.0 };
+    let Some([stop, change]) = EVENTS.get() else { return NO_ERROR.0 };
     let event = match code {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => stop,
         SERVICE_CONTROL_SESSIONCHANGE => change,
@@ -398,10 +443,12 @@ fn watch(ready: impl FnOnce()) -> Result<()> {
     // Transmis à l'agent par héritage, donc sans nom qu'un autre programme pourrait prendre.
     let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, bInheritHandle: true.into(), ..Default::default() };
     // SAFETY: événements gardés jusqu'à la fin du processus.
-    let (stop, change, keys) = unsafe {
-        (CreateEventW(Some(&sa), true, false, None)?, CreateEventW(None, false, false, None)?, CreateEventW(Some(&sa), false, false, None)?)
+    let (stop, change, keys, update) = unsafe {
+        let told = || CreateEventW(Some(&sa), false, false, None);
+        (CreateEventW(Some(&sa), true, false, None)?, CreateEventW(None, false, false, None)?, told()?, told()?)
     };
-    let _ = EVENTS.set([stop.0 as isize, change.0 as isize, keys.0 as isize]);
+    let _ = EVENTS.set([stop.0 as isize, change.0 as isize]);
+    let mut updating: Option<std::thread::JoinHandle<()>> = None;
     ready();
     let mut agent: Option<Agent> = None;
     let mut last: Option<Instant> = None;
@@ -418,7 +465,7 @@ fn watch(ready: impl FnOnce()) -> Result<()> {
             let pause = last.map_or(Duration::ZERO, |t| RETRY.saturating_sub(t.elapsed()));
             if pause.is_zero() {
                 last = Some(Instant::now());
-                match launch(shown, stop, keys) {
+                match launch(shown, [stop, keys, update]) {
                     Ok(a) => {
                         log::info!("agent lancé dans la session {shown}");
                         agent = Some(a);
@@ -432,7 +479,7 @@ fn watch(ready: impl FnOnce()) -> Result<()> {
                 wait = pause.as_millis() as u32 + 1;
             }
         }
-        let mut on = vec![stop, change, keys];
+        let mut on = vec![stop, change, keys, update];
         on.extend(agent.as_ref().map(|a| HANDLE(a.process.as_raw_handle())));
         // SAFETY: objets ouverts pendant toute l'attente.
         match unsafe { WaitForMultipleObjects(&on, false, wait) }.0 {
@@ -447,7 +494,8 @@ fn watch(ready: impl FnOnce()) -> Result<()> {
                     log::warn!("Ctrl+Alt+Suppr : {e:#}");
                 }
             }
-            3 => {
+            3 if updating.as_ref().is_none_or(|t| t.is_finished()) => updating = UPDATE.get().map(|f| std::thread::spawn(*f)),
+            4 => {
                 if let Some(a) = agent.take() {
                     log::warn!("l'agent s'est arrêté après {:?}", a.since.elapsed());
                 }
@@ -468,9 +516,11 @@ fn finish(a: &Agent, wait_ms: u32) {
 }
 
 /// Lance l'agent sous l'identité de ce service, dans la session affichée.
-fn launch(session: u32, stop: HANDLE, keys: HANDLE) -> Result<Agent> {
+/// `events` : ceux qu'attend [`Leash::new`].
+fn launch(session: u32, events: [HANDLE; 3]) -> Result<Agent> {
     let exe = std::env::current_exe()?;
-    let mut line = zero(&format!("\"{}\" service agent {} {}", exe.display(), stop.0 as usize, keys.0 as usize));
+    let [stop, keys, update] = events.map(|e| e.0 as usize);
+    let mut line = zero(&format!("\"{}\" service agent {stop} {keys} {update}", exe.display()));
     let mut desktop = zero(r"winsta0\default");
     // SAFETY: jetons, groupe et processus sont fermés par `OwnedHandle`, les chaînes vivent pendant l'appel qui les lit.
     unsafe {
@@ -556,13 +606,15 @@ fn own_session() -> Result<u32> {
 pub struct Leash {
     stop: isize,
     keys: isize,
+    update: isize,
     session: u32,
 }
 
 impl Leash {
-    /// `stop` et `keys` : arguments donnés par le service.
-    pub fn new(stop: &str, keys: &str) -> Result<Self> {
-        Ok(Self { stop: stop.parse::<usize>()? as isize, keys: keys.parse::<usize>()? as isize, session: own_session()? })
+    /// Arguments donnés par le service.
+    pub fn new(stop: &str, keys: &str, update: &str) -> Result<Self> {
+        let event = |s: &str| s.parse::<usize>().map(|h| h as isize);
+        Ok(Self { stop: event(stop)?, keys: event(keys)?, update: event(update)?, session: own_session()? })
     }
 
     /// Attend au plus `wait`. Faux quand l'agent doit s'arrêter : fin du service, ou session qui n'est plus affichée.
@@ -574,6 +626,12 @@ impl Leash {
     pub fn attention(&self) {
         // SAFETY: comme ci-dessus.
         let _ = unsafe { SetEvent(HANDLE(self.keys as _)) };
+    }
+
+    /// Fait chercher et installer une nouvelle version.
+    pub fn update(&self) {
+        // SAFETY: comme ci-dessus.
+        let _ = unsafe { SetEvent(HANDLE(self.update as _)) };
     }
 
     /// Quelqu'un a ouvert une session Windows sur l'écran affiché.

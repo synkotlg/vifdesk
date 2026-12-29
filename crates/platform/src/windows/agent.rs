@@ -189,6 +189,10 @@ fn attend(mut pipe: File, me: &std::path::Path, duty: &dyn Duty, shares: &Mutex<
                 duty.attention();
                 Reply::Done
             }
+            Ask::Update => {
+                duty.update();
+                Reply::Done
+            }
             Ask::Release => {
                 if let Some(h) = &mut hands {
                     h.release_all();
@@ -367,6 +371,10 @@ pub fn attention() -> Result<()> {
         }
         None => shared(&Ask::Attention).context("Ctrl+Alt+Suppr"),
     }
+}
+
+pub fn update() -> Result<()> {
+    shared(&Ask::Update).context("mise à jour")
 }
 
 /// Souris et clavier de l'agent, acceptés même par les fenêtres d'administrateur. Sans lui, les nôtres.

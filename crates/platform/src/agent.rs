@@ -37,6 +37,8 @@ pub(crate) mod wire {
         Open { x: i32, y: i32, width: u32, height: u32 },
         /// Image suivante. `changed` dit si la précédente montrait un vrai changement.
         Next { wait_ms: u16, changed: bool },
+        /// Le service peut installer la dernière version publiée.
+        Update,
     }
 
     #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -70,6 +72,8 @@ pub trait Duty: Send + Sync {
     fn shared(&self, settings: Option<&[u8]>);
     /// Ctrl+Alt+Suppr.
     fn attention(&self);
+    /// Personne ne se sert du poste à distance : le service peut chercher et installer une nouvelle version.
+    fn update(&self);
 }
 
 /// Sert les demandes, sans fin. À n'appeler que depuis l'agent, lancé par le service.
@@ -116,6 +120,15 @@ pub fn attention() -> Result<()> {
     return crate::imp::agent::attention();
     #[cfg(not(windows))]
     anyhow::bail!("Ctrl+Alt+Suppr n'existe que sous Windows")
+}
+
+/// Laisse le service installer la dernière version publiée. Il la cherche et la vérifie lui-même : ce programme, qui n'a aucun
+/// droit, ne lui désigne rien.
+pub fn update() -> Result<()> {
+    #[cfg(windows)]
+    return crate::imp::agent::update();
+    #[cfg(not(windows))]
+    anyhow::bail!("l'accès complet n'existe que sous Windows")
 }
 
 #[cfg(test)]

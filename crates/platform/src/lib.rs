@@ -183,6 +183,25 @@ pub fn no_window(c: &mut std::process::Command) {
     let _ = c;
 }
 
+/// Reçoit une page du Web, au plus `max` octets, avec les certificats et le proxy de Windows.
+pub fn fetch(url: &str, max: u64, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    #[cfg(windows)]
+    return imp::http::fetch(url, max, sink);
+    #[cfg(not(windows))]
+    {
+        let _ = (url, max, sink);
+        anyhow::bail!("téléchargement non prévu sur ce système")
+    }
+}
+
+/// Temps écoulé depuis le dernier geste de la personne sur place. Nul sur un système qui ne sait pas le dire.
+pub fn idle() -> Duration {
+    #[cfg(windows)]
+    return imp::idle();
+    #[cfg(not(windows))]
+    Duration::ZERO
+}
+
 /// Capture d'un écran. À créer et utiliser depuis un seul thread.
 pub trait Capture {
     /// Attend une modification au plus `timeout`, puis appelle `f` avec l'image. Renvoie `false` si

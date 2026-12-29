@@ -74,6 +74,8 @@ pub enum HostEvent {
     /// Fichiers envoyés par le client, rangés dans le dossier de réception.
     Received { session: u32, count: usize, first: PathBuf },
     SessionEnded { session: u32 },
+    /// Un poste au Vifdesk plus récent a voulu entrer. N'importe qui peut le prétendre.
+    Newer,
 }
 
 type Events = Arc<dyn Fn(HostEvent) + Send + Sync>;
@@ -265,6 +267,11 @@ impl Host {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Un poste est connecté à celui-ci, ou en train d'entrer.
+    pub fn busy(&self) -> bool {
+        !self.shared.sessions.lock().unwrap().is_empty() || self.shared.pending.load(Ordering::Relaxed) > 0
     }
 
     /// Ce qu'il faut savoir pour comprendre pourquoi personne n'entre. Aucun mot de passe.
@@ -476,7 +483,12 @@ async fn admit(inc: Incoming, shared: &Shared, by_door: bool) -> Result<Option<(
         anyhow::bail!("{v:?}");
     }
     let secrets = shared.secrets.read().unwrap().clone();
-    match auth::accept(&conn, &mut tx, &mut rx, &shared.name, &secrets).await {
+    let version = |v| {
+        if v > proto::VERSION {
+            (shared.events)(HostEvent::Newer);
+        }
+    };
+    match auth::accept(&conn, &mut tx, &mut rx, &shared.name, &secrets, version).await {
         Ok((name, purpose)) => {
             shared.throttle.lock().unwrap().success(ip);
             Ok(Some((conn, Guest { name, purpose }, tx, rx)))

@@ -5,6 +5,7 @@ pub mod board;
 mod dxgi;
 pub mod encoder;
 mod gdi;
+pub mod http;
 pub mod presence;
 pub mod service;
 
@@ -182,6 +183,18 @@ unsafe fn firewall_state() -> Result<(Vec<Profile>, Vec<Rule>)> {
         ensure!(!rules.is_empty(), "aucune règle lisible");
         log::debug!("pare-feu : {} règles, réseaux {profiles:?}", rules.len());
         Ok((profiles, rules))
+    }
+}
+
+pub fn idle() -> Duration {
+    let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: `i` annonce sa taille et vit pendant l'appel.
+    unsafe {
+        if !GetLastInputInfo(&mut i).as_bool() {
+            return Duration::ZERO;
+        }
+        // Les deux compteurs repartent de zéro tous les 49 jours.
+        Duration::from_millis(windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(i.dwTime) as u64)
     }
 }
 

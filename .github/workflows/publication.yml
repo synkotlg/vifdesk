@@ -1,0 +1,70 @@
+# Publie la dernière version de `versions/`, signée : c'est là que les Vifdesk installés cherchent leurs mises à jour.
+#
+# La clé privée est le secret CLE_SIGNATURE de l'environnement « publication » (Settings > Environments). Pour la créer, voir
+# `.claude/skills/version-windows/SKILL.md`. Rien d'autre ici ne vient de l'extérieur du dépôt, à part `checkout`.
+name: Publication
+on:
+  push:
+    branches: [main]
+    paths: ["versions/**", ".github/workflows/publication.yml"]
+  workflow_dispatch:
+concurrency:
+  group: publication
+permissions: {}
+jobs:
+  publier:
+    # Lancé à la main depuis une autre branche, il ne doit rien publier.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: publication
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Clé publique
+        env:
+          CLE_SIGNATURE: ${{ secrets.CLE_SIGNATURE }}
+        run: |
+          [ -n "$CLE_SIGNATURE" ] || { echo "::error::Le secret CLE_SIGNATURE manque dans l'environnement « publication »."; exit 1; }
+          cle=$(scripts/annonce.sh cle)
+          echo "Clé publique de ce dépôt : $cle" | tee -a "$GITHUB_STEP_SUMMARY"
+          if ! grep -qx "$cle" crates/engine/assets/cles-publiques.txt; then
+            echo "::error::Elle n'est pas dans crates/engine/assets/cles-publiques.txt : aucun Vifdesk ne croirait cette publication."
+            exit 1
+          fi
+      - name: Publication
+        env:
+          CLE_SIGNATURE: ${{ secrets.CLE_SIGNATURE }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          n=$(ls versions | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1)
+          exe=versions/$n/vifdesk.exe
+          case $n in *.*.*) complet=$n ;; *) complet=$n.0 ;; esac
+          brouillon=$(gh release view "v$n" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [ "$brouillon" = false ]; then
+            echo "La version $n est déjà publiée."
+            exit
+          fi
+          # Reste d'une publication interrompue.
+          [ "$brouillon" = true ] && gh release delete "v$n" --yes
+          empreinte=$(sha256sum <"$exe" | cut -d' ' -f1)
+          grep -qE "^ +$n +$empreinte\$" versions/LISEZMOI.md || { echo "::error::L'empreinte de $exe n'est pas dans versions/LISEZMOI.md."; exit 1; }
+          # Le programme doit être celui qu'il dit être, et croire la clé qui le signe : sinon, il serait le dernier à se mettre à jour.
+          grep -qaF "$complet (" "$exe" || { echo "::error::$exe n'est pas la version $complet."; exit 1; }
+          cle=$(scripts/annonce.sh cle)
+          grep -qaF "$cle" "$exe" || { echo "::error::$exe ne connaît pas la clé de ce dépôt."; exit 1; }
+          mkdir publication
+          cp "$exe" publication/
+          scripts/annonce.sh "$exe" "$complet" >publication/version.txt
+          cat publication/version.txt
+          nouveautes=$(grep -F "[$n]($n)" versions/LISEZMOI.md | cut -d'|' -f5 | sed 's/^ *//; s/ *$//')
+          printf '%s.\n\nTélécharger `vifdesk.exe` et le lancer, sans installation. Empreinte SHA-256 : `%s`.\n\nLes Vifdesk déjà ouverts se mettent à jour seuls, à partir de la version 0.17.\n' \
+            "$nouveautes" "$empreinte" >notes.md
+          # Les fichiers d'abord, la publication ensuite : personne ne doit trouver une version incomplète.
+          gh release create "v$n" --draft --title "Vifdesk $n" --notes-file notes.md --target "$GITHUB_SHA" publication/vifdesk.exe publication/version.txt
+          gh release edit "v$n" --draft=false --latest
+          echo "Version $n publiée." >>"$GITHUB_STEP_SUMMARY"

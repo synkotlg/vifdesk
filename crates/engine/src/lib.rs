@@ -22,6 +22,7 @@ mod flow;
 mod rendezvous;
 mod sound;
 pub mod stun;
+pub mod update;
 
 pub use vifdesk_core as core;
 pub use vifdesk_platform as platform;

@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use vifdesk_engine::client::{self, Hint, Me, Event, RelayConfig, Session, Target, Via};
 use vifdesk_engine::config::Config;
 use vifdesk_engine::core::auth::{Credential, LoginError, Secret};
-use vifdesk_engine::core::proto::{ClientMsg, CursorShape, DisplayInfo, MouseButton, Purpose, Quality, Rights, Settings, Tool, ALL_DISPLAYS, PEN_COLOR};
+use vifdesk_engine::core::proto::{self, ClientMsg, CursorShape, DisplayInfo, MouseButton, Purpose, Quality, Rights, Settings, Tool};
+use vifdesk_engine::core::proto::{ALL_DISPLAYS, PEN_COLOR};
 use vifdesk_engine::platform::{self, keygrab};
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -352,8 +353,13 @@ impl Viewer {
                         LoginError::BadPassword => "Mot de passe refusé.".into(),
                         LoginError::Locked { secs } => format!("Trop d'essais. Réessayez dans {secs} s."),
                         LoginError::Busy => "Ce poste a déjà atteint son nombre maximal de sessions.".into(),
-                        LoginError::Version { host } => {
-                            format!("Versions incompatibles (poste distant : {host}). Mettez Vifdesk à jour des deux côtés.")
+                        LoginError::Version { host } if host < proto::VERSION => {
+                            "Le Vifdesk de ce poste est plus ancien que celui-ci. À partir de la version 0.17, il vient de s'en apercevoir et se \
+                             met à jour : réessayez dans une ou deux minutes. Sinon, il faut y copier la dernière version."
+                                .into()
+                        }
+                        LoginError::Version { .. } => {
+                            "Ce Vifdesk est plus ancien que celui de l'autre poste. Dans l'accueil : Réglages, puis « Vérifier maintenant ».".into()
                         }
                         LoginError::Other(e) => format!("{e:#}"),
                     };
@@ -940,7 +946,7 @@ impl View for Viewer {
     }
 
     /// Fenêtre réduite, rien n'est dessiné, mais les échanges de fichiers et la reconnexion continuent.
-    fn woken(&mut self) {
+    fn woken(&mut self, _: &Window) {
         self.drain();
     }
 

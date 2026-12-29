@@ -1,0 +1,2 @@
+# Clés publiques qui signent les versions de Vifdesk, une par ligne, en hexadécimal.
+# La clé privée correspondante n'existe que dans les secrets du dépôt GitHub : voir .github/workflows/publication.yml.

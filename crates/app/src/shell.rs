@@ -41,12 +41,18 @@ pub struct WindowSpec {
     pub local_only: bool,
     /// Ouverte dans la barre des tâches.
     pub minimized: bool,
+    /// Ouverte sans prendre le clavier à la fenêtre en cours.
+    pub discreet: bool,
 }
 
 pub trait View {
     fn start(&mut self, ctx: &egui::Context, waker: Waker);
     /// Après [`Waker::wake`], même fenêtre réduite, quand rien n'est dessiné.
-    fn woken(&mut self) {}
+    fn woken(&mut self, _win: &Window) {}
+    /// Vrai pour fermer la fenêtre, même réduite.
+    fn done(&self) -> bool {
+        false
+    }
     /// Événement brut. `true` : traité, l'interface ne le verra pas.
     fn event(&mut self, _ev: &WindowEvent, _win: &Window) -> bool {
         false
@@ -120,6 +126,7 @@ impl Gfx {
             .with_inner_size(LogicalSize::new(spec.size.0, spec.size.1))
             .with_min_inner_size(LogicalSize::new(spec.min.0, spec.min.1))
             .with_theme(Some(winit::window::Theme::Dark))
+            .with_active(!spec.discreet)
             .with_window_icon(Icon::from_rgba(icon_rgba(64), 64, 64).ok())
             .with_visible(false);
         let template = ConfigTemplateBuilder::new().with_depth_size(0).with_stencil_size(0).prefer_hardware_accelerated(None);
@@ -204,11 +211,14 @@ impl<V: View> ApplicationHandler<Ev> for Shell<V> {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, ev: Ev) {
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: Ev) {
         let Some(g) = &self.gfx else { return };
         match ev {
             Ev::Wake => {
-                self.view.woken();
+                self.view.woken(&g.win);
+                if self.view.done() {
+                    return el.exit();
+                }
                 g.win.request_redraw();
             }
             Ev::RepaintAfter(d) if d.is_zero() => g.win.request_redraw(),
@@ -256,6 +266,9 @@ impl<V: View> ApplicationHandler<Ev> for Shell<V> {
                     log::warn!("affichage : {e}");
                 }
                 view.after(&g.win, el);
+                if view.done() {
+                    el.exit();
+                }
                 return;
             }
             WindowEvent::Resized(_) => {

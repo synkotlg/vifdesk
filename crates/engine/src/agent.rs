@@ -15,11 +15,23 @@ use vifdesk_core::proto::Rights;
 const GRACE: Duration = Duration::from_secs(3);
 /// Une fois la session Windows ouverte, temps laissé à son Vifdesk pour prendre la suite quand plus aucun invité n'est là.
 const FAREWELL: Duration = Duration::from_secs(60);
+/// Quand aucun Vifdesk de la session ne s'en charge, l'agent fait chercher les nouvelles versions : d'abord peu après son
+/// lancement, puis à cet intervalle.
+const FIRST_LOOK: Duration = Duration::from_secs(3 * 60);
+const LOOK: Duration = Duration::from_secs(12 * 3600);
+
+/// Ce que l'agent demande au service.
+pub trait Service: Send + Sync {
+    /// Ctrl+Alt+Suppr.
+    fn attention(&self);
+    /// Chercher une nouvelle version et l'installer.
+    fn update(&self);
+}
 
 pub struct Keeper {
     dir: PathBuf,
     rt: tokio::runtime::Runtime,
-    keys: Box<dyn Fn() + Send + Sync>,
+    service: Box<dyn Service>,
     state: Mutex<State>,
     guests: Arc<Mutex<BTreeSet<u32>>>,
 }
@@ -31,18 +43,36 @@ struct State {
     since: Instant,
     settings: Vec<u8>,
     host: Option<Host>,
+    /// Attente avant la prochaine recherche d'une nouvelle version.
+    look: Duration,
+    looked: Instant,
 }
 
 impl Keeper {
-    /// `dir` : ses réglages. `keys` : fait simuler Ctrl+Alt+Suppr par le service.
-    pub fn new(dir: PathBuf, keys: impl Fn() + Send + Sync + 'static) -> Result<Self> {
-        let state = State { shared: false, since: Instant::now(), settings: Vec::new(), host: None };
-        Ok(Self { dir, rt: crate::runtime()?, keys: Box::new(keys), state: Mutex::new(state), guests: Arc::default() })
+    /// `dir` : ses réglages.
+    pub fn new(dir: PathBuf, service: impl Service + 'static) -> Result<Self> {
+        let now = Instant::now();
+        let state = State { shared: false, since: now, settings: Vec::new(), host: None, look: FIRST_LOOK, looked: now };
+        Ok(Self { dir, rt: crate::runtime()?, service: Box::new(service), state: Mutex::new(state), guests: Arc::default() })
+    }
+
+    /// Le Vifdesk de la session s'occupe des mises à jour quand il est ouvert, l'agent sinon.
+    fn look(&self, s: &mut State) {
+        if s.shared || s.looked.elapsed() < s.look || s.host.is_some() && !self.guests.lock().unwrap().is_empty() {
+            return;
+        }
+        (s.look, s.looked) = (LOOK, Instant::now());
+        // Sans réglages reçus, ceux d'origine : mises à jour automatiques.
+        let known = self.dir.join("config.json").exists();
+        if !known || Config::load_from(&self.dir).is_ok_and(|c| !c.no_update) {
+            self.service.update();
+        }
     }
 
     /// À appeler régulièrement. `occupied` : quelqu'un a ouvert une session Windows.
     pub fn tick(&self, occupied: bool) {
         let mut s = self.state.lock().unwrap();
+        self.look(&mut s);
         if s.shared {
             return;
         }
@@ -124,20 +154,64 @@ impl Duty for Keeper {
     }
 
     fn attention(&self) {
-        (self.keys)();
+        self.service.attention();
+    }
+
+    fn update(&self) {
+        self.service.update();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct Updates(Arc<AtomicUsize>);
+
+    impl Service for Updates {
+        fn attention(&self) {}
+        fn update(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn l_agent_cherche_les_versions_quand_personne_ne_le_fait() {
+        let tmp = std::env::temp_dir().join(format!("vifdesk-agent-maj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let asked = Updates::default();
+        let k = Keeper::new(tmp.join("agent"), asked.clone()).unwrap();
+        let later = |by| k.state.lock().unwrap().looked -= by;
+        let count = || {
+            k.tick(true);
+            asked.0.load(Ordering::Relaxed)
+        };
+        assert_eq!(count(), 0, "pas dès le lancement");
+        later(FIRST_LOOK);
+        assert_eq!((count(), count()), (1, 1));
+        later(LOOK);
+        let mut cfg = Config::load_from(&tmp.join("poste")).unwrap();
+        k.shared(Some(&cfg.settings().unwrap()));
+        assert_eq!(count(), 1, "le Vifdesk de la session s'en charge");
+        k.shared(None);
+        assert_eq!(count(), 2);
+        cfg.no_update = true;
+        k.shared(Some(&cfg.settings().unwrap()));
+        k.shared(None);
+        later(LOOK);
+        assert_eq!(count(), 2, "la personne n'en veut pas");
+        drop(k);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 
     /// L'agent ne partage que devant un écran de connexion, et rend le port avant de répondre.
     #[test]
     fn l_agent_ne_prend_que_la_place_vide() {
         let tmp = std::env::temp_dir().join(format!("vifdesk-agent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let k = Keeper::new(tmp.join("agent"), || {}).unwrap();
+        let k = Keeper::new(tmp.join("agent"), Updates::default()).unwrap();
         let rest = |k: &Keeper, by| k.state.lock().unwrap().since -= by;
         rest(&k, GRACE);
         k.tick(false);

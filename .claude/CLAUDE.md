@@ -24,6 +24,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
   `sound.rs` : écoute de ce que joue le poste et lecture (WASAPI, PulseAudio). `guard.rs` : fenêtre qui ignore l'invité.
   `windows/http.rs` : téléchargement par WinHTTP, pour les mises à jour.
+  `windows/setup.rs` : installation ordinaire (dossier de la personne, raccourcis, démarrage, fiche des applications installées).
   `agent.rs` et `windows/service.rs` : accès complet (écran de connexion, UAC, Ctrl+Alt+Suppr), service et agent.
   `files.rs` : dossier de réception, choix de fichiers, espace libre. `clipboard.rs` : texte, fichiers ou image copiés.
   `together.rs` : tous les écrans en une seule image, un thread de capture par écran.
@@ -42,6 +43,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
   `transfers.rs` : cartes des échanges de fichiers dans la visionneuse. `rights.rs` : boutons d'autorisation. `full.rs` : accès complet.
+  `setup.rs` : menu d'installation et désinstallation. `shell.rs` : fenêtre, barre de titre et bords, communs à toutes.
   `update.rs` : quand chercher et installer une nouvelle version, et passage de l'ancienne à la nouvelle.
   `theme.rs` : couleurs, polices, icônes et composants. `home.rs` et `viewer.rs` n'utilisent que ces composants,
   sans couleur ni taille de bouton en dur.
@@ -110,6 +112,12 @@ pour mesurer ce qu'il apporte.
   Windows en thème clair (invisible sous Linux).
 - Icônes : seulement celles du module `icon` de `theme.rs`. Un caractère absent des polices réduites s'affiche en carré
   vide ; le test `caracteres_presents` les vérifie. Toute icône sans nom à côté doit avoir une bulle d'aide.
+- Barre de titre et bords dessinés par nous (`shell.rs`) : `WindowSpec` donne la taille du contenu, sans la barre. Une image se place
+  avec `shell::room`, une zone ancrée en haut se décale de `shell::top`, un panneau modal passe par `theme::modal`. Une fenêtre sans
+  cadre n'a pas de zone d'étirement : `edge` s'en charge, et l'image laisse ce bord libre. Garder les styles de winit : ce sont eux
+  qui donnent le rangement contre les bords, les animations et l'ombre sous Windows.
+- L'invité peut utiliser la barre de titre d'une fenêtre protégée (`guard::set_bar`, `guard::protect`), pour qu'elle ne le gêne pas :
+  ne jamais y mettre un réglage ou un bouton qui engage l'hôte.
 - Pas d'animation continue dans l'interface : elle redessinerait la fenêtre au repos (0 % de processeur attendu).
 - Internet : une seule voie, sans rien régler sur la box. L'ancienne option qui ouvrait un port (UPnP) a été retirée à la demande de
   l'utilisateur : ne pas la remettre. « Prêt » engage : seulement sur preuve (`Listing`), jamais « fermé » sur un simple silence.
@@ -135,6 +143,9 @@ pour mesurer ce qu'il apporte.
 - Zones défilantes : `theme::scroll(NOM)`, un nom différent pour chacune. Deux zones de même place dans deux colonnes ont sinon le même
   état, et la fenêtre se redessine sans fin (mesuré sans carte graphique : 2,7 cœurs, souris posée dessus). Même effet avec la barre
   d'egui 0.38 quand le contenu dépasse. Mesurer le repos avec la souris posée sur la fenêtre, pas seulement dehors.
+- Installation : un seul programme, qui se copie lui-même. `setup::moved` cède la place au programme installé, sauf si celui-ci est plus
+  ancien. Le menu ne s'ouvre qu'au lancement sans argument : ni après une mise à jour (`suite`), ni au démarrage (`reduit`). Un
+  programme qui tourne ne se supprime pas : il est déplacé dans le dossier temporaire. `Config::erase` ne retire que nos fichiers.
 - Deux Vifdesk ouverts (changement de version) : un seul partage. L'autre attend le verrou `host.lock` et prend le
   relais (`Home::wait_turn`), sinon il montrerait une adresse où plus personne ne répond.
 - Autorisations (`Rights`) : appliquées par l'hôte seul, par `Permit::now()`. Le client ne fait que griser ses outils. Toute

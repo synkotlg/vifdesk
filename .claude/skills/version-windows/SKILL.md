@@ -36,8 +36,8 @@ Puis, sur GitHub : Settings, Environments, publication, « Add environment secre
 
 ## Vérification
 
-`.github/workflows/windows.yml` compile une fois sur Windows (poste `compile`), puis quatre postes travaillent en parallèle :
-`tests`, `bureau`, `acces`, `maj` et `son`. Une version se livre quand tous sont verts.
+`.github/workflows/windows.yml` compile une fois sur Windows (poste `compile`), puis les autres travaillent en parallèle :
+`tests`, `bureau`, `acces`, `maj`, `installation` et `son`. Une version se livre quand tous sont verts.
 
 Poste `bureau` : `scripts/verif-windows.ps1` fait cliquer et taper un
 client dans une fenêtre témoin, en capture DXGI puis GDI, et compare l'image reçue à une capture
@@ -55,6 +55,10 @@ passage précédent (`actions/download-artifact` avec `run-id`, `github-token` e
 Poste `maj` : `scripts/verif-maj.ps1` publie sur un serveur local des versions signées par une clé d'essai, et vérifie que le programme
 se remplace pendant qu'il tourne, attend le départ d'un invité, refuse une annonce mal signée, et que le service revient en arrière
 devant une version qui ne démarre pas. Preuves dans `preuves-maj`.
+
+Poste `installation` : `scripts/verif-installation.ps1` clique dans le menu d'installation, contrôle les raccourcis, le registre et le
+service, essaie la barre de titre (agrandir, glisser, étirer, fermer), puis désinstalle et cherche ce qui resterait. Les clics visent
+des positions fixes : à recaler quand la fenêtre change. Images dans `preuves-installation`.
 
 Le poste `son` du même workflow installe une carte son virtuelle, puis `scripts/verif-son.ps1` joue un la et l'écoute. Il est à
 part et sans accès au dépôt, car ce pilote vient d'un tiers. S'il échoue à l'installation, c'est souvent le site du pilote.

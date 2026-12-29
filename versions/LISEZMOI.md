@@ -1,6 +1,6 @@
 # Versions de Vifdesk pour Windows
 
-Chaque dossier contient un `vifdesk.exe` prêt à lancer, sans installation. La plus récente est en bas.
+Chaque dossier contient un `vifdesk.exe` prêt à lancer. À partir de la 0.18, il propose de s'installer ; les autres s'ouvrent directement. La plus récente est en bas.
 Pour en récupérer une sur GitHub : ouvrir son dossier, cliquer sur `vifdesk.exe`, puis sur le bouton de téléchargement.
 
 Les deux PC doivent avoir des versions du même groupe, sinon ils refusent de se connecter.

@@ -31,8 +31,9 @@ Outils : `xvfb openbox xterm xdotool xclip imagemagick`.
    `xdotool`, contrôlé par `import -window root vue.png`. À regarder après un changement visuel : accueil vide, avec
    postes récents, inscription en cours, prêt pour Internet, code d'invitation affiché, session en cours, réglages ; visionneuse à 1280 et 620 points de
    large, mot de passe refusé, crayon, gomme, message de priorité avec et sans les mesures. `WINIT_X11_SCALE_FACTOR=2`
-   simule un écran à 200 %. Sous openbox, `xdotool getwindowgeometry` donne une position décalée du cadre : utiliser
-   `xdotool mousemove --window ID X Y`.
+   simule un écran à 200 %. Barre de titre et bords, sous openbox : glisser, double clic, étirer par un côté et un coin, agrandir,
+   fermer avec les réglages ouverts. Image distante : comparer `xdotool getmouselocation` des deux côtés, coins compris. Le menu
+   d'installation n'existe que sous Windows : pour le voir ici, compiler une copie dont `setup::place` répond `Nowhere` ou `Mine`.
 6. Priorité à la personne sur place : `xdotool` passe par XTEST, comme l'hôte, et ne compte donc pas comme une
    personne. Lancer l'hôte dans `Xephyr :12` affiché sur `:11` ; `DISPLAY=:11 xdotool` y agit alors comme une vraie
    souris. Dessin : actions `pen X Y X Y`, `erase X Y X Y` et `clear` de `sonde`, puis `shot`.

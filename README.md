@@ -8,7 +8,8 @@ Les deux ne sont pas compatibles entre eux.
 
 ## Prise en main
 
-1. Lancer `vifdesk` sur les deux ordinateurs.
+1. Lancer `vifdesk` sur les deux ordinateurs. Sous Windows, il propose de s'installer (voir [Installation](#installation-sous-windows)) :
+   « Utiliser sans installer » marche aussi.
 2. Sur celui à contrôler, lire l'identifiant à 9 chiffres et le mot de passe.
 3. Sur l'autre, saisir l'identifiant puis le mot de passe.
 
@@ -38,7 +39,7 @@ la main, et la retrouve 3 secondes après son dernier geste. Un message le lui i
 **Choisir ce que l'autre peut faire** : pendant une connexion, l'accueil du poste contrôlé montre un bouton par
 autorisation : Écran, Souris, Clavier, Dessin, Presse-papiers, Fichiers, Son. Un clic la retire ou la rend, tout de suite, même en
 plein envoi. « Réglages » dit lesquelles donner au début de chaque connexion. Seule la personne devant ce poste peut
-s'en servir : la fenêtre d'accueil ignore les clics et les touches de celui qui contrôle.
+s'en servir : la fenêtre d'accueil ignore les clics et les touches de celui qui contrôle, sauf sur sa barre de titre.
 
 **Le son** du poste contrôlé s'entend sur l'autre. Le haut-parleur de la barre d'outils le coupe chez soi.
 
@@ -70,6 +71,28 @@ entre-temps, il reprend aussi quand on renvoie les mêmes fichiers dans les 7 jo
 Un fichier placé ailleurs ou renommé est un nouveau programme pour le pare-feu Windows, qui redemande l'autorisation.
 
 Les deux postes doivent avoir des versions du même groupe (voir [versions](versions/LISEZMOI.md)) ; sinon, un message le signale.
+
+## Installation, sous Windows
+
+Il n'y a qu'un fichier, `vifdesk.exe` : c'est aussi son installeur. Ouvert pour la première fois, il propose :
+
+- **Icône sur le bureau** ; il est de toute façon dans le menu Démarrer ;
+- **Ouvrir au démarrage de Windows**, réduit dans la barre des tâches ;
+- **Mises à jour automatiques** ;
+- **Accès par Internet** ;
+- **Accès complet** : installe Vifdesk dans les dossiers du système, avec un service (voir [plus bas](#accès-complet-sous-windows)).
+
+Sans « Accès complet », il s'installe dans `%LOCALAPPDATA%\Programs\Vifdesk`, pour la personne qui l'installe, et Windows ne demande
+aucun droit d'administrateur. Le fichier téléchargé peut ensuite être supprimé.
+
+« Utiliser sans installer » ouvre Vifdesk tel quel et ne repose plus la question ; les Réglages permettent de l'installer plus tard,
+et de changer l'icône et le démarrage une fois installé.
+
+Pour le retirer : « Désinstaller » dans ses Réglages, ou « Applications installées » dans ceux de Windows. Les réglages de Vifdesk sont
+gardés, sauf si on demande de les effacer. En ligne de commande :
+
+    vifdesk installer oui bureau demarrage     au choix : bureau, demarrage, sans-maj, sans-internet, complet
+    vifdesk desinstaller oui                   ajouter « tout » pour effacer aussi les réglages
 
 ## Mises à jour
 
@@ -132,8 +155,8 @@ Ouvrir les ports UDP 47120 et 47200 à 47299, puis indiquer l'adresse et la clé
 ### Accès complet, sous Windows
 
 Windows cache aux programmes ordinaires l'écran de connexion, les demandes d'autorisation (UAC), et ignore leurs clics dans les
-fenêtres d'administrateur. « Accès complet », dans les Réglages du poste à contrôler, lève ces trois limites et ajoute un bouton
-`Ctrl+Alt+Suppr` à la barre d'outils de l'autre poste. Windows demande une confirmation, puis Vifdesk :
+fenêtres d'administrateur. « Accès complet », à l'installation ou dans les Réglages du poste à contrôler, lève ces trois limites
+et ajoute un bouton `Ctrl+Alt+Suppr` à la barre d'outils de l'autre poste. Windows demande une confirmation, puis Vifdesk :
 
 - se copie dans `C:\Program Files\Vifdesk`, avec un raccourci dans le menu Démarrer et une règle dans le pare-feu ;
 - installe un service, qui démarre avec Windows ;
@@ -143,8 +166,9 @@ Avec un mot de passe permanent, le poste peut alors être rejoint dès son déma
 voit l'écran de connexion et peut s'y connecter. Les fichiers, le presse-papiers, le dessin et le son n'y sont pas disponibles ; ils
 le deviennent quand le Vifdesk de la session prend la suite, ce que l'autre poste suit de lui-même.
 
-« Retirer », au même endroit, enlève tout. Le service se met lui aussi à jour seul, même devant un écran de connexion où personne n'a
-ouvert de session, et revient à la version d'avant si la nouvelle ne démarre pas.
+« Retirer », au même endroit, enlève le service et ce qui est dans `Program Files` ; Vifdesk reste installé pour la personne. Le
+service se met lui aussi à jour seul, même devant un écran de connexion où personne n'a ouvert de session, et revient à la version
+d'avant si la nouvelle ne démarre pas.
 
 ## Pourquoi c'est rapide
 

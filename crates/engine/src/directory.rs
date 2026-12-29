@@ -851,6 +851,8 @@ mod tests {
 
     #[tokio::test]
     async fn l_hote_entend_l_invite() {
+        // Avec `RUST_LOG=vifdesk_engine=debug`, un échec montre le journal des recherches.
+        let _ = env_logger::builder().is_test(true).try_init();
         let id = DeskId::random();
         let (where_, seen) = watch::channel(Some(at("82.65.1.2:41000")));
         let (calls, listed) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
@@ -885,13 +887,15 @@ mod tests {
         // L'adresse de l'hôte change : la fiche suit.
         where_.send(Some(at("82.65.1.3:41000"))).unwrap();
         let l = listed.clone();
-        until("réinscrit", Box::new(move || l.lock().unwrap().len() == 2)).await;
+        until("réinscrit", Box::new(move || l.lock().unwrap().iter().filter(|l| **l == Listing::Listed).count() == 2)).await;
         // Un invité finit par la trouver, même si l'ancienne lui est donnée d'abord.
         let (found, mut hosts) = watch::channel(Vec::new());
         let new = hosts.wait_for(|h| *h == [at("82.65.1.3:41000")]);
         tokio::select! {
             r = look(&key, id, None, &found) => panic!("{r:?}"),
-            r = tokio::time::timeout(Duration::from_secs(40), new) => { r.expect("nouvelle adresse").unwrap(); }
+            r = tokio::time::timeout(Duration::from_secs(40), new) => {
+                assert!(r.is_ok(), "nouvelle adresse : lu {:?}, annonces {:?}", found.borrow(), listed.lock().unwrap());
+            }
         }
         host.abort();
     }

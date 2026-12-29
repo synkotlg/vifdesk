@@ -72,6 +72,8 @@ jobs:
           $rate = $false
           foreach ($t in Get-ChildItem tests/*.exe) { & $t; if ($LASTEXITCODE) { $rate = $true } }
           if ($rate) { throw "un test a échoué" }
+        env:
+          RUST_LOG: vifdesk_engine=debug
 
   bureau:
     needs: compile

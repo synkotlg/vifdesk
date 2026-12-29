@@ -100,8 +100,8 @@ d'entreprise ou d'école peut toutefois bloquer cet annuaire. Pour connaître sa
 serveurs publics (STUN de Cloudflare et de Google), qui ne voient que cette adresse.
 
 **Connexions qui changent de port à chaque correspondant** (4G, 5G, certaines entreprises) : Vifdesk cherche le bon port, sans
-serveur. Cela marche quand un seul des deux postes est dans ce cas, et demande quelques secondes de plus, parfois davantage. Essayé
-sur un Internet simulé, pas encore avec un vrai opérateur. Quand les deux y sont, aucune liaison directe n'est possible : Vifdesk le
+serveur. Cela marche quand un seul des deux postes est dans ce cas, avec la version 0.17 ou plus récente sur les deux, et demande
+quelques secondes de plus, parfois davantage. Essayé sur un Internet simulé, pas encore avec un vrai opérateur. Quand les deux y sont, aucune liaison directe n'est possible : Vifdesk le
 dit, et il faut alors un des moyens de la fin de cette partie.
 
 **Code d'invitation**, si l'annuaire est bloqué : le bouton « Code d'invitation » de l'accueil en donne un.

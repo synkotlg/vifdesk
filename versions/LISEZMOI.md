@@ -25,6 +25,7 @@ Les deux PC doivent avoir des versions du même groupe, sinon ils refusent de se
 | [0.16](0.16) | 29/12/2026 | F | Vidéo par la carte graphique si elle fait ses preuves, nouvelle adresse Internet de l'hôte retrouvée | `f2d3aeb` |
 | [0.17](0.17) | 29/12/2026 | F | Mises à jour automatiques, accès par Internet sans rien régler sur la box, un des deux PC peut être en 4G (0.17 sur les deux) | `9e6cb07` |
 | [0.18](0.18) | 29/12/2026 | F | Connexion par Internet à travers plus de box (0.18 sur les deux), menu d'installation, nouvelle barre de fenêtre, copier-coller plus sûr | `19a3d71` |
+| [0.19](0.19) | 29/12/2026 | F | Connexions suivantes par Internet : plus de blocage après un essai abandonné ou en changeant de sens (0.19 sur les deux) | `069f83f` |
 
 Tous ces programmes ont été compilés et essayés par la vérification automatique sous Windows. Empreintes SHA-256 :
 
@@ -46,3 +47,4 @@ Tous ces programmes ont été compilés et essayés par la vérification automat
     0.16  1c28b6a563fb0f83f4cae609ba7e05dd1e575cf0d6ca3ab58b68c9363e9a43ac
     0.17  3cc42c2f97ff4e187c1072fc9a45594ab2397174b861674f622f177791219d80
     0.18  9ba5360406dc971d3f1ad4ed0383e2ac5c3825bf724a377512dea2ceb4acf730
+    0.19  2c3f74fb82c7d43af416bbf25c716d2633b696ac0dc7b4ea38ad682a4ab6354d

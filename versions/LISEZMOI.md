@@ -23,6 +23,7 @@ Les deux PC doivent avoir des versions du même groupe, sinon ils refusent de se
 | [0.14](0.14) | 28/12/2026 | E | « Accès complet » : écran de connexion Windows, demandes d'autorisation, Ctrl+Alt+Suppr | `ab099fb` |
 | [0.15](0.15) | 29/12/2026 | F | Tous les écrans ensemble, images dans le presse-papiers, noms des postes, allumage à distance | `88b071a` |
 | [0.16](0.16) | 29/12/2026 | F | Vidéo par la carte graphique si elle fait ses preuves, nouvelle adresse Internet de l'hôte retrouvée | `f2d3aeb` |
+| [0.17](0.17) | 29/12/2026 | F | Mises à jour automatiques, accès par Internet sans rien régler sur la box, un des deux PC peut être en 4G (0.17 sur les deux) | `9e6cb07` |
 
 Tous ces programmes ont été compilés et essayés par la vérification automatique sous Windows. Empreintes SHA-256 :
 
@@ -42,3 +43,4 @@ Tous ces programmes ont été compilés et essayés par la vérification automat
     0.14  137c4db76ad5d98ac6fdd395ace5b4ab1c43fe4e61fd7d2ee120bee7381b4a9e
     0.15  7e8ce958112ea91f4bf832fec93de69809428d5187575a1839feff3df23de512
     0.16  1c28b6a563fb0f83f4cae609ba7e05dd1e575cf0d6ca3ab58b68c9363e9a43ac
+    0.17  3cc42c2f97ff4e187c1072fc9a45594ab2397174b861674f622f177791219d80

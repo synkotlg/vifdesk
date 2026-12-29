@@ -34,9 +34,10 @@ const ENTRIES: [&str; 4] =
     ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881", "dht.libtorrent.org:25401"];
 /// Une fiche est gardée par les machines les plus proches de sa clé.
 const NEAR: usize = 8;
-/// Déposée plus largement qu'elle n'est cherchée : hôte et invité n'aboutissent pas exactement aux mêmes machines.
+/// Cherchée et déposée plus largement : hôte et invité n'aboutissent pas exactement aux mêmes machines. Une recherche qui se
+/// contente des `NEAR` premières s'arrête parfois dans un coin d'où rien ne montre les plus proches.
 const COPIES: usize = 16;
-const PARALLEL: usize = 8;
+const PARALLEL: usize = 16;
 /// Une machine lente laisse sa place à une autre, puis n'est plus attendue pour conclure, puis est abandonnée.
 /// Plus de la moitié des machines annoncées par le vrai réseau ne répondent plus.
 const SLOW: Duration = Duration::from_millis(300);
@@ -45,6 +46,9 @@ const DEAD: Duration = Duration::from_millis(1500);
 const SEARCH: Duration = Duration::from_secs(10);
 /// Élargissements d'une recherche qui tombe dans une impasse.
 const DETOURS: u32 = 5;
+/// Questions par élargissement, au moins : au départ, une seule machine a répondu, et toutes celles d'une même réponse peuvent
+/// être muettes.
+const ASKS: usize = 4;
 const MAX_PEERS: usize = 400;
 const MAX_ADDRS: usize = 2;
 const KEPT: usize = 40;
@@ -398,12 +402,12 @@ impl Net {
             let now = Instant::now();
             peers.sort_by_key(|p| distance(&p.id));
             peers.truncate(MAX_PEERS);
-            // Tout ce qui est plus proche que les `NEAR` meilleurs gardiens doit avoir été essayé, sans que les machines
+            // Tout ce qui est plus proche que les `COPIES` meilleurs gardiens doit avoir été essayé, sans que les machines
             // muettes prennent leur place : hôte et invité doivent aboutir aux mêmes gardiens.
             let mut held = 0;
             let full = |p: &Peer| {
                 held += p.keeps() as usize;
-                held == NEAR
+                held == COPIES
             };
             let end = peers.iter().position(full).unwrap_or(peers.len());
             let since = |p: &Peer, d| matches!(p.state, State::Asked(at) if now - at < d);
@@ -421,8 +425,9 @@ impl Net {
                 if now >= aside_until {
                     detours += 1;
                     aside_until = now + PATIENCE;
-                    for p in peers.iter().filter(|p| p.state == State::Answered).take(PARALLEL) {
-                        aside.push((p.at, self.get(p.at, &rand::random()).await));
+                    let from: Vec<_> = peers.iter().filter(|p| p.state == State::Answered).take(PARALLEL / 2).map(|p| p.at).collect();
+                    for at in from.iter().cycle().take(from.len().max(ASKS)) {
+                        aside.push((*at, self.get(*at, &rand::random()).await));
                     }
                 }
             }

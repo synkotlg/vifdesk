@@ -58,7 +58,8 @@ function Voir($nom) {
     $l = $m.LockBits([Drawing.Rectangle]::new(0, 0, $m.Width, $m.Height), 'WriteOnly', 'Format32bppArgb')
     [Runtime.InteropServices.Marshal]::Copy($points, 0, $l.Scan0, $points.Length)
     $m.UnlockBits($l); $m.Save("$out/$nom.png"); $m.Dispose()
-    Verifier ([Vue]::Couleurs -gt 20) "image $nom : $([Vue]::Couleurs) couleurs"
+    # Windows affiche parfois l'horloge avant son fond d'écran : du blanc adouci sur du noir, 17 couleurs. Une image vide en a moins de 10.
+    Verifier ([Vue]::Couleurs -gt 10) "image $nom : $([Vue]::Couleurs) couleurs"
 }
 # Un rideau se lève à la première touche ; l'espace est ensuite effacé, au cas où le mot de passe était déjà demandé.
 function Visible {
@@ -126,7 +127,7 @@ Verifier (Visible) "écran lisible par un programme ordinaire avant"
 [void][Vue]::LockWorkStation()
 Start-Sleep 4
 Verifier (-not (Visible)) "écran caché aux programmes ordinaires une fois verrouillé"
-Client 'verrou' @('wait 2000', "shot $tmp/verrou.ppm", 'attention', 'wait 3000', "shot $tmp/attention.ppm", 'key 39', 'wait 1500', 'key E',
+Client 'verrou' @('wait 5000', "shot $tmp/verrou.ppm", 'attention', 'wait 3000', "shot $tmp/attention.ppm", 'key 39', 'wait 1500', 'key E',
     "shot $tmp/saisie.ppm", "type $secret", 'wait 500', "shot $tmp/tape.ppm", 'key 1C', 'wait 6000', "shot $tmp/rouvert.ppm")
 foreach ($n in 'verrou', 'attention', 'saisie', 'tape', 'rouvert') { Voir $n }
 if (Test-Path "$tmp/rouvert.ppm") {

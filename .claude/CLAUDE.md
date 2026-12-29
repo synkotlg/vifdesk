@@ -141,7 +141,8 @@ pour mesurer ce qu'il apporte.
   appels se perdaient sur le réseau simulé, parfois tous ceux d'un même invité. « Prêt » seulement après relecture par le chemin
   d'un invité (`Net::post`).
   Les machines retenues et l'entrée du réseau mènent parfois à deux endroits : `Net::post` dépose par les deux, sinon l'ancienne
-  adresse restait là où arrive un invité. Mesurer ces défauts sur un cœur surchargé, ils sont rares ailleurs.
+  adresse restait là où arrive un invité. Une recherche va jusqu'aux 16 plus proches (`COPIES`) : à 8, elle s'arrêtait au mauvais
+  endroit 22 fois sur 520, contre aucune à 16 ; poser 16 questions à la fois (`PARALLEL`) garde la même durée (2,6 s). Mesurer ces défauts sur un cœur surchargé, ils sont rares ailleurs.
   Une ancienne fiche survit chez certaines machines après un changement d'adresse : `look` repart donc d'un autre chemin à chaque
   recherche et ne garde que la plus récente.
   Le vrai réseau est injoignable depuis un conteneur : l'essayer par le workflow `annuaire.yml` (deux machines).

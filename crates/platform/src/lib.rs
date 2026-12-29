@@ -175,6 +175,14 @@ pub fn video_cards() -> Option<Arc<dyn Cards>> {
     None
 }
 
+/// Lance un programme de console sans ouvrir de fenêtre noire.
+pub fn no_window(c: &mut std::process::Command) {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(c, windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    #[cfg(not(windows))]
+    let _ = c;
+}
+
 /// Capture d'un écran. À créer et utiliser depuis un seul thread.
 pub trait Capture {
     /// Attend une modification au plus `timeout`, puis appelle `f` avec l'image. Renvoie `false` si

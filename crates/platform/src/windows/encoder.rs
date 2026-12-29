@@ -136,10 +136,10 @@ fn name(a: &IMFActivate) -> String {
 pub struct Gpus;
 
 impl Cards for Gpus {
-    fn count(&self) -> usize {
+    fn count(&self) -> Result<usize> {
         // Sur un thread à part : celui de l'appelant garde son réglage COM.
-        let count = || com().and_then(|()| Api::get()?.list()).inspect_err(|e| log::info!("encodeurs vidéo : {e:#}")).map_or(0, |l| l.len());
-        std::thread::spawn(count).join().unwrap_or(0)
+        let count = || com().and_then(|()| Ok(Api::get()?.list()?.len()));
+        std::thread::spawn(count).join().map_err(|_| anyhow!("recherche des cartes interrompue"))?
     }
 
     fn slack(&self) -> f32 {

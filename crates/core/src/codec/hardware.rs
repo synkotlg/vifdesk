@@ -22,7 +22,8 @@ pub trait Hardware: Send + Sync {
 
 /// Encodeurs du poste : un portable a souvent deux cartes.
 pub trait Cards: Send + Sync {
-    fn count(&self) -> usize;
+    /// Nombre d'encodeurs, ou pourquoi il ne faut pas s'en servir.
+    fn count(&self) -> Result<usize>;
     /// Retard accepté sur le processeur, en ms : la réactivité passe avant la sobriété.
     fn slack(&self) -> f32 {
         3.0
@@ -135,7 +136,7 @@ fn start(cards: Arc<dyn Cards>, best: Option<usize>, rect: Rect, kbps: u32, half
 
 /// Essaie `best`, ou toutes les cartes, et garde la plus rapide.
 fn contest(cards: &dyn Cards, best: Option<usize>, rect: Rect, kbps: u32, half: bool) -> Tried {
-    let all = 0..cards.count();
+    let all = 0..cards.count()?;
     ensure!(!all.is_empty(), "aucune carte de ce poste n'encode en H.264");
     let mut won: Option<(VideoEncoder, usize, f32)> = None;
     let mut faults = Vec::new();
@@ -176,9 +177,9 @@ fn trial(cards: &dyn Cards, n: usize, rect: Rect, kbps: u32, half: bool) -> Resu
 }
 
 /// Essai de chaque encodeur sur une image de `w` x `h` : son temps par image en ms, ou ce qui ne va pas.
-pub fn survey(cards: &dyn Cards, w: usize, h: usize, kbps: u32) -> Vec<Result<(String, f32)>> {
+pub fn survey(cards: &dyn Cards, w: usize, h: usize, kbps: u32) -> Result<Vec<Result<(String, f32)>>> {
     let run = |n| trial(cards, n, Rect::new(0, 0, w, h), kbps, false).map(|(enc, ms)| (enc.name().to_owned(), ms));
-    (0..cards.count()).map(run).collect()
+    Ok((0..cards.count()?).map(run).collect())
 }
 
 /// Image d'essai NV12 : un dégradé qui se déplace, facile à coder et facile à reconnaître.
@@ -265,8 +266,8 @@ mod tests {
     struct Shelf(Vec<Flaw>, AtomicUsize);
 
     impl Cards for Shelf {
-        fn count(&self) -> usize {
-            self.0.len()
+        fn count(&self) -> Result<usize> {
+            Ok(self.0.len())
         }
         fn open(&self, n: usize, w: usize, h: usize, bps: u32) -> Result<Box<dyn Hardware>> {
             self.1.fetch_add(1, Ordering::Relaxed);

@@ -1,6 +1,7 @@
 //! Sessions de contrôle à distance : côté hôte, côté client, et mise en relation.
 
 pub mod agent;
+pub mod card;
 pub mod client;
 pub mod config;
 pub mod door;

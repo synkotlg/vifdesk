@@ -37,6 +37,7 @@ Vifdesk : contrôle de poste à distance
   vifdesk service install    Windows, en administrateur : accès à l'écran de connexion et aux autorisations
   vifdesk service remove     retire cet accès
   vifdesk id                 affiche l'identifiant de ce poste
+  vifdesk carte              essaie l'encodage vidéo par la carte graphique
   vifdesk version            affiche la version de ce programme
   vifdesk licences           affiche les licences des polices, des icônes et du codec audio inclus";
 
@@ -140,6 +141,13 @@ fn run(args: &[&str]) -> Result<()> {
         ["internet"] => internet(),
         ["id"] => {
             println!("{}", Config::load()?.id);
+            Ok(())
+        }
+        ["carte"] => {
+            if let Err(e) = vifdesk_engine::card::trial(1920, 1080) {
+                println!("{e:#}");
+                std::process::exit(vifdesk_engine::card::NOTHING);
+            }
             Ok(())
         }
         ["version"] => {

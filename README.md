@@ -23,7 +23,8 @@ celui qu'on voit et contrôle ; « Tous » les montre ensemble, à leur place. L
 
 **Vidéo par la carte graphique**, sous Windows : quand l'autre poste regarde une vidéo depuis plus d'une seconde, Vifdesk essaie la
 carte graphique du poste contrôlé et lui confie l'encodage si elle suit. Les Réglages et « Copier le diagnostic » donnent les temps
-mesurés sur ce poste, et permettent de s'en passer.
+mesurés sur ce poste, et permettent de s'en passer. Le premier essai se fait dans un programme à part : un pilote défaillant ne coupe
+pas la session.
 
 **Copier et coller** passe d'un poste à l'autre dans les deux sens : textes, images et captures d'écran.
 

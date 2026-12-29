@@ -132,18 +132,13 @@ fn main() -> Result<()> {
             Ok(())
         }
         "carte" => {
-            use vifdesk_engine::core::codec::hardware::survey;
             let (w, h) = match &a[1..] {
                 [w, h] => (w.parse()?, h.parse()?),
                 _ => (1920, 1080),
             };
-            let cards = vifdesk_engine::platform::video_cards().context("rien de prévu sur ce système")?;
-            println!("{} encodeur(s) de carte graphique", cards.count());
-            for r in survey(&*cards, w, h, 8000) {
-                match r {
-                    Ok((name, ms)) => println!("{name} : {ms:.1} ms par image de {w}x{h}"),
-                    Err(e) => println!("refusé : {e:#}"),
-                }
+            if let Err(e) = vifdesk_engine::card::trial(w, h) {
+                println!("{e:#}");
+                std::process::exit(vifdesk_engine::card::NOTHING);
             }
             Ok(())
         }

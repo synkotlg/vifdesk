@@ -33,6 +33,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `files.rs` : envoi et réception de fichiers, reprise après coupure. `clip.rs` : surveillance du presse-papiers.
   `discovery.rs` : recherche d'un identifiant sur le réseau local, et rallumage d'un poste (`wake`).
   `sound.rs` : threads du son, d'un côté et de l'autre.
+  `card.rs` : vidéo par la carte graphique, dont le premier essai se fait dans un programme à part (`vifdesk carte`).
   `agent.rs` : partage l'écran de connexion quand personne n'a ouvert de session Windows, puis passe la main.
 - `crates/relay` : serveur `vifdesk-relay`.
 - `crates/app` : application `vifdesk` (accueil et visionneuse, egui sur OpenGL).
@@ -69,7 +70,8 @@ pour mesurer ce qu'il apporte.
   fidèle, pas plus de 3 ms de retard sur le processeur) ; un défaut en service rend la main au processeur pour 5 minutes. Garder une
   session par bande : un seul flux ferait passer le décodage de 4 à 12 ms en 1920x1080. Profil de base seulement : pour les autres,
   OpenH264 peut retenir une image au décodage. `mfplat.dll` se charge à la demande, car Windows « N » ne l'a pas.
-  `VIFDESK_ENCODEUR=logiciel` et `sonde carte` l'essaient sans carte. Aucune vraie carte n'a été essayée : GitHub n'en a pas.
+  Un pilote qui plante emporterait le partage : le premier essai se fait dans un second Vifdesk, et un plantage ou un blocage
+  écarte la carte jusqu'au redémarrage. `VIFDESK_ENCODEUR=logiciel` et `sonde carte` l'essaient sans carte, `=panne` simule un plantage. Aucune vraie carte n'a été essayée : GitHub n'en a pas.
 - H.264 : ne pas réactiver `skip_frames`. OpenH264 tiendrait mieux le débit, mais figerait des bandes entières (37 % de
   l'image à 2,5 Mb/s). C'est la demi-définition (`Half`) qui fait baisser le débit. Changer le débit par `set_kbps`,
   jamais par un nouvel encodeur : chaque nouveau flux coûte une image complète.

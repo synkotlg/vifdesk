@@ -5,6 +5,7 @@ use crate::hosting::{self, Hosting};
 use crate::door::{self, Door, Invite};
 use crate::clip::{Copies, Item};
 use crate::directory::{self, Listing, Whereabouts};
+use crate::card::{self, CARD};
 use crate::{clip, discovery, files, listen, rendezvous};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -1155,12 +1156,12 @@ impl Screen {
                     params.half = Half::Always;
                 }
                 params.waited_ms = std::mem::take(&mut waited).as_millis() as u64;
-                let allowed = CARD.allowed.load(Ordering::Relaxed);
+                let allowed = CARD.allowed();
                 if std::mem::replace(&mut card, allowed) != allowed {
-                    enc.use_hardware(allowed.then(platform::video_cards).flatten());
+                    enc.use_hardware(card::cards());
                 }
                 if let Some(v) = enc.verdict() {
-                    *CARD.verdict.lock().unwrap() = v;
+                    CARD.report(v);
                 }
 
                 let gap = Duration::from_secs_f64(1.0 / (settings.max_fps.clamp(1, 240) as f64 * 1.05));
@@ -1243,25 +1244,6 @@ enum Step {
     Idle,
     Reopen,
     Closed,
-}
-
-/// Encodage de la vidéo par la carte graphique : permis ou non, et ce qu'a donné le dernier essai.
-pub struct CardUse {
-    allowed: AtomicBool,
-    verdict: Mutex<String>,
-}
-
-pub static CARD: CardUse = CardUse { allowed: AtomicBool::new(true), verdict: Mutex::new(String::new()) };
-
-impl CardUse {
-    pub fn allow(&self, on: bool) {
-        self.allowed.store(on, Ordering::Relaxed);
-    }
-
-    /// Vide tant qu'aucune vidéo n'a été encodée assez longtemps pour un essai.
-    pub fn verdict(&self) -> String {
-        self.verdict.lock().unwrap().clone()
-    }
 }
 
 /// Compteurs globaux, pour les mesures.

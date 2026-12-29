@@ -170,7 +170,7 @@ impl Config {
 
     /// De quoi partager ce poste.
     pub fn host_options(&self, secrets: Vec<Secret>) -> HostOptions {
-        crate::host::CARD.allow(!self.no_card);
+        crate::card::CARD.allow(!self.no_card);
         HostOptions {
             name: platform::hostname(),
             id: self.id,

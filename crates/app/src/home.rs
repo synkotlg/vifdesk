@@ -432,8 +432,7 @@ impl Home {
             Some(Ok(())) => match self.host.as_ref().and_then(|h| h.entry()) {
                 Some((Entry::Entered, _)) => theme::status(ui, theme::ACCENT, "L'autre PC est entré."),
                 Some((Entry::Arrived, _)) => {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-                    theme::status(ui, theme::ACCENT, "L'autre PC est arrivé. Il lui reste à donner le bon mot de passe.");
+                    theme::status(ui, theme::ACCENT, "L'autre PC est arrivé. Il lui reste à donner le bon mot de passe.")
                 }
                 Some((Entry::Stuck, _)) => theme::status(
                     ui,

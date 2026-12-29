@@ -764,7 +764,7 @@ impl Home {
             }
         }
         if let Some(what) = open {
-            match setup::open(what) {
+            match setup::open(&[what]) {
                 // Il rend la place : un programme ouvert ne se remplace pas, et un poste ne se partage qu'une fois.
                 Ok(()) => self.leaving = true,
                 Err(e) => f.message = format!("{e:#}"),

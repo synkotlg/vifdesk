@@ -22,6 +22,8 @@ public static class Main {
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref P p);
     [StructLayout(LayoutKind.Sequential)] public struct R { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -46,7 +48,12 @@ function Clic($p, $x, $y) {
 }
 function Cadre($p) { $p.Refresh(); $r = New-Object Main+R; [void][Main]::GetWindowRect($p.MainWindowHandle, [ref]$r); $r }
 function Titre($p) { $p.Refresh(); if ($p.HasExited) { '(fermé)' } else { $p.MainWindowTitle } }
-function Ouverts($exe) { @(Get-Process vifdesk -ErrorAction SilentlyContinue | Where-Object Path -eq $exe) }
+# Par la fin du chemin : le dossier temporaire a deux noms, dont un court.
+function Ouverts($exe) {
+    $fin = '*\' + ((Split-Path (Split-Path $exe)) | Split-Path -Leaf) + '\' + ((Split-Path $exe) | Split-Path -Leaf) + '\vifdesk.exe'
+    @(Get-Process vifdesk -ErrorAction SilentlyContinue | Where-Object Path -like $fin)
+}
+function Devant($p) { $qui = 0; [void][Main]::GetWindowThreadProcessId([Main]::GetForegroundWindow(), [ref]$qui); $p -and $qui -eq $p.Id }
 function Fermer { Get-Process vifdesk -ErrorAction SilentlyContinue | Where-Object SessionId -eq (Get-Process -Id $PID).SessionId | Stop-Process -Force; Start-Sleep 1 }
 function Cible($lien) { if (Test-Path $lien) { (New-Object -ComObject WScript.Shell).CreateShortcut($lien).TargetPath } }
 function Valeur($cle, $nom) { (Get-ItemProperty $cle -ErrorAction SilentlyContinue).$nom }
@@ -55,7 +62,9 @@ function Reglage($nom) { (Get-Content -Raw "$env:VIFDESK_DIR/config.json" -Encod
 function Lancer($exe, $arguments, $nom) {
     $p = Start-Process $exe $arguments -PassThru -NoNewWindow -RedirectStandardOutput "$out/$nom.txt" -RedirectStandardError "$out/$nom.log"
     [void]$p.Handle
-    [void]$p.WaitForExit(60000)
+    [void]$p.WaitForExit(45000)
+    # Une question de Windows à laquelle personne ne répond ?
+    if (-not $p.HasExited) { Photo "$nom-bloque"; $p.Kill() }
     Get-Content "$out/$nom.log" -Encoding UTF8 | ForEach-Object { "    $_" }
     Verifier ($p.HasExited -and $p.ExitCode -eq 0) "commande : vifdesk $arguments"
 }
@@ -70,7 +79,7 @@ $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Vifdesk.lnk'
 $env:VIFDESK_DIR = "$tmp/reglages"
 $env:GALLIUM_DRIVER = 'llvmpipe'
 # Comme un programme téléchargé, marque de Windows comprise.
-$depart = "$tmp/telecharge/vifdesk.exe"
+$depart = "$tmp\telecharge\vifdesk.exe"
 New-Item -ItemType Directory -Force "$tmp/telecharge", $dossier | Out-Null
 Copy-Item "$bin/vifdesk.exe", "$env:MESA/*.dll" "$tmp/telecharge"
 Set-Content $depart -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
@@ -94,6 +103,7 @@ if (-not $p.HasExited) { Photo 'menu-reste' }
 Verifier (Attendre 20 { $q = Ouverts $perso; $q.Count -eq 1 -and $q[0].MainWindowTitle -eq 'Vifdesk' }) "le programme installé s'ouvre"
 Start-Sleep 3
 Photo 'installe'
+Verifier (Devant (Ouverts $perso)[0]) "sa fenêtre est devant les autres"
 Verifier ((Test-Path $perso) -and (Get-FileHash $perso).Hash -eq (Get-FileHash $depart).Hash) "programme dans le dossier de la personne"
 Verifier (-not (Get-Item $perso -Stream Zone.Identifier -ErrorAction SilentlyContinue)) "sans la marque « venu d'Internet »"
 Verifier ((Cible $menu) -eq $perso) "menu Démarrer : $(Cible $menu)"
@@ -163,6 +173,9 @@ $p = Start-Process $depart -PassThru -RedirectStandardError "$out/sans.log"
 [void](Attendre 20 { (Titre $p) -eq 'Installer Vifdesk' }); Start-Sleep 2
 Clic $p 207 559
 Verifier (Attendre 20 { $p.HasExited -and (Ouverts $depart | Where-Object MainWindowTitle -eq 'Vifdesk') }) "Vifdesk s'ouvre sans être installé"
+Start-Sleep 1
+Photo 'sans-installer'
+Verifier (Devant (Ouverts $depart)[0]) "sa fenêtre est devant les autres"
 Verifier ((Reglage 'portable') -and -not (Test-Path $perso)) "choix retenu, rien n'est installé"
 Fermer
 $p = Start-Process $depart -PassThru -RedirectStandardError "$out/sans-2.log"
@@ -171,6 +184,7 @@ Fermer
 
 "`n== dossiers du système"
 Lancer $depart 'installer oui bureau sans-maj complet' 'systeme'
+Photo 'systeme'
 Verifier ((Get-Service Vifdesk -ErrorAction SilentlyContinue).Status -eq 'Running') "service en marche"
 Verifier ((Cible $bureau) -eq $systeme) "icône sur le bureau : $(Cible $bureau)"
 Verifier ((Valeur $demarrage 'Vifdesk') -eq "`"$systeme`" reduit") "démarrage de Windows : $(Valeur $demarrage 'Vifdesk')"

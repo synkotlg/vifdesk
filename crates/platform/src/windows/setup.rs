@@ -4,9 +4,14 @@
 use super::agent::{same_path, zero};
 use super::service::{copy_beside, folder, put_aside, shortcut, Spare};
 use anyhow::{Context, Result};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::WaitForInputIdle;
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs};
 
 /// Fiche lue par « Applications installées », dans les réglages de Windows.
@@ -61,6 +66,18 @@ pub fn remove() -> Result<()> {
         }
     }
     let _ = std::fs::remove_dir(&dir);
+    Ok(())
+}
+
+/// Lance `program` pour qu'il prenne la suite de celui-ci, et attend que sa fenêtre soit là : si la nôtre se fermait avant, Windows
+/// passerait à un autre programme, et la nouvelle s'ouvrirait derrière.
+pub fn launch(program: &Path, arguments: &[&str]) -> Result<()> {
+    let child = Command::new(program).args(arguments).spawn().with_context(|| format!("lancement de {}", program.display()))?;
+    // SAFETY: `child` garde le processus ouvert pendant les appels.
+    unsafe {
+        let _ = AllowSetForegroundWindow(child.id());
+        WaitForInputIdle(HANDLE(child.as_raw_handle()), 8000);
+    }
     Ok(())
 }
 

@@ -59,6 +59,9 @@ mod imp {
     pub fn set_startup(_on: bool) -> Result<()> {
         only()
     }
+    pub fn open(_arguments: &[&str]) -> Result<()> {
+        only()
+    }
     pub fn install(_w: &Wishes) -> Result<()> {
         only()
     }
@@ -75,7 +78,6 @@ mod imp {
     use super::*;
     use anyhow::Context;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use vifdesk_engine::platform::{service, setup};
     use vifdesk_engine::update::Number;
 
@@ -112,7 +114,7 @@ mod imp {
         // Le système compare la version entière, révision comprise : l'agent ne prête ses droits qu'à elle.
         let same = |v: &str| v == crate::version() || v == env!("CARGO_PKG_VERSION");
         let fit = version.is_some_and(|v| same(&v) || v.parse::<Number>().is_ok_and(|v| v > Number::ours()));
-        fit && !here() && program().is_some_and(|p| Command::new(p).spawn().is_ok())
+        fit && !here() && program().is_some_and(|p| setup::launch(&p, &[]).is_ok())
     }
 
     /// Après une mise à jour, la liste des applications installées montre encore l'ancien numéro.
@@ -147,6 +149,11 @@ mod imp {
         format!("\"{}\" reduit", program.display())
     }
 
+    /// Ouvre ce même programme une seconde fois, pour une autre fenêtre : celle-ci peut avoir à se fermer.
+    pub fn open(arguments: &[&str]) -> Result<()> {
+        setup::launch(&std::env::current_exe()?, arguments)
+    }
+
     pub fn install(w: &Wishes) -> Result<()> {
         let pid = std::process::id();
         let program = if w.system {
@@ -173,8 +180,7 @@ mod imp {
         // Avec l'accès complet, il prend à l'ouverture de la session la suite de l'agent, avec les fichiers et le son.
         setup::set_startup((w.startup || w.system).then(|| login(&program)).as_deref())?;
         Config::update(|c| (c.no_update, c.internet, c.portable) = (!w.updates, w.internet, false))?;
-        Command::new(program).spawn().context("lancement du programme installé")?;
-        Ok(())
+        setup::launch(&program, &[])
     }
 
     pub fn uninstall(everything: bool) -> Result<()> {
@@ -269,11 +275,6 @@ fn window(page: Page) -> Result<()> {
     )
 }
 
-/// Ouvre le menu d'installation dans un autre programme, car celui-ci peut avoir à se fermer.
-pub fn open(what: &str) -> Result<()> {
-    std::process::Command::new(std::env::current_exe()?).arg(what).spawn()?;
-    Ok(())
-}
 
 impl Setup {
     fn work(&mut self, f: impl FnOnce() -> Result<()> + Send + 'static) {
@@ -352,10 +353,7 @@ impl Setup {
                 if theme::secondary(ui, "", other).clicked() {
                     self.leaving = true;
                     if place() == Place::Nowhere {
-                        let r = Config::update(|c| c.portable = true).and_then(|_| {
-                            std::process::Command::new(std::env::current_exe()?).spawn()?;
-                            Ok(())
-                        });
+                        let r = Config::update(|c| c.portable = true).and_then(|_| open(&[]));
                         if let Err(e) = r {
                             (self.leaving, self.error) = (false, format!("{e:#}"));
                         }

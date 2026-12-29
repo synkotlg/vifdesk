@@ -144,7 +144,8 @@ pub fn elevate(arguments: &str) -> Result<()> {
     let arguments = zero(arguments);
     let mut i = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        // Ce programme tourne déjà : ne pas redemander s'il faut ouvrir un fichier venu d'Internet. La demande d'accord reste.
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_NOZONECHECKS,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(exe.as_ptr()),
         lpParameters: PCWSTR(arguments.as_ptr()),

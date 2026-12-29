@@ -146,6 +146,8 @@ pour mesurer ce qu'il apporte.
 - Installation : un seul programme, qui se copie lui-même. `setup::moved` cède la place au programme installé, sauf si celui-ci est plus
   ancien. Le menu ne s'ouvre qu'au lancement sans argument : ni après une mise à jour (`suite`), ni au démarrage (`reduit`). Un
   programme qui tourne ne se supprime pas : il est déplacé dans le dossier temporaire. `Config::erase` ne retire que nos fichiers.
+  Lancer le programme qui prend la suite par `platform::setup::launch` : sinon sa fenêtre s'ouvre derrière les autres. `elevate` doit
+  garder `SEE_MASK_NOZONECHECKS`, sans quoi Windows bloque un `vifdesk.exe` téléchargé sur une question de plus.
 - Deux Vifdesk ouverts (changement de version) : un seul partage. L'autre attend le verrou `host.lock` et prend le
   relais (`Home::wait_turn`), sinon il montrerait une adresse où plus personne ne répond.
 - Autorisations (`Rights`) : appliquées par l'hôte seul, par `Permit::now()`. Le client ne fait que griser ses outils. Toute

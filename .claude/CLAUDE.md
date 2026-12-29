@@ -127,21 +127,27 @@ pour mesurer ce qu'il apporte.
   doute, aucune alerte. `IsPortAllowed` est à éviter : il dit « autorisé » pour un programme sans règle.
 - `listen` (host.rs) attend que le partage précédent rende le port 47110 avant d'en prendre un autre.
 - Porte : sa propre prise et son propre port. Sur le port 47110, une vieille règle de la box détournerait les paquets. Le STUN passe
-  par la prise QUIC (`Bound::stun`), sinon l'adresse obtenue serait celle d'un autre port. Ports de l'hôte et de l'invité fixes
-  d'une fois sur l'autre, sinon il faudrait de nouveaux codes à chaque connexion.
+  par la prise QUIC (`Bound::stun`), sinon l'adresse obtenue serait celle d'un autre port. Port de l'hôte fixe d'une fois sur l'autre.
+  Celui de l'invité est neuf à chaque demande (`door::fresh`), puis retenu une fois entré (`Recent::door`), ce qui évite de redonner un code.
 - Port 0 dans une adresse, une fiche ou un code : « change à chaque correspondant ». Les versions d'avant la 0.17 l'ignorent ou le
   refusent. Celui qui en change ouvre l'éventail, l'autre essaie des ports ; si les deux en changent, le dire tout de suite.
 - Recherche de port : elle envoie des paquets vers une adresse lue dans l'annuaire, où n'importe qui écrit. D'où une recherche à la
   fois et le compte de `Door::search`, rendu seulement quand un invité entre avec le mot de passe. Ne pas le relâcher : Vifdesk
   servirait à inonder un tiers.
-- Box qui notent tout paquet inconnu (elles y répondent, ou l'envoient à une « DMZ ») : les paquets de l'invité, partis avant ceux de
-  l'hôte, y prennent la place de l'hôte. Dès ce premier conflit, tout ce que l'hôte envoie de cette prise sort par un autre port, et
-  rien ne débloque la liaison. Un poste ne doit donc jamais écrire en premier au port d'où l'autre lui répondra : c'est le rôle des
-  portes de côté (`SIDES`) et de `Bound::whisper`, dont les paquets s'arrêtent avant la box d'en face. Le bon rang est celui du code + 1 à 6,
-  ce qui ne vaut que si la box garde les ports (`kept`) ; les autres n'ont pas ce défaut.
+- Box qui notent tout paquet inconnu (elles y répondent, ou l'envoient à une « DMZ ») : un paquet venu avant qu'elle ne l'attende y prend
+  la place du correspondant. Ce que le poste lui envoie ensuite sort par un autre port, et rien ne débloque la liaison. Aucun paquet ne
+  doit donc atteindre une box qui ne l'attend pas, dans les deux sens et à tout moment, y compris entre deux connexions :
+  le nouvel invité n'envoie que des `Bound::whisper`, arrêtés avant la box d'en face, jusqu'à ce que l'hôte lui parle (`Manner::New`) ;
+  l'hôte garde sa box ouverte aux anciens invités de la même façon ; un port neuf à chaque demande laisse derrière lui ce qu'un essai
+  abandonné a bloqué. Les portes de côté (`SIDES`, code + 1 à 6, si la box garde les ports) restent pour ceux qui frappent trop tôt :
+  l'invité qui revient et les versions d'avant la 0.19. Sans portes de côté, l'invité porte tout de suite plus loin (`FAR`), sinon un second
+  routeur chez lui coûterait 40 s.
+- Ne jamais essayer une seule connexion : la première passait, et les suivantes non (0.18). `deux-box.sh` rejoue les deux sens, les
+  retours, les essais abandonnés et les relances.
 - `Bound::whisper` change la portée (TTL) de toute la prise le temps d'un envoi, sous un verrou. Sous Windows, le routeur qui arrête le
   paquet provoque l'erreur de lecture 10052, que quinn prend pour une panne : `Tap` la change en 10054, qu'il ignore.
-- « Code accepté » n'est pas « entré » : l'accueil ne dit « entré » qu'après `Door::entered`, et avoue l'échec après 30 s (`Entry`).
+- « Code accepté » n'est pas « entré » : l'accueil ne dit « entré » qu'après `Door::entered`, « arrivé » quand il ne manque que le mot de
+  passe, et avoue l'échec après 30 s (`Entry`).
 - Annuaire : ne jamais y mettre quoi que ce soit tiré du mot de passe, qui pourrait alors être essayé hors ligne. N'importe qui
   connaissant l'identifiant peut y écrire : un invité annoncé (`Door::call`) a peu de place et de temps, et ne chasse personne.
   Plus de la moitié des machines annoncées sont muettes : ne jamais attendre l'une d'elles pour en essayer une autre, sinon hôte

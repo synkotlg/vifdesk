@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -86,11 +86,13 @@ pub struct RelayConfig {
 }
 
 /// Ce poste, pour la mise en relation.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Me {
-    pub id: DeskId,
     /// Où retenir des machines de l'annuaire public.
     pub peers: Option<PathBuf>,
+    /// Port par lequel on est déjà entré par Internet chez ce poste, ou 0 (voir [`Config::door_to`](crate::config::Config::door_to)).
+    /// Mis à jour à chaque liaison.
+    pub door: Arc<AtomicU16>,
 }
 
 /// Ce qu'il faut montrer pendant la mise en relation.
@@ -105,7 +107,8 @@ pub enum Hint {
 /// Établit la liaison par le chemin le plus rapide : réseau local, direct à travers les box, relais.
 pub async fn dial(target: &Target, relay: &RelayConfig, me: Me, tell: impl Fn(Hint)) -> Result<Link> {
     if let Target::Invite(to) = target {
-        let (net, conn) = door::enter(me.id, *to, |c| tell(Hint::GiveCode(c))).await?;
+        let (net, conn) = door::enter(*to, &me.door, |c| tell(Hint::GiveCode(c))).await?;
+        me.door.store(net.raw.local_addr()?.port(), Ordering::Relaxed);
         return Ok(Link { addr: conn.remote_address(), conn, via: Via::Direct, _net: net });
     }
     let net = Arc::new(quic::bind(0, None)?);
@@ -122,7 +125,8 @@ pub async fn dial(target: &Target, relay: &RelayConfig, me: Me, tell: impl Fn(Hi
         Target::Id(id) => match by_id(&net, *id, relay).await {
             Err(e) if relay.host.is_empty() && e.is::<NotOnLan>() => {
                 tell(Hint::Internet);
-                let (net, conn) = directory::enter(me.id, *id, me.peers).await?;
+                let (net, conn) = directory::enter(*id, me.peers, &me.door).await?;
+                me.door.store(net.raw.local_addr()?.port(), Ordering::Relaxed);
                 return Ok(Link { addr: conn.remote_address(), conn, via: Via::Direct, _net: net });
             }
             r => r?,

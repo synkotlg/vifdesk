@@ -128,7 +128,8 @@ quelques secondes de plus, parfois davantage. Essayé sur un Internet simulé, p
 aucune liaison directe n'est possible : Vifdesk le dit, et il faut alors un des moyens de la fin de cette partie.
 
 **Box qui répondent aux paquets inconnus**, ou qui les confient à un appareil (« DMZ ») : jusqu'à la 0.17, la connexion pouvait ne
-jamais aboutir, sans rien dire, même avec les codes. La version 0.18 passe, si les deux postes l'ont. Essayé sur des box simulées.
+jamais aboutir. En 0.18, la première passait, mais un essai abandonné pouvait bloquer les suivants. La version 0.19 passe à chaque fois,
+si les deux postes l'ont. Essayé sur des box simulées.
 
 **Code d'invitation**, si l'annuaire est bloqué : le bouton « Code d'invitation » de l'accueil en donne un.
 

@@ -55,11 +55,13 @@ Changement de version : ouvrir deux accueils avec le même `VIFDESK_DIR`, fermer
 connexion que le second répond.
 
 Comparer toujours au résultat obtenu avant le changement, sur la même machine.
-Entrée par Internet : `.claude/skills/essai-complet/deux-box.sh code|id BOX_HOTE BOX_INVITE` monte deux box et fait entrer l'invité, par
-codes ou par identifiant. Après tout changement de `door.rs`, `fan.rs`, `directory.rs` ou `stun.rs`, essayer au moins `simple simple`,
-`repond simple`, `dmz simple`, `repond repond`, `repond double`, `repond 4g`, `4g repond` et `simple 4g`, dans les deux modes. Attendu :
-moins d'une seconde après le code retour (jusqu'à 15 s si l'hôte est en 4G), 3 à 7 s par identifiant (9 s en 4G) ; `4g 4g` donne un
-message clair. Une box `simple` seule ne prouve rien : elle a longtemps caché un défaut qui bloquait deux des autres types.
+Entrée par Internet : `.claude/skills/essai-complet/deux-box.sh code|id BOX_A BOX_B` monte deux box et fait entrer chacun chez l'autre, à
+tour de rôle, par codes ou par identifiant. Après tout changement de `door.rs`, `fan.rs`, `directory.rs` ou `stun.rs`, essayer au moins
+`simple simple`, `repond repond`, `dmz plage+repond`, `plage double`, `double double`, `4g repond` et `simple 4g`, dans les deux modes, puis
+`SUITE="xBA BA BA"` avec `court-repond court-repond`, `PAUSE=24 SUITE="BA BA"` avec `plage court-repond`, `SUITE="BA RA RB AB ++"` et
+`SUITE="BA cBA AB"` avec `repond repond`, et un côté dans la version d'avant (`BINA`). Attendu : moins d'une seconde après le code retour
+(jusqu'à 15 s si l'hôte est en 4G), aucun code à redonner au retour sauf en 4G, 3 à 7 s par identifiant (9 s en 4G) ; `4g 4g` donne un
+message clair. Une box `simple` ou une première connexion ne prouvent rien : chacune a caché un défaut qui bloquait de vraies personnes.
 
 Internet simulé : deux espaces réseau derrière deux NAT (`iptables MASQUERADE`), `vifdesk-relay` au milieu ;
 `--random-fully` empêche la liaison directe et force le relais.

@@ -431,11 +431,15 @@ impl Home {
         match &self.answer {
             Some(Ok(())) => match self.host.as_ref().and_then(|h| h.entry()) {
                 Some((Entry::Entered, _)) => theme::status(ui, theme::ACCENT, "L'autre PC est entré."),
+                Some((Entry::Arrived, _)) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                    theme::status(ui, theme::ACCENT, "L'autre PC est arrivé. Il lui reste à donner le bon mot de passe.");
+                }
                 Some((Entry::Stuck, _)) => theme::status(
                     ui,
                     theme::DANGER,
-                    "Le code est bon, mais l'autre PC n'arrive pas jusqu'ici. Vérifiez qu'il affiche toujours ce code et que les deux Vifdesk ont \
-                     la même version. Sinon, reliez l'un des deux PC à une autre connexion, par exemple le partage d'un téléphone.",
+                    "L'autre PC n'arrive pas jusqu'ici. Relancez la connexion là-bas, puis saisissez ici son nouveau code. Si rien ne change : \
+                     la même version de Vifdesk sur les deux PC, ou l'un des deux relié à un téléphone.",
                 ),
                 _ => {
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));

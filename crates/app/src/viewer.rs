@@ -233,7 +233,7 @@ impl Viewer {
         let k = keys.clone();
         let hook = keygrab::install(move |sc, down| k.key(sc, down));
         Ok(Self {
-            me: Me { id: cfg.id, peers: Some(cfg.peers()) },
+            me: Me { peers: Some(cfg.peers()), door: Arc::new(cfg.door_to(&target.to_string()).into()) },
             far: false,
             relay: RelayConfig { host: cfg.relay.clone(), key: cfg.relay_key.clone() },
             title: cfg.title(&target.to_string()),
@@ -381,7 +381,12 @@ impl Viewer {
                     let s: Arc<Session> = Arc::from(s);
                     let (target, name) = (self.target.to_string(), s.host_name.clone());
                     let secret = self.remember.then(|| s.secret.clone());
-                    if let Err(e) = Config::update(|c| c.remember(&target, &name, secret.as_ref())) {
+                    let port = self.me.door.load(Ordering::Relaxed);
+                    let keep = |c: &mut Config| {
+                        c.remember(&target, &name, secret.as_ref());
+                        c.remember_door(&target, port);
+                    };
+                    if let Err(e) = Config::update(keep) {
                         log::warn!("poste récent non enregistré : {e:#}");
                     }
                     s.send(ClientMsg::Settings(self.settings));

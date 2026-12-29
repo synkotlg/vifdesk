@@ -236,6 +236,7 @@ impl Host {
             match self.entry() {
                 None => "aucun".into(),
                 Some((Entry::Entered, _)) => "saisi, le poste est entré".into(),
+                Some((Entry::Arrived, _)) => "saisi, le poste est arrivé, sans mot de passe accepté".into(),
                 Some((_, since)) => format!("saisi il y a {} s, rien n'est arrivé", since.as_secs()),
             },
             match &*self.shared.listed.lock().unwrap() {
@@ -377,16 +378,14 @@ async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>, door: Option<Arc<Door
         let (shared, door) = (shared.clone(), door.clone());
         tokio::spawn(async move {
             let addr = inc.remote_address();
-            let login = tokio::time::timeout(LOGIN_TIMEOUT, admit(inc, &shared)).await;
+            let login = tokio::time::timeout(LOGIN_TIMEOUT, admit(inc, &shared, door.as_deref())).await;
             shared.pending.fetch_sub(1, Ordering::Relaxed);
             match login {
                 Ok(Ok(Some((conn, guest, tx, rx)))) => {
                     if let (Some(d), Some(at)) = (door, door::guest_of(&conn)) {
                         if d.entered(at) {
                             let mut g = shared.guests.lock().unwrap();
-                            g.retain(|g| *g != at);
-                            g.insert(0, at);
-                            g.truncate(door::MAX_GUESTS);
+                            door::remember(&mut g, at);
                             drop(g);
                             (shared.events)(HostEvent::Guest(at));
                         }
@@ -401,7 +400,7 @@ async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>, door: Option<Arc<Door
     }
 }
 
-async fn admit(inc: Incoming, shared: &Shared) -> Result<Option<(Connection, Guest, SendStream, RecvStream)>> {
+async fn admit(inc: Incoming, shared: &Shared, door: Option<&Door>) -> Result<Option<(Connection, Guest, SendStream, RecvStream)>> {
     // Le client doit d'abord prouver qu'il reçoit bien à cette adresse : on ne peut donc pas bloquer
     // quelqu'un d'autre en usurpant la sienne.
     if !inc.remote_address_validated() {
@@ -410,6 +409,9 @@ async fn admit(inc: Incoming, shared: &Shared) -> Result<Option<(Connection, Gue
     }
     let conn = inc.await?;
     let ip = conn.remote_address().ip();
+    if let Some(d) = door {
+        d.arrived(ip);
+    }
     let (mut tx, mut rx) = conn.accept_bi().await?;
     let refuse = {
         let mut t = shared.throttle.lock().unwrap();
@@ -1304,7 +1306,7 @@ mod tests {
             let (tx, events) = std::sync::mpsc::channel();
             let tx = Mutex::new(tx);
             let s = rt.block_on(async {
-                let me = client::Me { id: DeskId::random(), peers: None };
+                let me = client::Me::default();
                 let link = client::dial(&Target::Addr(format!("127.0.0.1:{port}")), &Default::default(), me, |_| {}).await.unwrap();
                 let password = auth::Credential::Password("mot de passe".into());
                 link.login("invité", password, Purpose::Files, move |e| drop(tx.lock().unwrap().send(e))).await.ok().unwrap()
@@ -1363,7 +1365,7 @@ mod tests {
         let tx = Mutex::new(tx);
         let wait = Duration::from_secs(20);
         let s = rt.block_on(async {
-            let me = client::Me { id: DeskId::random(), peers: None };
+            let me = client::Me::default();
             let link = client::dial(&Target::Addr(format!("127.0.0.1:{}", host.port())), &Default::default(), me, |_| {}).await.unwrap();
             let password = auth::Credential::Password("mot de passe".into());
             let events = move |e| drop(tx.lock().unwrap().send(e));

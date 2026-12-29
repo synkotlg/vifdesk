@@ -8,7 +8,8 @@
 //! l'adresse, ou déposer une fausse fiche : cela empêche d'entrer, mais ne donne ni accès ni mot de passe, vérifié ensuite
 //! dans la connexion chiffrée. Le mot de passe ne sert jamais ici : une fiche permettrait de l'essayer hors ligne.
 
-use crate::{door, listen, stun};
+use crate::door::{self, Manner};
+use crate::stun;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use ring::{aead, digest};
@@ -18,6 +19,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 #[cfg(not(test))]
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::UdpSocket;
@@ -756,10 +758,11 @@ async fn look(key: &Key, to: DeskId, memo: Option<&Path>, found: &watch::Sender<
     Ok(())
 }
 
-/// Entre chez l'hôte qui porte cet identifiant.
-pub async fn enter(me: DeskId, to: DeskId, memo: Option<PathBuf>) -> Result<(Arc<Bound>, Connection)> {
+/// Entre chez l'hôte qui porte cet identifiant. `port` : celui par lequel ce poste y est déjà entré, ou 0.
+pub async fn enter(to: DeskId, memo: Option<PathBuf>, port: &AtomicU16) -> Result<(Arc<Bound>, Connection)> {
     let key = Key::new(to).await?;
-    let net = Arc::new(listen(35000 + (me.number() % 6000) as u16, None)?);
+    let back = door::usual(port.load(Ordering::Relaxed));
+    let net = Arc::new(door::fresh()?);
     let mine = stun::mapped(&net).await;
     let (found, mut hosts) = watch::channel(Vec::<SocketAddrV4>::new());
     let look = look(&key, to, memo.as_deref(), &found);
@@ -796,7 +799,12 @@ pub async fn enter(me: DeskId, to: DeskId, memo: Option<PathBuf>) -> Result<(Arc
             }
             let mut tries = JoinSet::new();
             for h in all {
-                tries.spawn(door::reach(net.clone(), mine.as_ref().ok().copied(), h));
+                let mine = mine.as_ref().ok().copied();
+                tries.spawn(door::reach(net.clone(), mine, h, Manner::CALLED, start));
+                // Un hôte qui se souvient de nous répond sans attendre l'annonce.
+                if let Some(b) = back.as_ref().filter(|_| !mine.into_iter().chain([h]).any(stun::shifting)) {
+                    tries.spawn(door::reach(b.clone(), mine, h, Manner::Back, start));
+                }
             }
             // Une adresse plus récente relance tout : l'ancienne ne mène peut-être plus à l'hôte.
             tokio::select! {

@@ -1,7 +1,7 @@
 //! Réglages persistants du poste.
 
 use crate::directory::Listing;
-use crate::door::{looks_like_code, Invite, MAX_GUESTS};
+use crate::door::{self, looks_like_code, Invite};
 use crate::host::HostOptions;
 use crate::platform;
 use anyhow::{Context, Result};
@@ -97,6 +97,9 @@ pub struct Recent {
     /// De quoi le rallumer depuis le même réseau.
     #[serde(default)]
     pub cards: Vec<Card>,
+    /// Port par lequel on y est entré par Internet la dernière fois.
+    #[serde(default)]
+    door: u16,
     #[serde(default)]
     secret: Option<StoredSecret>,
 }
@@ -266,17 +269,25 @@ impl Config {
         // Une nouvelle invitation du même poste remplace l'ancienne, qui ne mène plus nulle part.
         let again = |r: &Recent| r.target == target || looks_like_code(target) && looks_like_code(&r.target) && r.name == name;
         let old = self.recent.iter().find(|r| again(r));
-        let (label, cards) = old.map(|r| (r.label.clone(), r.cards.clone())).unwrap_or_default();
+        let (label, cards, door) = old.map(|r| (r.label.clone(), r.cards.clone(), r.door)).unwrap_or_default();
         self.recent.retain(|r| !again(r));
-        self.recent.insert(0, Recent { target: target.into(), name: name.into(), label, cards, secret });
+        self.recent.insert(0, Recent { target: target.into(), name: name.into(), label, cards, door, secret });
         self.recent.truncate(12);
     }
 
     /// Un poste est entré par invitation : il n'aura plus de code à donner.
     pub fn remember_guest(&mut self, at: SocketAddrV4) {
-        self.guests.retain(|g| *g != at);
-        self.guests.insert(0, at);
-        self.guests.truncate(MAX_GUESTS);
+        door::remember(&mut self.guests, at);
+    }
+
+    /// Port par lequel ce poste est déjà entré par Internet chez un autre, ou 0 : le même évite de redonner un code.
+    pub fn door_to(&self, target: &str) -> u16 {
+        let port = |r: &Recent| if r.door == 0 { door::first_port(self.id) } else { r.door };
+        self.recent(target).map_or(0, port)
+    }
+
+    pub fn remember_door(&mut self, target: &str, port: u16) {
+        self.recent.iter_mut().filter(|r| r.target == target && port != 0).for_each(|r| r.door = port);
     }
 
     /// Donne un nom à un poste récent. Vide, ou identique au sien : il reprend le sien.
@@ -352,6 +363,11 @@ mod tests {
         c.rename("10.0.0.2", " PC de Léa\n ");
         c.remember_cards("10.0.0.2", &[[1, 2, 3, 4, 5, 6]]);
         c.remember("10.0.0.2", "bureau", None);
+        // Le port par lequel on est entré aussi. Sans lui, c'est celui des versions d'avant.
+        assert_eq!((c.door_to("10.0.0.2"), c.door_to("inconnu")), (door::first_port(c.id), 0));
+        c.remember_door("10.0.0.2", 36123);
+        c.remember("10.0.0.2", "bureau", None);
+        assert_eq!(c.door_to("10.0.0.2"), 36123);
         assert_eq!((c.title("10.0.0.2"), c.title("123 456 789")), ("PC de Léa".into(), "123 456 789".into()));
         c.save().unwrap();
         let d = Config::load_from(&dir).unwrap();

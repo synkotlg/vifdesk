@@ -22,8 +22,8 @@ Vérifier qu'aucune DLL étrangère à Windows n'est demandée ; cette commande 
 
 1. Tous les postes de `windows.yml` verts, prendre `vifdesk.exe` dans l'artefact `vifdesk-windows` : lui seul connaît sa révision.
 2. L'ajouter dans `versions/0.N`, avec sa ligne et son empreinte dans `versions/LISEZMOI.md`.
-3. Pousser sur `main` : `publication.yml` signe et publie. Vérifier que ce passage est vert, puis que
-   `https://github.com/synkotlg/vifdesk/releases/latest/download/version.txt` annonce la bonne version.
+3. Pousser sur `main` : `publication.yml` signe et publie, puis un ancien Vifdesk se met à jour depuis GitHub sur un vrai
+   Windows (`scripts/verif-publication.ps1`). Vérifier que ce passage est vert en entier.
 
 Clé de signature, à créer une seule fois, par le propriétaire du dépôt et sans jamais la montrer à personne. Dans PowerShell, cette ligne
 la met dans le presse-papiers :

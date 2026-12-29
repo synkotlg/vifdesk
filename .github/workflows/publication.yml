@@ -6,7 +6,7 @@ name: Publication
 on:
   push:
     branches: [main]
-    paths: ["versions/**", ".github/workflows/publication.yml"]
+    paths: ["versions/**", ".github/workflows/publication.yml", "scripts/verif-publication.ps1"]
   workflow_dispatch:
 concurrency:
   group: publication
@@ -68,3 +68,16 @@ jobs:
           gh release create "v$n" --draft --title "Vifdesk $n" --notes-file notes.md --target "$GITHUB_SHA" publication/vifdesk.exe publication/version.txt
           gh release edit "v$n" --draft=false --latest
           echo "Version $n publiée." >>"$GITHUB_STEP_SUMMARY"
+  verifier:
+    # Un Vifdesk plus ancien, sur un vrai Windows, doit trouver cette publication et la mettre en place de lui-même.
+    needs: publier
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: scripts/verif-publication.ps1

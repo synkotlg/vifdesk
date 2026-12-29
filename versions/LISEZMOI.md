@@ -22,6 +22,7 @@ Les deux PC doivent avoir des versions du même groupe, sinon ils refusent de se
 | [0.13](0.13) | 28/12/2026 | E | Son, autorisations par boutons, échange de fichiers sans contrôler l'écran | `e063f52` |
 | [0.14](0.14) | 28/12/2026 | E | « Accès complet » : écran de connexion Windows, demandes d'autorisation, Ctrl+Alt+Suppr | `ab099fb` |
 | [0.15](0.15) | 29/12/2026 | F | Tous les écrans ensemble, images dans le presse-papiers, noms des postes, allumage à distance | `88b071a` |
+| [0.16](0.16) | 29/12/2026 | F | Vidéo par la carte graphique si elle fait ses preuves, nouvelle adresse Internet de l'hôte retrouvée | `f2d3aeb` |
 
 Tous ces programmes ont été compilés et essayés par la vérification automatique sous Windows. Empreintes SHA-256 :
 
@@ -40,3 +41,4 @@ Tous ces programmes ont été compilés et essayés par la vérification automat
     0.13  74f3afcd8663b0085db2b768b19328d939a65659145e60e9e902b56333d96593
     0.14  137c4db76ad5d98ac6fdd395ace5b4ab1c43fe4e61fd7d2ee120bee7381b4a9e
     0.15  7e8ce958112ea91f4bf832fec93de69809428d5187575a1839feff3df23de512
+    0.16  1c28b6a563fb0f83f4cae609ba7e05dd1e575cf0d6ca3ab58b68c9363e9a43ac

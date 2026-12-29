@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::udp::{RecvMeta, Transmit};
+use crate::proto::parse_punch;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, IdleTimeout, TransportConfig, UdpPoller, VarInt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{ring, verify_tls13_signature, CryptoProvider};
@@ -145,11 +146,12 @@ fn transport() -> Arc<TransportConfig> {
 /// Réponse STUN (RFC 8489) à une question posée depuis cette prise : elle dit sous quelle adresse la box la montre.
 pub const STUN_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 
-/// Prise UDP de QUIC, dont les réponses STUN sont détournées : quinn les jetterait.
+/// Prise UDP de QUIC, dont les réponses STUN et les datagrammes d'ouverture sont détournés : quinn les jetterait.
 #[derive(Debug)]
 struct Tap {
     inner: Arc<dyn AsyncUdpSocket>,
     stun: mpsc::Sender<Vec<u8>>,
+    knocks: mpsc::Sender<SocketAddr>,
 }
 
 impl AsyncUdpSocket for Tap {
@@ -167,6 +169,9 @@ impl AsyncUdpSocket for Tap {
                 if b.starts_with(&[1, 1]) && b.get(4..8) == Some(&STUN_COOKIE) {
                     // File pleine : personne n'attend ces réponses, elles peuvent se perdre.
                     let _ = self.stun.try_send(b.to_vec());
+                    m.len = 0;
+                } else if parse_punch(b).is_some() {
+                    let _ = self.knocks.try_send(m.addr);
                     m.len = 0;
                 }
             }
@@ -191,6 +196,8 @@ pub struct Bound {
     pub endpoint: Endpoint,
     /// Réponses STUN reçues par cette prise.
     pub stun: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+    /// Qui a envoyé un datagramme d'ouverture à cette prise.
+    pub knocks: tokio::sync::Mutex<mpsc::Receiver<SocketAddr>>,
     /// Même prise UDP que `endpoint`, pour envoyer des datagrammes bruts (ouverture de NAT).
     pub raw: UdpSocket,
     client: quinn::ClientConfig,
@@ -204,6 +211,12 @@ impl Bound {
 
 /// Ouvre la prise UDP. Avec une identité, l'extrémité accepte aussi les connexions entrantes.
 pub fn bind(port: u16, identity: Option<&Identity>) -> Result<Bound> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).with_context(|| format!("port UDP {port} indisponible"))?;
+    adopt(sock, identity)
+}
+
+/// Comme [`bind`], sur une prise déjà ouverte.
+pub fn adopt(sock: UdpSocket, identity: Option<&Identity>) -> Result<Bound> {
     // Déprécié seulement faute d'algorithmes post-quantiques ; `ring` se compile partout sans outillage.
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
@@ -239,17 +252,14 @@ pub fn bind(port: u16, identity: Option<&Identity>) -> Result<Bound> {
         None => None,
     };
 
-    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     // Les tampons par défaut (64 Kio sous Windows) perdent des paquets dès qu'une grande image part.
-    let _ = sock.set_recv_buffer_size(4 << 20);
-    let _ = sock.set_send_buffer_size(4 << 20);
-    sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
-        .with_context(|| format!("port UDP {port} indisponible"))?;
-    let sock: UdpSocket = sock.into();
+    let buffers = socket2::SockRef::from(&sock);
+    let _ = buffers.set_recv_buffer_size(4 << 20);
+    let _ = buffers.set_send_buffer_size(4 << 20);
     let raw = sock.try_clone()?;
     let runtime = quinn::default_runtime().context("exécuteur tokio requis")?;
-    let (stun, answers) = mpsc::channel(8);
-    let tap = Arc::new(Tap { inner: runtime.wrap_udp_socket(sock)?, stun });
+    let ((stun, answers), (knocks, callers)) = (mpsc::channel(8), mpsc::channel(8));
+    let tap = Arc::new(Tap { inner: runtime.wrap_udp_socket(sock)?, stun, knocks });
     let endpoint = Endpoint::new_with_abstract_socket(EndpointConfig::default(), server, tap, runtime)?;
-    Ok(Bound { endpoint, stun: answers.into(), raw, client })
+    Ok(Bound { endpoint, stun: answers.into(), knocks: callers.into(), raw, client })
 }

@@ -14,14 +14,14 @@ mod viewer;
 
 use anyhow::{bail, ensure, Context, Result};
 use std::io::BufRead;
+use std::sync::Mutex;
 use std::time::Duration;
 use vifdesk_engine::client::Target;
-use vifdesk_engine::config::Config;
+use vifdesk_engine::config::{Access, Config};
 use vifdesk_engine::directory::Listing;
 use vifdesk_engine::door::Invite;
 use vifdesk_engine::core::auth::{self, Secret, MIN_PASSWORD};
 use vifdesk_engine::host::{Host, HostEvent};
-use vifdesk_engine::hosting::Hosting;
 use vifdesk_engine::platform;
 
 const HELP: &str = "\
@@ -33,8 +33,8 @@ Vifdesk : contrôle de poste à distance
   vifdesk host               partage ce poste sans fenêtre
   vifdesk password           définit le mot de passe permanent, lu sur l'entrée standard
   vifdesk autostart on|off   partage ce poste à chaque ouverture de session
-  vifdesk internet on|off    héberge l'accès par Internet en ouvrant un port sur la box
-  vifdesk internet           affiche l'adresse à saisir depuis l'extérieur
+  vifdesk internet on|off    permet, ou non, d'entrer par Internet avec l'identifiant
+  vifdesk internet           dit si cet accès est prêt, et donne un code d'invitation
   vifdesk service install    Windows, en administrateur : accès à l'écran de connexion et aux autorisations
   vifdesk service remove     retire cet accès
   vifdesk id                 affiche l'identifiant de ce poste
@@ -138,7 +138,6 @@ fn run(args: &[&str]) -> Result<()> {
         ["internet", v @ ("on" | "off")] => {
             let on = *v == "on";
             let cfg = Config::update(|c| c.internet = on)?;
-            cfg.note_hosting(None);
             println!("Accès par Internet {}.", if on { "activé" } else { "désactivé" });
             if single_instance(&cfg)?.is_some() {
                 println!("Il s'appliquera au prochain partage de ce poste.");
@@ -192,15 +191,14 @@ fn internet() -> Result<()> {
     let cfg = Config::load()?;
     ensure!(cfg.internet, "accès par Internet désactivé : vifdesk internet on");
     ensure!(single_instance(&cfg)?.is_none(), "ce poste n'est pas partagé en ce moment");
-    match cfg.noted_hosting() {
-        Some(Hosting::Open(address)) => println!("{address}"),
-        Some(Hosting::Unsure { address, why }) => {
-            println!("{address}");
-            eprintln!("{why}");
-        }
-        Some(Hosting::Failed(why)) => bail!(why),
-        Some(Hosting::Opening) | None => bail!("ouverture du port en cours"),
+    let a = cfg.noted_access();
+    match (&a.listing, &a.invite) {
+        (_, Some(Invite::Closed(why))) => bail!(why.clone()),
+        (Some(Listing::Listed), Some(_)) => println!("{}", Access::LISTED),
+        (Some(Listing::Unlisted(why)), Some(_)) => println!("Pas encore trouvable par son identifiant : {why}"),
+        _ => bail!("inscription en cours : réessayez dans quelques secondes"),
     }
+    println!("Code d'invitation, en secours : {}", a.code().unwrap_or_default());
     Ok(())
 }
 
@@ -250,21 +248,28 @@ fn host(temporary: Option<String>) -> Result<()> {
             let secrets: Vec<Secret> = cfg.password().or_else(|| temporary.as_deref().map(Secret::new)).into_iter().collect();
             announce(&cfg);
             let host = {
-                let (noted, updates) = (cfg.clone(), updates.clone());
+                let (noted, updates, access) = (cfg.clone(), updates.clone(), Mutex::new(Access::default()));
+                noted.note_access(&Access::default());
                 Host::start(cfg.host_options(secrets), move |e| match e {
                     HostEvent::Newer => drop(updates.as_ref().map(update::Updates::called)),
-                    HostEvent::Internet(s) => {
-                        noted.note_hosting(Some(&s));
-                        match s {
-                            Hosting::Opening => {}
-                            Hosting::Open(a) => println!("Joignable par Internet : {a}"),
-                            Hosting::Unsure { address, why } => println!("Adresse Internet : {address}. {why}"),
-                            Hosting::Failed(why) => println!("Accès par Internet : {why}"),
+                    HostEvent::Invite(i) => {
+                        match &i {
+                            Invite::Code(c) => println!("Code d'invitation : {c}"),
+                            Invite::Closed(why) => println!("Accès par Internet : {why}"),
                         }
+                        let mut a = access.lock().unwrap();
+                        a.invite = Some(i);
+                        noted.note_access(&a);
                     }
-                    HostEvent::Invite(Invite::Code(c)) => println!("Code d'invitation, sans toucher à la box : {c}"),
-                    HostEvent::Listing(Listing::Listed) => println!("Prêt pour Internet : l'identifiant et le mot de passe suffisent."),
-                    HostEvent::Listing(Listing::Unlisted(why)) => println!("Pas encore trouvable par son identifiant : {why}"),
+                    HostEvent::Listing(l) => {
+                        match &l {
+                            Listing::Listed => println!("{}", Access::LISTED),
+                            Listing::Unlisted(why) => println!("Pas encore trouvable par son identifiant : {why}"),
+                        }
+                        let mut a = access.lock().unwrap();
+                        a.listing = Some(l);
+                        noted.note_access(&a);
+                    }
                     HostEvent::Guest(at) => drop(Config::update(|c| c.remember_guest(at))),
                     e => log::info!("{e:?}"),
                 })?

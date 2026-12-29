@@ -8,10 +8,11 @@
 //! l'adresse, ou déposer une fausse fiche : cela empêche d'entrer, mais ne donne ni accès ni mot de passe, vérifié ensuite
 //! dans la connexion chiffrée. Le mot de passe ne sert jamais ici : une fiche permettrait de l'essayer hors ligne.
 
-use crate::{hosting, listen, stun};
+use crate::{door, listen, stun};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use ring::{aead, digest};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 #[cfg(not(test))]
@@ -129,7 +130,7 @@ impl Key {
         let bound = aead::Aad::from([t.salt(), &i.seq.to_be_bytes()].concat());
         let mut b = sealed.to_vec();
         let plain = self.seal.open_in_place(aead::Nonce::assume_unique_for_key(*nonce), bound, &mut b).ok()?;
-        Some(plain.as_chunks::<6>().0.iter().take(MAX_ADDRS).map(expand).filter(usable).collect())
+        Some(plain.as_chunks::<6>().0.iter().take(MAX_ADDRS).map(expand).filter(reachable).collect())
     }
 }
 
@@ -160,8 +161,13 @@ fn expand(b: &[u8; 6]) -> SocketAddrV4 {
 }
 
 /// Une adresse lue dans l'annuaire ne doit jamais faire écrire sur le réseau local.
+fn reachable(a: &SocketAddrV4) -> bool {
+    stun::is_public(*a.ip()) || cfg!(test) && a.ip().is_loopback()
+}
+
+/// Machine de l'annuaire. Seul un poste peut avoir un port inconnu (voir `fan.rs`).
 fn usable(a: &SocketAddrV4) -> bool {
-    a.port() != 0 && (hosting::is_public(*a.ip()) || cfg!(test) && a.ip().is_loopback())
+    a.port() != 0 && reachable(a)
 }
 
 fn now() -> i64 {
@@ -589,67 +595,52 @@ async fn entries() -> Vec<SocketAddrV4> {
 // ---------------------------------------------------------------------------------------------
 // Côté hôte.
 
-/// Où joindre ce poste.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Whereabouts {
-    /// Port ouvert sur la box, sûr ou probable.
-    pub open: Option<SocketAddrV4>,
-    /// Porte des invités : il faut guetter leur adresse pour leur écrire aussi.
-    pub door: Option<SocketAddrV4>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Listing {
     /// L'identifiant suffit pour trouver ce poste.
     Listed,
     Unlisted(String),
 }
 
-/// Tient la fiche à jour et signale les invités par `call`, jusqu'à son abandon.
+/// Tient la fiche à jour et signale les invités par `call`, jusqu'à son abandon. `door` : adresse de la porte des invités.
 pub async fn serve(
     id: DeskId,
     memo: Option<PathBuf>,
-    mut at: watch::Receiver<Whereabouts>,
+    mut door: watch::Receiver<Option<SocketAddrV4>>,
     call: impl Fn(SocketAddrV4),
     tell: impl Fn(Listing),
 ) -> Result<()> {
     let key = Key::new(id).await?;
     let mut net = Net::open(memo.as_deref()).await?;
-    let mut published: Option<(Whereabouts, SystemTime)> = None;
+    let mut published: Option<(SocketAddrV4, SystemTime)> = None;
     let mut keepers: Vec<SocketAddrV4> = Vec::new();
     let (mut found_at, mut turn, mut silent, mut last) = (SystemTime::UNIX_EPOCH, 0, 0, 0);
     // L'horloge du système avance aussi pendant la veille : au réveil, tout est refait si besoin.
     let past = |t: SystemTime, d| t.elapsed().map_or(true, |e| e >= d);
     let mut retry = Duration::from_secs(5);
     loop {
-        let w = at.borrow_and_update().clone();
-        let addrs: Vec<_> = [w.door, w.open].into_iter().flatten().collect();
-        if addrs.is_empty() {
-            at.changed().await?;
+        let Some(at) = *door.borrow_and_update() else {
+            door.changed().await?;
             continue;
-        }
-        if published.as_ref().is_none_or(|(p, t)| *p != w || past(*t, REPUBLISH)) {
-            match net.post(&key, &addrs).await {
+        };
+        if published.is_none_or(|(p, t)| p != at || past(t, REPUBLISH)) {
+            match net.post(&key, &[at]).await {
                 Ok(()) => {
-                    published = Some((w.clone(), SystemTime::now()));
+                    published = Some((at, SystemTime::now()));
                     retry = Duration::from_secs(5);
                     tell(Listing::Listed);
                 }
                 Err(e) => {
                     log::info!("annuaire : {e:#}");
                     // Une fiche encore valable ne disparaît pas parce que son renouvellement a échoué.
-                    if published.as_ref().is_none_or(|(p, t)| *p != w || past(*t, 2 * REPUBLISH)) {
+                    if published.is_none_or(|(p, t)| p != at || past(t, 2 * REPUBLISH)) {
                         tell(Listing::Unlisted(format!("{e:#}")));
                     }
-                    let _ = tokio::time::timeout(retry, at.changed()).await;
+                    let _ = tokio::time::timeout(retry, door.changed()).await;
                     retry = (retry * 2).min(Duration::from_secs(120));
                     continue;
                 }
             }
-        }
-        if w.door.is_none() {
-            let _ = tokio::time::timeout(Duration::from_secs(60), at.changed()).await;
-            continue;
         }
         let seen = if keepers.is_empty() || silent >= 5 || past(found_at, REFRESH) {
             match net.search(&key, Topic::Guest).await {
@@ -674,15 +665,16 @@ pub async fn serve(
                 call(*g);
             }
         }
-        let _ = tokio::time::timeout(POLL, at.changed()).await;
+        let _ = tokio::time::timeout(POLL, door.changed()).await;
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Côté invité.
 
-/// Durée des essais une fois l'hôte trouvé.
+/// Durée des essais une fois l'hôte trouvé, plus longue quand il faut chercher un port.
 const KNOCK: Duration = Duration::from_secs(40);
+const PROBE: Duration = Duration::from_secs(75);
 /// Recherches avant de conclure que l'hôte n'est pas dans l'annuaire.
 const LOOKS: u32 = 3;
 
@@ -700,7 +692,7 @@ async fn look(key: &Key, to: DeskId, memo: Option<&Path>, found: &watch::Sender<
             }
             Ok(_) => ensure!(
                 n + 1 < LOOKS || !found.borrow().is_empty(),
-                "poste {to} introuvable. Sur ce poste, Vifdesk doit être ouvert, « Héberger l'accès par Internet » coché, \
+                "poste {to} introuvable. Sur ce poste, Vifdesk doit être ouvert, « Accès par Internet » activé, \
                  et indiquer « Prêt pour Internet »"
             ),
             Err(e) if n + 1 >= LOOKS && found.borrow().is_empty() => return Err(e),
@@ -736,29 +728,31 @@ pub async fn enter(me: DeskId, to: DeskId, memo: Option<PathBuf>) -> Result<(Arc
     };
     let knock = async {
         hosts.wait_for(|h| !h.is_empty()).await?;
-        // Sans adresse à donner, seul un port déjà ouvert chez l'hôte peut répondre : inutile d'insister.
-        let end = Instant::now() + if mine.is_ok() { KNOCK } else { KNOCK / 5 };
-        while Instant::now() < end {
-            let all = hosts.borrow().clone();
+        // Sans adresse à donner, seul un hôte relié à Internet sans box peut répondre : inutile d'insister.
+        let mut limit = if mine.is_ok() { KNOCK } else { KNOCK / 5 };
+        let start = Instant::now();
+        while let Some(left) = limit.checked_sub(start.elapsed()) {
+            let all = hosts.borrow_and_update().clone();
             if let Ok(at) = &mine {
                 ensure!(
                     all.iter().any(|h| h.ip() != at.ip()) || cfg!(test),
                     "les deux postes sont derrière la même box, mais ne se voient pas sur le réseau local. Vérifiez qu'ils sont \
-                     sur le même Wi-Fi, et pas sur un réseau « invité »"
+                     sur le même Wi-Fi, pas sur un réseau « invité », et que leur pare-feu autorise Vifdesk en Privé et en Public"
                 );
+                if all.iter().chain([at]).any(|a| stun::shifting(*a)) {
+                    limit = PROBE;
+                }
             }
             let mut tries = JoinSet::new();
             for h in all {
-                let c = net.connect(h.into())?;
-                // Chaque essai garde aussi notre box ouverte aux paquets de l'hôte.
-                tries.spawn(async move { tokio::time::timeout(Duration::from_secs(2), c).await });
+                tries.spawn(door::reach(net.clone(), mine.as_ref().ok().copied(), h));
             }
-            while let Some(r) = tries.join_next().await {
-                if let Ok(Ok(Ok(c))) = r {
-                    return Ok(c);
-                }
+            // Une adresse plus récente relance tout : l'ancienne ne mène peut-être plus à l'hôte.
+            tokio::select! {
+                Some(r) = tries.join_next() => return r?,
+                r = hosts.changed() => r?,
+                () = tokio::time::sleep(left) => {}
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let why = match &mine {
             Ok(_) => "une des deux box, ou un pare-feu, bloque la liaison".into(),
@@ -766,12 +760,11 @@ pub async fn enter(me: DeskId, to: DeskId, memo: Option<PathBuf>) -> Result<(Arc
         };
         bail!("poste {to} trouvé, mais impossible à joindre : {}", why.trim_end_matches('.'))
     };
-    let conn = tokio::select! {
-        c = knock => c?,
-        r = look => return Err(r.err().context("recherche interrompue")?),
-        r = call => return Err(r.err().context("appel interrompu")?),
-    };
-    Ok((net, conn))
+    tokio::select! {
+        c = knock => c,
+        r = look => Err(r.err().context("recherche interrompue")?),
+        r = call => Err(r.err().context("appel interrompu")?),
+    }
 }
 
 #[cfg(test)]
@@ -859,7 +852,7 @@ mod tests {
     #[tokio::test]
     async fn l_hote_entend_l_invite() {
         let id = DeskId::random();
-        let (where_, seen) = watch::channel(Whereabouts { open: None, door: Some(at("82.65.1.2:41000")) });
+        let (where_, seen) = watch::channel(Some(at("82.65.1.2:41000")));
         let (calls, listed) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let (c, l) = (calls.clone(), listed.clone());
         let host = tokio::spawn(serve(id, None, seen, move |g| c.lock().unwrap().push(g), move |s| l.lock().unwrap().push(s)));
@@ -890,12 +883,12 @@ mod tests {
             assert!(calls.lock().unwrap().iter().all(|c| *c == at(g) || n == 1), "{g}");
         }
         // L'adresse de l'hôte change : la fiche suit.
-        where_.send(Whereabouts { open: Some(at("82.65.1.3:47110")), door: None }).unwrap();
+        where_.send(Some(at("82.65.1.3:41000"))).unwrap();
         let l = listed.clone();
         until("réinscrit", Box::new(move || l.lock().unwrap().len() == 2)).await;
         // Un invité finit par la trouver, même si l'ancienne lui est donnée d'abord.
         let (found, mut hosts) = watch::channel(Vec::new());
-        let new = hosts.wait_for(|h| *h == [at("82.65.1.3:47110")]);
+        let new = hosts.wait_for(|h| *h == [at("82.65.1.3:41000")]);
         tokio::select! {
             r = look(&key, id, None, &found) => panic!("{r:?}"),
             r = tokio::time::timeout(Duration::from_secs(40), new) => { r.expect("nouvelle adresse").unwrap(); }
@@ -916,6 +909,10 @@ mod tests {
             bad.v[i] ^= 1;
             assert!(key.read(Topic::Host, &bad).is_none());
         }
+        // Un port nul est celui d'un poste dont le port change ; aucune machine de l'annuaire n'en a.
+        let shifting = key.write(Topic::Guest, 5, &[at("82.65.1.2:0")]).unwrap();
+        assert_eq!(key.read(Topic::Guest, &shifting).unwrap(), [at("82.65.1.2:0")]);
+        assert!(!usable(&at("82.65.1.2:0")));
         // Une adresse interne ferait envoyer des paquets sur le réseau local.
         let inside = key.write(Topic::Guest, 5, &[at("192.168.1.1:80"), at("10.0.0.1:53")]).unwrap();
         assert!(key.read(Topic::Guest, &inside).unwrap().is_empty());

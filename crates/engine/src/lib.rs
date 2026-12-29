@@ -7,7 +7,6 @@ pub mod config;
 pub mod door;
 pub mod files;
 pub mod host;
-pub mod hosting;
 
 use anyhow::Result;
 use std::collections::BTreeSet;
@@ -18,6 +17,7 @@ use vifdesk_core::quic::{self, Bound, Identity};
 mod clip;
 pub mod directory;
 pub mod discovery;
+mod fan;
 mod flow;
 mod rendezvous;
 mod sound;
@@ -30,8 +30,7 @@ pub use vifdesk_platform as platform;
 /// Temps laissé au partage ou à la session d'avant pour rendre son port : les correspondants sont prévenus d'abord.
 const PORT_WAIT: Duration = Duration::from_secs(2);
 
-/// Ouvre le port demandé, ou un autre s'il reste pris : la recherche locale, l'UPnP et le relais donneront le
-/// bon aux clients. Une règle posée à la main sur la box, elle, ne suit pas : `hosting` le dit.
+/// Ouvre le port demandé, ou un autre s'il reste pris : la recherche locale et le relais donneront le bon aux clients.
 fn listen(port: u16, identity: Option<&Identity>) -> Result<Bound> {
     // Ports déjà tenus par ce programme : eux seuls se libèrent d'eux-mêmes, inutile d'attendre les autres.
     static HELD: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());

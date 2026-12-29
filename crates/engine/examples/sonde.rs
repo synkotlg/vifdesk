@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vifdesk_engine::client::{Me, dial, Event, RelayConfig, Session, Step, Target};
 use vifdesk_engine::core::{auth::{Credential, Secret}, proto::*};
-use vifdesk_engine::core::picture::Picture;
+use vifdesk_engine::core::{picture::Picture, quic};
 use vifdesk_engine::platform::clipboard::{Clipboard, Item};
 use vifdesk_engine::platform::sound::{Recorder, Speaker};
 use vifdesk_engine::{config::Config, host};
@@ -52,7 +52,6 @@ fn main() -> Result<()> {
                     relay: arg(3),
                     relay_key: arg(4),
                     internet: c.internet,
-                    memo: None,
                     peers: Some(c.peers()),
                     guests: c.guests.clone(),
                     rights: c.rights,
@@ -152,11 +151,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         "adresse" => {
-            let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
-            s.connect("192.0.2.1:9")?;
-            let std::net::IpAddr::V4(local) = s.local_addr()?.ip() else { anyhow::bail!("IPv4 seulement") };
-            let ip = vifdesk_engine::stun::public_ip(local).context("adresse Internet non trouvée")?;
-            println!("adresse Internet trouvée, publique : {}", vifdesk_engine::hosting::is_public(ip));
+            let at = rt.block_on(async { vifdesk_engine::stun::mapped(&quic::bind(0, None)?).await })?;
+            println!("adresse Internet trouvée, publique : {}", vifdesk_engine::stun::is_public(*at.ip()));
             Ok(())
         }
         "joue" => {

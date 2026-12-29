@@ -7,7 +7,6 @@ $bin = (Resolve-Path $bin).Path; $scripts = (Resolve-Path $scripts).Path
 $out = (New-Item -ItemType Directory -Force preuves-maj).FullName
 $tmp = (New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'vifdesk-maj')).FullName
 $installe = "$env:ProgramFiles\Vifdesk\vifdesk.exe"
-$bash = "$env:ProgramFiles\Git\bin\bash.exe"
 $echecs = @()
 function Verifier($ok, $quoi) {
     if ($ok) { "[ok]    $quoi" } else { "[ECHEC] $quoi"; $script:echecs += $quoi }
@@ -26,7 +25,9 @@ $actuelle = (Version "$bin/vifdesk.exe").Split(' ')[0]
 $graine = New-Object byte[] 32
 [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($graine)
 $env:CLE_SIGNATURE = [Convert]::ToBase64String($graine)
-$cle = & $bash "$scripts/annonce.sh" cle
+# L'openssl de MSYS2 : celui de Git ne sait pas lire la clé que le script lui passe sans l'écrire sur le disque.
+function Annonce { & C:\msys64\usr\bin\env.exe PATH=/usr/bin /usr/bin/bash ($scripts -replace '\\', '/' -replace '$', '/annonce.sh') @args }
+$cle = Annonce cle
 Verifier ($cle -match '^[0-9a-f]{64}$') "clé publique d'essai"
 # Le même programme, dont le numéro est changé dans le fichier. Le second se dit plus récent, mais son service ne démarre pas.
 [IO.File]::WriteAllText("$tmp/copies.py", @'
@@ -43,7 +44,7 @@ Verifier ((Version "$tmp/bonne.exe") -like '0.99.0*' -and (Version "$tmp/mauvais
 function Publier($dossier, $exe, $version) {
     New-Item -ItemType Directory -Force "$tmp/web/$dossier/latest/download", "$tmp/web/$dossier/download/v$($version -replace '\.0$')" | Out-Null
     Copy-Item $exe "$tmp/web/$dossier/download/v$($version -replace '\.0$')/vifdesk.exe"
-    $annonce = & $bash "$scripts/annonce.sh" ($exe -replace '\\', '/') $version
+    $annonce = Annonce ($exe -replace '\\', '/') $version
     if ($LASTEXITCODE) { throw "annonce" }
     [IO.File]::WriteAllText("$tmp/web/$dossier/latest/download/version.txt", ($annonce -join "`n") + "`n")
 }

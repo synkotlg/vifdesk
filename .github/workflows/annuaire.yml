@@ -3,7 +3,7 @@ name: Annuaire
 on:
   push:
     branches-ignore: [main]
-    paths: ["crates/engine/src/directory.rs", "crates/engine/src/door.rs", "crates/engine/src/stun.rs", ".github/workflows/annuaire.yml"]
+    paths: ["crates/engine/src/directory.rs", "crates/engine/src/door.rs", "crates/engine/src/stun.rs", "crates/engine/src/fan.rs", ".github/workflows/annuaire.yml"]
 concurrency:
   group: annuaire-${{ github.ref }}
   cancel-in-progress: true

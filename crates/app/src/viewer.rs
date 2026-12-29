@@ -846,7 +846,7 @@ impl Viewer {
                     s.host_name
                 )));
             }
-            theme::scroll().show(ui, |ui| self.transfers.list(ui, &s, false));
+            theme::scroll("fichiers").show(ui, |ui| self.transfers.list(ui, &s, false));
         });
     }
 

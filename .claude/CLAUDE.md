@@ -29,9 +29,9 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `together.rs` : tous les écrans en une seule image, un thread de capture par écran.
   `windows/encoder.rs` : encodeurs H.264 des cartes graphiques (Media Foundation), chacun sur son thread.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
-  `hosting.rs` : l'hôte ouvre lui-même un port sur sa box (UPnP), désactivé par défaut. `stun.rs` : adresse
-  Internet du poste, demandée à l'extérieur seulement quand la box ne la donne pas ou pour une invitation.
-  `door.rs` : codes d'invitation, connexion directe sans rien ouvrir sur la box (les deux postes s'écrivent en même temps).
+  `stun.rs` : adresse sous laquelle la box montre une prise. Le port 0 veut dire « change à chaque correspondant » (4G).
+  `door.rs` : connexion directe sans rien ouvrir sur la box (les deux postes s'écrivent en même temps), et codes d'invitation.
+  `fan.rs` : trouver le port de celui qui en change (256 prises d'un côté, des ports essayés de l'autre).
   `directory.rs` : annuaire public (DHT de BitTorrent), pour entrer par Internet avec le seul identifiant.
   `files.rs` : envoi et réception de fichiers, reprise après coupure. `clip.rs` : surveillance du presse-papiers.
   `discovery.rs` : recherche d'un identifiant sur le réseau local, et rallumage d'un poste (`wake`).
@@ -111,20 +111,19 @@ pour mesurer ce qu'il apporte.
 - Icônes : seulement celles du module `icon` de `theme.rs`. Un caractère absent des polices réduites s'affiche en carré
   vide ; le test `caracteres_presents` les vérifie. Toute icône sans nom à côté doit avoir une bulle d'aide.
 - Pas d'animation continue dans l'interface : elle redessinerait la fenêtre au repos (0 % de processeur attendu).
-- UPnP : les box répondent de façons très diverses (adresse vide, durée refusée, port déjà pris). Ne jamais
-  montrer leur réponse brute ; essayer avec `miniupnpd`, pas seulement avec la fausse box des tests.
-- État de la box : ne jamais afficher « fermé » sans preuve. Un silence de l'UPnP ou un essai manqué par
-  l'adresse Internet (beaucoup de box refusent ce détour) donnent `Hosting::Unsure`, pas `Failed`.
-- « Accès ouvert » engage : la box qui accepte ne suffit pas. `platform::firewall_blocks` lit les règles du pare-feu
-  Windows, attachées au chemin du programme et au type de réseau ; dans le doute, aucune alerte.
-  `IsPortAllowed` est à éviter : il dit « autorisé » pour un programme sans règle. Une connexion venue d'Internet lève tous les doutes.
-- Règle posée à la main sur la box : elle vise le port 47110 et une adresse locale. `listen` (host.rs) attend donc que le
-  partage précédent rende le port avant d'en prendre un autre, et `hosting` dit si le port est pris ou si l'adresse a changé
-  (notée dans `box.txt`, corrigée seulement quand quelqu'un est vraiment entré).
-- Invitation : la porte a sa propre prise et son propre port. Sur le port 47110, une vieille règle de la box détournerait
-  les paquets. Une entrée par la porte ne prouve rien sur la box : ne jamais y appeler `Handle::reached`. Le STUN passe par
-  la prise QUIC (`Bound::stun`), sinon l'adresse obtenue serait celle d'un autre port. Ports de l'hôte et de l'invité fixes
+- Internet : une seule voie, sans rien régler sur la box. L'ancienne option qui ouvrait un port (UPnP) a été retirée à la demande de
+  l'utilisateur : ne pas la remettre. « Prêt » engage : seulement sur preuve (`Listing`), jamais « fermé » sur un simple silence.
+- Pare-feu : `platform::firewall_blocks` lit les règles de Windows, attachées au chemin du programme et au type de réseau ; dans le
+  doute, aucune alerte. `IsPortAllowed` est à éviter : il dit « autorisé » pour un programme sans règle.
+- `listen` (host.rs) attend que le partage précédent rende le port 47110 avant d'en prendre un autre.
+- Porte : sa propre prise et son propre port. Sur le port 47110, une vieille règle de la box détournerait les paquets. Le STUN passe
+  par la prise QUIC (`Bound::stun`), sinon l'adresse obtenue serait celle d'un autre port. Ports de l'hôte et de l'invité fixes
   d'une fois sur l'autre, sinon il faudrait de nouveaux codes à chaque connexion.
+- Port 0 dans une adresse, une fiche ou un code : « change à chaque correspondant ». Les versions d'avant la 0.17 l'ignorent ou le
+  refusent. Celui qui en change ouvre l'éventail, l'autre essaie des ports ; si les deux en changent, le dire tout de suite.
+- Recherche de port : elle envoie des paquets vers une adresse lue dans l'annuaire, où n'importe qui écrit. D'où une recherche à la
+  fois et le compte de `Door::search`, rendu seulement quand un invité entre avec le mot de passe. Ne pas le relâcher : Vifdesk
+  servirait à inonder un tiers.
 - Annuaire : ne jamais y mettre quoi que ce soit tiré du mot de passe, qui pourrait alors être essayé hors ligne. N'importe qui
   connaissant l'identifiant peut y écrire : un invité annoncé (`Door::call`) a peu de place et de temps, et ne chasse personne.
   Plus de la moitié des machines annoncées sont muettes : ne jamais attendre l'une d'elles pour en essayer une autre, sinon hôte
@@ -133,7 +132,9 @@ pour mesurer ce qu'il apporte.
   recherche et ne garde que la plus récente.
   Le vrai réseau est injoignable depuis un conteneur : l'essayer par le workflow `annuaire.yml` (deux machines).
 - Noms Internet : les résoudre sur un thread à part, pas par tokio. Un nom introuvable retarderait la fermeture de 8 secondes.
-- Zones défilantes : `theme::scroll()`. La barre d'egui 0.38 redessine sans fin dès que le contenu dépasse (mesuré : 2,5 cœurs).
+- Zones défilantes : `theme::scroll(NOM)`, un nom différent pour chacune. Deux zones de même place dans deux colonnes ont sinon le même
+  état, et la fenêtre se redessine sans fin (mesuré sans carte graphique : 2,7 cœurs, souris posée dessus). Même effet avec la barre
+  d'egui 0.38 quand le contenu dépasse. Mesurer le repos avec la souris posée sur la fenêtre, pas seulement dehors.
 - Deux Vifdesk ouverts (changement de version) : un seul partage. L'autre attend le verrou `host.lock` et prend le
   relais (`Home::wait_turn`), sinon il montrerait une adresse où plus personne ne répond.
 - Autorisations (`Rights`) : appliquées par l'hôte seul, par `Permit::now()`. Le client ne fait que griser ses outils. Toute

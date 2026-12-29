@@ -29,7 +29,7 @@ Outils : `xvfb openbox xterm xdotool xclip imagemagick`.
    sur l'hôte détaille chaque image.
 5. Interface réelle : `vifdesk` sur `:11`, `vifdesk view 127.0.0.1` sur un second écran virtuel, piloté par
    `xdotool`, contrôlé par `import -window root vue.png`. À regarder après un changement visuel : accueil vide, avec
-   postes récents, adresse ouverte et incertaine, session en cours, réglages ; visionneuse à 1280 et 620 points de
+   postes récents, inscription en cours, prêt pour Internet, code d'invitation affiché, session en cours, réglages ; visionneuse à 1280 et 620 points de
    large, mot de passe refusé, crayon, gomme, message de priorité avec et sans les mesures. `WINIT_X11_SCALE_FACTOR=2`
    simule un écran à 200 %. Sous openbox, `xdotool getwindowgeometry` donne une position décalée du cadre : utiliser
    `xdotool mousemove --window ID X Y`.
@@ -59,23 +59,20 @@ Internet simulé : deux espaces réseau derrière deux NAT (`iptables MASQUERADE
 
 Identifiant par Internet (`directory.rs`) : mêmes deux NAT, avec en plus `annuaire 203.0.113.10 100` (exemple de
 `vifdesk-engine`) à une adresse publique, déclarée sous le nom `router.bittorrent.com` dans `/etc/netns/NOM/hosts`. Attendu : hôte
-inscrit en 2 s, première entrée en moins de 5 s, seconde plus rapide, message clair avec `--random-fully`, processeur de
+inscrit en 2 s, première entrée en moins de 5 s, seconde plus rapide, message clair avec `--random-fully` des deux côtés, processeur de
 l'hôte à 0 % entre deux entrées.
 
-Invitation (`door.rs`) : mêmes deux NAT, sans `miniupnpd` ni règle, avec un faux STUN sur les ports 3478 et 19302 d'une
+Invitation (`door.rs`) : mêmes deux NAT, avec un faux STUN sur les ports 3478 et 19302 d'une
 adresse publique, déclaré dans `/etc/netns/NOM/hosts` des deux côtés. `sonde hote` lit sur son entrée les codes à laisser
 entrer, `sonde client CODE` affiche celui à donner. Vérifier : première fois avec les deux codes, deuxième fois et hôte
-relancé sans le second code, vieille règle `dnat` vers un poste disparu, et message clair avec `--random-fully`.
-Après tout ajout sur l'accueil, mesurer le processeur au repos, fenêtre trop petite comprise : il doit rester à 0 %.
+relancé sans le second code, vieille règle `dnat` vers un poste disparu, et message clair avec `--random-fully` des deux côtés.
+Après tout ajout sur l'accueil, mesurer le processeur au repos, fenêtre trop petite et souris posée sur chaque colonne comprises : il
+doit rester à 0 %.
 
-Accès hébergé par l'hôte (UPnP) : remplacer la box de l'hôte par `miniupnpd` et des chaînes nftables
-(`upnp_table_name`, `upnp_forward_chain`, `upnp_nat_chain`), donner à son interface extérieure une adresse
-publique, par exemple 82.65.1.2, puis `vifdesk internet on`. Vérifier avec `nft list ruleset` que le port
-s'ouvre, puis disparaît quand on décoche la case et à la fermeture. Avec une adresse extérieure en
-100.64.0.0/10, l'application doit expliquer pourquoi c'est impossible.
-Refaire aussi les cas sans réponse de la box : `miniupnpd` arrêté, règle `dnat` posée à la main, avec et sans
-détour depuis l'intérieur (`masquerade` de lan vers lan). Le serveur STUN se remplace par un petit script et
-`/etc/netns/NOM/hosts`. Attendu : `Open` avec le détour, `Unsure` sans, puis `Open` dès la première entrée de l'extérieur.
+Connexion qui change de port à chaque correspondant (4G) : `iptables MASQUERADE --random-fully` d'un seul côté, le faux STUN répondant
+sur deux adresses, sinon le changement ne se voit pas. Essayer l'hôte puis l'invité dans ce cas, plusieurs fois (le temps dépend du
+hasard), par identifiant et par code. Attendu : 5 à 8 s la première fois sur un réseau simulé sans perte ; avec les deux dans ce cas,
+un message clair en quelques secondes.
 
 Plusieurs écrans : `Xvfb :62 -noreset -screen 0 1600x600x24` (sans `-noreset`, le réglage s'oublie entre deux commandes), puis
 `xrandr --setmonitor gauche 800/210x600/160+0+0 screen` et `xrandr --setmonitor droite 800/210x600/160+800+0 none`. Attendu :

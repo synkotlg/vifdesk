@@ -1,8 +1,8 @@
 //! Réglages persistants du poste.
 
-use crate::door::{looks_like_code, MAX_GUESTS};
+use crate::directory::Listing;
+use crate::door::{looks_like_code, Invite, MAX_GUESTS};
 use crate::host::HostOptions;
-use crate::hosting::Hosting;
 use crate::platform;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,30 @@ use std::path::{Path, PathBuf};
 use vifdesk_core::auth::Secret;
 use vifdesk_core::proto::{Card, DeskId, Rights, HOST_PORT};
 use vifdesk_core::quic::Identity;
+
+/// Où en est l'accès par Internet.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Access {
+    /// L'identifiant suffit pour entrer, ou non.
+    pub listing: Option<Listing>,
+    pub invite: Option<Invite>,
+}
+
+impl Access {
+    pub const LISTED: &str = "Prêt pour Internet : l'identifiant et le mot de passe suffisent.";
+
+    /// Prêt à laisser entrer par l'identifiant : inscrit, et la porte est ouverte.
+    pub fn ready(&self) -> bool {
+        self.listing == Some(Listing::Listed) && self.code().is_some()
+    }
+
+    pub fn code(&self) -> Option<&str> {
+        match &self.invite {
+            Some(Invite::Code(c)) => Some(c),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Config {
@@ -27,7 +51,7 @@ pub struct Config {
     pub relay: String,
     #[serde(default)]
     pub relay_key: String,
-    /// Ce poste héberge lui-même son accès par Internet, en ouvrant un port sur sa box.
+    /// On peut entrer sur ce poste par Internet, avec son identifiant.
     #[serde(default)]
     pub internet: bool,
     /// Adresses des postes déjà entrés par invitation.
@@ -124,7 +148,7 @@ impl Config {
                     port: HOST_PORT,
                     relay: String::new(),
                     relay_key: String::new(),
-                    internet: false,
+                    internet: true,
                     guests: Vec::new(),
                     recent: Vec::new(),
                     rights: Rights::default(),
@@ -175,6 +199,8 @@ impl Config {
     /// De quoi partager ce poste.
     pub fn host_options(&self, secrets: Vec<Secret>) -> HostOptions {
         crate::card::CARD.allow(!self.no_card);
+        // Laissé par les versions qui passaient par la box. Contient l'adresse Internet du poste.
+        let _ = std::fs::remove_file(self.path.with_file_name("box.txt"));
         HostOptions {
             name: platform::hostname(),
             id: self.id,
@@ -184,7 +210,6 @@ impl Config {
             relay: self.relay.clone(),
             relay_key: self.relay_key.clone(),
             internet: self.internet,
-            memo: Some(self.path.with_file_name("box.txt")),
             peers: Some(self.peers()),
             guests: self.guests.clone(),
             rights: self.rights,
@@ -264,26 +289,19 @@ impl Config {
         &self.path
     }
 
-    /// Note l'état de l'hébergement pour les autres processus : quand le partage tourne sans fenêtre,
-    /// l'accueil doit pouvoir afficher l'adresse. `None` à l'arrêt.
-    pub fn note_hosting(&self, s: Option<&Hosting>) {
-        let p = self.path.with_file_name("internet.json");
-        let r = match s.map(serde_json::to_vec) {
-            Some(Ok(b)) => write_private(&p, &b),
-            Some(Err(e)) => Err(e.into()),
-            None => {
-                let _ = std::fs::remove_file(&p);
-                Ok(())
-            }
-        };
+    /// Note l'état de l'accès par Internet pour les autres processus : quand le partage tourne sans fenêtre, l'accueil et
+    /// la ligne de commande doivent pouvoir le montrer.
+    pub fn note_access(&self, a: &Access) {
+        let r = serde_json::to_vec(a).map_err(Into::into).and_then(|b| write_private(&self.path.with_file_name("internet.json"), &b));
         if let Err(e) = r {
-            log::warn!("état de l'hébergement non enregistré : {e:#}");
+            log::warn!("état de l'accès par Internet non enregistré : {e:#}");
         }
     }
 
     /// État noté par le processus qui partage ce poste.
-    pub fn noted_hosting(&self) -> Option<Hosting> {
-        serde_json::from_slice(&std::fs::read(self.path.with_file_name("internet.json")).ok()?).ok()
+    pub fn noted_access(&self) -> Access {
+        let read = || serde_json::from_slice(&std::fs::read(self.path.with_file_name("internet.json")).ok()?).ok();
+        read().unwrap_or_default()
     }
 }
 

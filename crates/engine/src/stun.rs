@@ -1,44 +1,26 @@
-//! Adresse de ce poste vue d'Internet, demandée à un serveur STUN public (RFC 8489). Ne sert que si
-//! l'hébergement est demandé et que la box ne donne pas cette adresse elle-même.
+//! Adresse de ce poste vue d'Internet, demandée à des serveurs STUN publics (RFC 8489). Ne sert que si l'accès par Internet
+//! est activé, ou pour se connecter à un poste par Internet.
 
 use anyhow::{Context, Result};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
-use std::time::{Duration, Instant};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::time::Duration;
 use vifdesk_core::quic::{Bound, STUN_COOKIE as COOKIE};
 
 const SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
-const WAIT: Duration = Duration::from_millis(700);
 
-pub fn public_ip(local: Ipv4Addr) -> Option<Ipv4Addr> {
-    SERVERS.iter().find_map(|s| ask(s, local).inspect_err(|e| log::info!("adresse Internet selon {s} : {e:#}")).ok())
-}
-
-fn ask(server: impl ToSocketAddrs, local: Ipv4Addr) -> Result<Ipv4Addr> {
-    let to = server.to_socket_addrs()?.find(SocketAddr::is_ipv4).context("pas d'adresse IPv4")?;
-    let s = UdpSocket::bind((local, 0))?;
-    s.connect(to)?;
-    let id: [u8; 12] = rand::random();
-    let mut b = [0u8; 1500];
-    for _ in 0..3 {
-        s.send(&question(&id))?;
-        let end = Instant::now() + WAIT;
-        while let Some(left) = end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
-            s.set_read_timeout(Some(left))?;
-            let Ok(n) = s.recv(&mut b) else { break };
-            if let Some(at) = parse(&b[..n], &id) {
-                return Ok(*at.ip());
-            }
-        }
-    }
-    anyhow::bail!("pas de réponse")
+/// Adresse d'Internet, et non d'un réseau interne ou partagé par un opérateur (100.64.0.0/10 et 192.0.0.0/24).
+pub fn is_public(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let shared = (a == 100 && (64..128).contains(&b)) || (a, b, c) == (192, 0, 0);
+    !(a == 0 || a >= 224 || shared || ip.is_private() || ip.is_loopback() || ip.is_link_local())
 }
 
 fn question(id: &[u8; 12]) -> Vec<u8> {
     [&[0, 1, 0, 0][..], &COOKIE, id].concat()
 }
 
-/// Adresse et port sous lesquels la box montre cette prise. Deux serveurs sont interrogés : si la box ne montre pas la
-/// même adresse à chacun, un correspondant ne peut pas la connaître d'avance.
+/// Adresse sous laquelle la box montre cette prise. Deux serveurs sont interrogés : si la box ne montre pas le même port à
+/// chacun, un correspondant ne peut pas le connaître d'avance, et il vaut 0 (voir [`shifting`]).
 pub async fn mapped(net: &Bound) -> Result<SocketAddrV4> {
     let mut answers = net.stun.lock().await;
     while answers.try_recv().is_ok() {}
@@ -70,11 +52,18 @@ pub async fn mapped(net: &Bound) -> Result<SocketAddrV4> {
     }
     let mut found = seen.into_iter().flatten();
     let first = found.next().context("Internet ne répond pas : vérifiez la connexion de ce PC.")?;
+    let others: Vec<_> = found.collect();
     anyhow::ensure!(
-        found.all(|a| a == first),
-        "Cette connexion change d'adresse à chaque correspondant (réseau d'entreprise ou 4G) : d'ici, seul un port ouvert sur la box de l'autre poste permet d'entrer."
+        others.iter().all(|a| a.ip() == first.ip()),
+        "Cette connexion change d'adresse à chaque correspondant (certains réseaux d'entreprise) : Vifdesk ne peut pas passer par \
+         elle. Essayez une autre connexion, un VPN ou vifdesk-relay."
     );
-    Ok(first)
+    Ok(if others.iter().all(|a| *a == first) { first } else { SocketAddrV4::new(*first.ip(), 0) })
+}
+
+/// Vrai pour l'adresse d'un poste dont le port change à chaque correspondant (4G, réseaux d'entreprise) : voir `fan.rs`.
+pub fn shifting(at: SocketAddrV4) -> bool {
+    at.port() == 0
 }
 
 fn parse(b: &[u8], id: &[u8; 12]) -> Option<SocketAddrV4> {
@@ -124,8 +113,18 @@ mod tests {
     }
 
     #[test]
-    fn serveur_muet() {
-        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-        assert!(ask(s.local_addr().unwrap(), Ipv4Addr::LOCALHOST).is_err());
+    fn adresses_publiques() {
+        for (ip, public) in [
+            ("82.65.1.2", true),
+            ("100.63.0.1", true),
+            ("100.64.0.1", false),
+            ("100.127.9.9", false),
+            ("192.0.0.2", false),
+            ("192.168.1.1", false),
+            ("10.0.0.1", false),
+            ("0.0.0.0", false),
+        ] {
+            assert_eq!(is_public(ip.parse().unwrap()), public, "{ip}");
+        }
     }
 }

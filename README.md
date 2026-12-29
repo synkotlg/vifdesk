@@ -86,53 +86,41 @@ anciennes que la 0.17 se remplacent une dernière fois à la main.
 
 ## Accès par Internet
 
-Sur le poste à contrôler, cocher « Héberger l'accès par Internet » dans la fenêtre d'accueil (ou `vifdesk internet on`).
-Quand elle affiche « Prêt pour Internet », saisir son identifiant à 9 chiffres et son mot de passe sur l'autre poste, comme
-sur un réseau local. Aucun serveur à louer, aucun compte, rien à régler sur la box. La connexion prend quelques
-secondes (6,1 s puis 3,1 s entre deux machines de GitHub, à travers le vrai annuaire).
+Rien à régler : l'identifiant à 9 chiffres et le mot de passe suffisent, comme sur un réseau local. Aucun serveur à louer, aucun
+compte, rien à changer sur la box. L'accueil du poste à contrôler affiche « Prêt pour Internet » quand il est joignable. La
+connexion prend quelques secondes (6,1 s puis 3,1 s entre deux machines de GitHub, à travers le vrai annuaire).
+
+« Accès par Internet » est activé sur une nouvelle installation. Le bouton de l'accueil, ou `vifdesk internet off`, le coupe : le
+poste ne répond alors plus que sur son réseau local, et ne s'inscrit nulle part. Une installation plus ancienne garde son réglage.
 
 **Comment les deux postes se trouvent** : le poste à contrôler inscrit son adresse Internet, chiffrée, dans un annuaire public,
 le réseau DHT de BitTorrent. L'autre l'y lit grâce à l'identifiant, puis chacun ouvre sa propre box vers l'autre. L'image et
 les fichiers passent directement d'un poste à l'autre. Vifdesk n'échange aucun fichier par BitTorrent ; un réseau
-d'entreprise ou d'école peut toutefois bloquer cet annuaire.
+d'entreprise ou d'école peut toutefois bloquer cet annuaire. Pour connaître sa propre adresse Internet, Vifdesk interroge deux
+serveurs publics (STUN de Cloudflare et de Google), qui ne voient que cette adresse.
 
-Cela ne marche pas depuis certaines connexions (entreprise, 4G) qui changent d'adresse à chaque correspondant : il faut alors
-qu'un port soit ouvert sur la box de l'autre poste. Vifdesk le dit. « Autres moyens d'entrer » donne, en secours :
+**Connexions qui changent de port à chaque correspondant** (4G, 5G, certaines entreprises) : Vifdesk cherche le bon port, sans
+serveur. Cela marche quand un seul des deux postes est dans ce cas, et demande quelques secondes de plus, parfois davantage. Essayé
+sur un Internet simulé, pas encore avec un vrai opérateur. Quand les deux y sont, aucune liaison directe n'est possible : Vifdesk le
+dit, et il faut alors un des moyens de la fin de cette partie.
 
-- **Code d'invitation**, sans rien régler sur la box :
-  1. saisir ce code sur l'autre poste, à la place de l'identifiant, puis cliquer sur « Connecter » ;
-  2. la première fois, l'autre poste affiche un code à son tour : le coller dans « Code de l'autre poste » du
-     poste à contrôler, puis cliquer sur « Laisser entrer ». La connexion se fait alors toute seule.
+**Code d'invitation**, si l'annuaire est bloqué : le bouton « Code d'invitation » de l'accueil en donne un.
 
-  Les fois suivantes, le premier code suffit, même après un redémarrage de Vifdesk. Il en faut de nouveaux si
-  une des box change d'adresse ou de port, par exemple après une coupure. Les codes ne remplacent pas le mot
-  de passe : ils disent seulement où se trouve chaque poste. Cela ne marche pas depuis certains réseaux
-  d'entreprise ou de téléphone, qui changent d'adresse à chaque correspondant ; Vifdesk le dit alors.
-- **Port ouvert par la box** : si elle l'accepte (UPnP), Vifdesk ouvre lui-même un port et affiche l'adresse à
-  saisir sur l'autre poste. Le port se referme quand on décoche la case ou qu'on
-  ferme Vifdesk, et au plus tard en une heure après un arrêt brutal si la box gère les durées.
-  Le poste devient joignable depuis tout Internet : choisir un mot de passe permanent long.
-- **Port ouvert à la main** : port UDP 47110 vers le poste à contrôler. « Passer par la box » affiche l'adresse
-  Internet à saisir sur l'autre poste, et Vifdesk essaie d'entrer par là. Beaucoup de box refusent cet essai depuis
-  l'intérieur ; il dit alors qu'il ne peut pas vérifier, et confirme à la première connexion venue d'Internet.
-  Essayer depuis l'extérieur, par exemple avec le partage de connexion d'un téléphone, pas depuis la même box.
+1. Saisir ce code sur l'autre poste, à la place de l'identifiant, puis cliquer sur « Contrôler ».
+2. La première fois, l'autre poste affiche un code à son tour : le coller dans « Code de l'autre poste » du poste à contrôler,
+   puis cliquer sur « Laisser entrer ». La connexion se fait alors toute seule.
 
-  « Aucune réponse » alors que cela marchait : l'adresse du poste sur la box a souvent changé (Wi-Fi au lieu du
-  câble, box redémarrée) et la règle mène ailleurs. Vifdesk affiche les valeurs à mettre dans la règle, et
-  prévient quand l'adresse change. Pour l'éviter, réserver une adresse fixe (« bail DHCP statique ») dans la box.
-  « Copier le diagnostic » donne de quoi se faire aider, sans aucun mot de passe.
+Les fois suivantes, le premier code suffit, même après un redémarrage de Vifdesk. Il en faut de nouveaux si une des box change
+d'adresse ou de port, par exemple après une coupure. Les codes ne remplacent pas le mot de passe : ils disent seulement où se trouve
+chaque poste. « Copier le diagnostic », au même endroit, donne de quoi se faire aider, sans aucun mot de passe.
 
-- **VPN** de type WireGuard ou Tailscale, ou **serveur `vifdesk-relay`** : quand rien de ce qui précède ne
-  convient. Le serveur permet aussi de se connecter par identifiant.
+**Quand rien de cela ne convient** : un VPN de type WireGuard ou Tailscale, ou le serveur `vifdesk-relay`, qui permet aussi de se
+connecter par identifiant.
 
-      vifdesk-relay --key UNE_LONGUE_CLE --data /var/lib/vifdesk
+    vifdesk-relay --key UNE_LONGUE_CLE --data /var/lib/vifdesk
 
-  Ouvrir les ports UDP 47120 et 47200 à 47299, puis indiquer l'adresse et la clé dans Réglages, sur les
-  deux postes. Le serveur aide à établir une liaison directe ; si les box s'y opposent, il transmet les
-  données sans pouvoir les lire.
-
-Pour connaître sa propre adresse Internet, Vifdesk interroge deux serveurs publics (STUN de Cloudflare et de Google),
-qui ne voient que cette adresse. Cela n'arrive que si la case est cochée, ou quand on se connecte à un poste par Internet.
+Ouvrir les ports UDP 47120 et 47200 à 47299, puis indiquer l'adresse et la clé dans Réglages, sur les deux postes. Le serveur aide
+à établir une liaison directe ; si les box s'y opposent, il transmet les données sans pouvoir les lire.
 
 ## Accès sans personne devant le poste
 
@@ -236,8 +224,8 @@ la fibre simulée, une vidéo garde 57 images par seconde ou plus ; son délai p
 - Qui a l'autorisation « Fichiers » peut en envoyer, et récupérer ceux qui sont copiés sur le poste. Les noms reçus sont vérifiés :
   rien ne s'écrit hors de Téléchargements.
 - Accès par Internet : qui connaît l'identifiant peut trouver l'adresse Internet du poste dans l'annuaire, ou y déposer une
-  fausse adresse pour empêcher la connexion. Cela ne donne ni le mot de passe, ni l'accès. L'annuaire n'est utilisé que si la
-  case est cochée, ou pour chercher un identifiant absent du réseau local. L'identifiant n'est pas un secret : avec beaucoup de
+  fausse adresse pour empêcher la connexion. Cela ne donne ni le mot de passe, ni l'accès. L'annuaire sert tant
+  que « Accès par Internet » est activé, ou pour chercher un identifiant absent du réseau local. L'identifiant n'est pas un secret : avec beaucoup de
   calcul, quelqu'un pourrait les essayer tous et dresser la liste des postes inscrits. Seul le mot de passe protège l'accès : pour
   l'accès permanent, en choisir un long, qui ne sert nulle part ailleurs.
 - « Copier le diagnostic » ne contient aucun mot de passe, mais peut contenir l'adresse Internet du poste : ne pas le publier.

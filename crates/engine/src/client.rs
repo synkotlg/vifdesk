@@ -29,7 +29,7 @@ use vifdesk_platform::files::downloads;
 pub enum Target {
     Id(DeskId),
     Addr(String),
-    /// Invitation donnée par un hôte qui n'a rien ouvert sur sa box.
+    /// Invitation donnée par un hôte.
     Invite(SocketAddrV4),
 }
 
@@ -114,9 +114,8 @@ pub async fn dial(target: &Target, relay: &RelayConfig, me: Me, tell: impl Fn(Hi
             let addr = rendezvous::resolve(a, HOST_PORT).await?;
             let c = tokio::time::timeout(Duration::from_secs(8), net.connect(addr)?).await;
             let c = c.map_err(|_| anyhow!(
-                "aucune réponse de {addr}. Sur l'autre poste, Vifdesk doit être ouvert et afficher cette même adresse, port compris. \
-                 Sinon, y cocher « Héberger l'accès par Internet » et saisir ici son code d'invitation, qui ne demande rien à la box. \
-                 Si les deux postes sont derrière la même box, utiliser son identifiant à 9 chiffres."
+                "aucune réponse de {addr}. Saisissez plutôt l'identifiant à 9 chiffres de l'autre poste : il suffit sur un même réseau, \
+                 et par Internet si « Accès par Internet » y est activé."
             ))?;
             (c?, Via::Direct)
         }

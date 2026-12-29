@@ -13,7 +13,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vifdesk_engine::client::Target;
-use vifdesk_engine::config::{Config, Recent};
+use vifdesk_engine::config::{Access, Config, Recent};
 use vifdesk_engine::core::auth::{self, Secret};
 use vifdesk_engine::core::proto::Rights;
 use vifdesk_engine::directory::Listing;
@@ -21,7 +21,6 @@ use vifdesk_engine::discovery;
 use vifdesk_engine::door::Invite;
 use vifdesk_engine::card::CARD;
 use vifdesk_engine::host::{Host, HostEvent};
-use vifdesk_engine::hosting::Hosting;
 use vifdesk_engine::platform;
 use vifdesk_engine::update::Number;
 use winit::event::WindowEvent;
@@ -43,16 +42,11 @@ pub struct Home {
     /// Derniers fichiers reçus d'un invité : ce qui l'annonce, et l'un d'eux.
     received: Option<(String, PathBuf)>,
     relay: Option<(bool, String)>,
-    internet: Option<Hosting>,
-    invite: Option<Invite>,
-    /// L'identifiant suffit par Internet, ou non.
-    listing: Option<Listing>,
+    access: Access,
     /// Code affiché par l'autre poste, puis ce qu'il en est advenu.
     guest: String,
     answer: Option<Result<(), String>>,
-    /// Réglage de la box déplié.
-    by_box: bool,
-    /// Montre aussi les autres façons d'entrer.
+    /// Montre aussi le code d'invitation.
     more: bool,
     target: String,
     error: String,
@@ -129,12 +123,9 @@ impl Home {
             sessions: BTreeMap::new(),
             received: None,
             relay: None,
-            internet: None,
-            invite: None,
-            listing: None,
+            access: Access::default(),
             guest: String::new(),
             answer: None,
-            by_box: false,
             more: false,
             target: String::new(),
             error: String::new(),
@@ -199,9 +190,8 @@ impl Home {
         self.host = None;
         self.sessions.clear();
         self.relay = None;
-        self.internet = None;
-        self.invite = None;
-        self.listing = None;
+        self.access = Access::default();
+        self.cfg.note_access(&self.access);
         self.answer = None;
         crate::announce(&self.cfg);
         let _guard = self.rt.enter();
@@ -315,8 +305,7 @@ impl Home {
         });
         if self.lock.is_none() {
             theme::status(ui, theme::ACCENT, "Un autre Vifdesk ouvert partage déjà ce poste. Cette fenêtre prendra le relais dès qu'il sera fermé.");
-            self.internet = self.cfg.noted_hosting();
-            self.hosting(ui);
+            self.internet(ui);
             return;
         }
         ui.label(theme::muted("Mot de passe, valable jusqu'à la fermeture"));
@@ -332,7 +321,7 @@ impl Home {
                 theme::copy_button(ui, &self.temporary, "Copier le mot de passe");
             });
         });
-        self.hosting(ui);
+        self.internet(ui);
         if self.cfg.relay.is_empty() {
             return;
         }
@@ -343,24 +332,22 @@ impl Home {
         }
     }
 
-    /// Accès par Internet hébergé par ce poste.
-    fn hosting(&mut self, ui: &mut egui::Ui) {
+    /// Entrée par Internet, et ce qui manque quand elle n'est pas prête.
+    fn internet(&mut self, ui: &mut egui::Ui) {
         ui.separator();
         let on = self.cfg.internet;
         let mut flip = false;
         ui.horizontal(|ui| {
-            ui.label(theme::strong("Héberger l'accès par Internet", 14.5));
+            ui.label(theme::strong("Accès par Internet", 14.5));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                flip = theme::switch(ui, on, "Héberger l'accès par Internet");
+                flip = theme::switch(ui, on, "Accès par Internet");
             });
         });
         if flip && self.save(|c| c.internet = !on) {
-            self.internet = None;
-            self.invite = None;
-            self.listing = None;
+            self.access = Access::default();
             self.answer = None;
-            self.cfg.note_hosting(None);
             if let Some(h) = &self.host {
+                self.cfg.note_access(&self.access);
                 h.set_internet(!on);
             }
         }
@@ -369,107 +356,51 @@ impl Home {
                  l'adresse de ce PC est alors inscrite, chiffrée, dans un annuaire public (réseau BitTorrent).");
             return;
         }
-        // Sans chemin d'entrée, l'inscription ne sert à rien : la suite explique alors ce qui manque.
-        let way = matches!(self.invite, Some(Invite::Code(_))) || matches!(self.internet, Some(Hosting::Open(_)));
-        if self.host.is_some() {
-            match &self.listing {
-                Some(Listing::Listed) if way => {
-                    theme::status(ui, theme::ACCENT, "Prêt pour Internet : l'identifiant et le mot de passe ci-dessus suffisent.");
-                    let text = if self.more { "Masquer les autres moyens" } else { "Autres moyens d'entrer" };
-                    if theme::button(ui, icon::SETTINGS, text).clicked() {
-                        self.more = !self.more;
-                    }
-                    if !self.more {
-                        return;
-                    }
+        if self.host.is_none() {
+            // L'état vient d'un autre processus, qui ne prévient pas de ses changements.
+            self.access = self.cfg.noted_access();
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(if self.access.ready() { 20 } else { 1 }));
+        }
+        match (&self.access.listing, &self.access.invite) {
+            (_, Some(Invite::Closed(why))) => theme::status(ui, theme::DANGER, why),
+            (Some(Listing::Listed), Some(_)) => {
+                theme::status(ui, theme::ACCENT, "Prêt pour Internet : l'identifiant et le mot de passe ci-dessus suffisent.");
+                let text = if self.more { "Masquer le code d'invitation" } else { "Code d'invitation" };
+                if theme::button(ui, icon::KEY, text).on_hover_text("En secours, si l'identifiant ne suffit pas").clicked() {
+                    self.more = !self.more;
                 }
-                Some(Listing::Unlisted(why)) => {
-                    theme::status(ui, theme::MUTED, &format!("Pas encore trouvable par son identifiant : {why}."));
-                }
-                _ if self.internet.is_some() && self.invite.is_none() || way => {
-                    theme::status(ui, theme::MUTED, "Inscription dans l'annuaire public, quelques secondes");
+                if !self.more {
                     return;
                 }
-                _ => {}
             }
-        }
-        // La box n'a rien ouvert d'elle-même : l'invitation d'abord, son réglage pour qui le demande.
-        let closed = match self.internet {
-            Some(Hosting::Open(_)) => false,
-            None | Some(Hosting::Opening) => self.invite.is_some(),
-            _ => true,
-        };
-        if closed && self.host.is_some() {
-            let ready = self.invitation(ui);
-            let mut copy = false;
-            ui.horizontal(|ui| {
-                if ready && theme::button(ui, icon::SETTINGS, if self.by_box { "Masquer la box" } else { "Passer par la box" }).clicked() {
-                    self.by_box = !self.by_box;
-                }
-                copy = theme::button(ui, icon::COPY, "Copier le diagnostic").on_hover_text("À coller dans un message d'aide. Aucun mot de passe.").clicked();
-            });
-            if let (true, Some(h)) = (copy, &self.host) {
-                ui.ctx().copy_text(format!("Vifdesk {}, {}\n{}", crate::version(), std::env::consts::OS, h.diagnostic()));
+            (Some(Listing::Unlisted(why)), _) => {
+                theme::status(ui, theme::MUTED, &format!("Pas encore trouvable par son identifiant : {why}. En attendant, le code d'invitation fonctionne."));
             }
-            if ready && !self.by_box {
+            _ => {
+                theme::status(ui, theme::MUTED, "Inscription dans l'annuaire public, quelques secondes");
                 return;
             }
         }
-        let show = |ui: &mut egui::Ui, address: &str, color| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(address).monospace().size(18.0).color(color));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    theme::copy_button(ui, address, "Copier l'adresse Internet");
-                });
-            });
-        };
-        match &self.internet {
-            None | Some(Hosting::Opening) => {
-                theme::status(ui, theme::MUTED, "Vérification de la box");
-                if self.lock.is_none() {
-                    // L'état vient d'un autre processus : le relire jusqu'à la réponse de la box.
-                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-                }
-            }
-            Some(Hosting::Open(address)) => {
-                show(ui, address, theme::ACCENT);
-                theme::status(ui, theme::ACCENT, "Accès ouvert. Adresse à saisir sur l'autre poste, depuis l'extérieur.");
-            }
-            Some(Hosting::Unsure { address, why }) => {
-                show(ui, address, theme::TEXT);
-                theme::status(ui, theme::MUTED, why);
-            }
-            Some(Hosting::Failed(why)) => theme::status(ui, theme::DANGER, why),
-        }
-        if let (Some(Hosting::Unsure { .. } | Hosting::Failed(_)), Some(h)) = (&self.internet, &self.host) {
-            let again = theme::button(ui, icon::REFRESH, "Vérifier à nouveau").clicked();
-            // Le port était pris au lancement : il est peut-être libre maintenant.
-            if again && h.port() != self.cfg.port {
-                self.share();
-            } else if again {
-                h.check_internet();
+        self.invitation(ui);
+        if let Some(h) = &self.host {
+            if theme::button(ui, icon::COPY, "Copier le diagnostic").on_hover_text("À coller dans un message d'aide. Aucun mot de passe.").clicked() {
+                ui.ctx().copy_text(format!("Vifdesk {}, {}\n{}", crate::version(), std::env::consts::OS, h.diagnostic()));
             }
         }
     }
 
-    /// Entrée sans toucher à la box. Faux si ce moyen ne marche pas ici.
-    fn invitation(&mut self, ui: &mut egui::Ui) -> bool {
-        let code = match &self.invite {
-            Some(Invite::Code(c)) => c.clone(),
-            Some(Invite::Closed(why)) => {
-                theme::status(ui, theme::MUTED, why);
-                return false;
-            }
-            None => {
-                theme::status(ui, theme::MUTED, "Préparation du code d'invitation");
-                return true;
-            }
-        };
+    /// Entrée sans passer par l'annuaire : les deux personnes se donnent un code.
+    fn invitation(&mut self, ui: &mut egui::Ui) {
+        let Some(code) = self.access.code().map(str::to_owned) else { return };
         ui.label(theme::muted("1. Code d'invitation, à saisir sur l'autre PC"));
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(&code).monospace().size(20.0).color(theme::ACCENT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| theme::copy_button(ui, &code, "Copier l'invitation"));
         });
+        // Seul le Vifdesk qui partage ce poste peut laisser entrer quelqu'un.
+        if self.host.is_none() {
+            return;
+        }
         ui.label(theme::muted("2. La première fois, l'autre PC affiche un code à son tour"));
         let mut go = false;
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -489,7 +420,6 @@ impl Home {
             Some(Err(why)) => theme::status(ui, theme::DANGER, why),
             None => {}
         }
-        true
     }
 
     fn other_desk(&mut self, ui: &mut egui::Ui) {
@@ -525,7 +455,7 @@ impl Home {
         }
         let mut wake: Option<Recent> = None;
         let (mut edit, mut done) = (None, None);
-        theme::scroll().show(ui, |ui| {
+        theme::scroll("postes").show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             for r in &self.cfg.recent {
                 if let Some((_, name)) = self.editing.as_mut().filter(|e| e.0 == r.target) {
@@ -845,7 +775,7 @@ impl Home {
             ui.separator();
             // Une petite fenêtre ne montre pas tout : la suite défile.
             let height = ui.ctx().content_rect().height() - 150.0;
-            theme::scroll().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+            theme::scroll("réglages").max_height(height).min_scrolled_height(height).show(ui, |ui| {
                 theme::section(ui, icon::KEY, "Accès permanent", "Pour prendre le contrôle sans personne devant ce poste.");
                 let hint = if self.cfg.has_password() { "Défini. Nouveau mot de passe" } else { "Nouveau mot de passe" };
                 theme::field(ui, "", f32::INFINITY, egui::TextEdit::singleline(&mut f.password).password(true).hint_text(hint));
@@ -888,7 +818,7 @@ impl Home {
                     ui,
                     icon::SERVER,
                     "Serveur de mise en relation",
-                    "Facultatif : votre serveur vifdesk-relay, quand la box ne permet pas l'hébergement.",
+                    "Facultatif : votre serveur vifdesk-relay, quand l'accès par Internet ne passe pas autrement.",
                 );
                 theme::field(ui, icon::GLOBE, f32::INFINITY, egui::TextEdit::singleline(&mut f.relay).hint_text("Adresse, par exemple exemple.fr"));
                 let key = egui::TextEdit::singleline(&mut f.relay_key).password(true).hint_text("Clé du serveur");
@@ -1012,12 +942,14 @@ impl View for Home {
         while let Ok(e) = self.rx.try_recv() {
             match e {
                 HostEvent::Relay { online, detail } => self.relay = Some((online, detail)),
-                HostEvent::Internet(s) => {
-                    self.cfg.note_hosting(Some(&s));
-                    self.internet = Some(s);
+                HostEvent::Invite(i) => {
+                    self.access.invite = Some(i);
+                    self.cfg.note_access(&self.access);
                 }
-                HostEvent::Invite(i) => self.invite = Some(i),
-                HostEvent::Listing(l) => self.listing = Some(l),
+                HostEvent::Listing(l) => {
+                    self.access.listing = Some(l);
+                    self.cfg.note_access(&self.access);
+                }
                 HostEvent::Guest(at) => drop(self.save(|c| c.remember_guest(at))),
                 HostEvent::SessionStarted { session, name, addr, control } => {
                     self.answer = None;
@@ -1073,7 +1005,7 @@ impl View for Home {
                         // Sans cela, les colonnes d'egui étirent les mots pour remplir chaque ligne.
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             if i == 0 {
-                                theme::scroll().show(ui, |ui| self.this_desk(ui));
+                                theme::scroll("ce poste").show(ui, |ui| self.this_desk(ui));
                             } else {
                                 self.other_desk(ui);
                             }

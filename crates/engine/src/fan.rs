@@ -1,0 +1,118 @@
+//! Atteindre un poste dont la connexion change de port à chaque correspondant : 4G, réseaux d'entreprise.
+//!
+//! Un tel poste ne peut pas dire d'avance par quel port il répondra. Il ouvre donc un éventail de prises vers l'autre, et l'autre
+//! frappe à des ports pris dans toute la plage, chez lui. Avec 256 prises, un port sur 252 mène à l'une d'elles : il en faut 250 en
+//! moyenne, et 2 048 suffisent dans 99,97 % des cas. Si les deux postes sont dans ce cas, il faudrait des millions d'essais.
+
+use anyhow::{ensure, Context, Result};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::time::Duration;
+use tokio::task::JoinSet;
+use vifdesk_core::proto;
+
+const WIDTH: usize = 256;
+/// Une box ou un opérateur oublie souvent en 30 secondes ce qui est sorti.
+const KEEP: Duration = Duration::from_secs(10);
+const SHOTS: u32 = 2048;
+const FIRST: u32 = 1024;
+const PORTS: u32 = 65536 - FIRST;
+/// Envois groupés : une minuterie ne descend pas partout sous 15 ms.
+const BURST: u32 = 20;
+/// Pauses entre deux groupes : 200 envois par seconde, soit dix secondes en tout, ou quatre fois moins.
+pub const BRISK: Duration = Duration::from_millis(100);
+pub const CALM: Duration = Duration::from_millis(400);
+
+/// Ouvre l'éventail vers `to` et rend la première prise à laquelle il a frappé.
+pub async fn open(to: SocketAddrV4) -> Result<UdpSocket> {
+    let knock = proto::punch(&Default::default());
+    let mut all = JoinSet::new();
+    for _ in 0..WIDTH {
+        // Trop de prises pour ce système : moins nombreuses, elles demandent seulement plus d'essais.
+        let Ok(s) = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else { break };
+        all.spawn(async move {
+            let mut b = [0u8; 64];
+            loop {
+                let _ = s.send_to(&knock, to).await;
+                let hit = async {
+                    loop {
+                        match s.recv_from(&mut b).await {
+                            Ok((n, SocketAddr::V4(from))) if from == to && proto::parse_punch(&b[..n]).is_some() => return,
+                            Ok(_) => {}
+                            // Windows signale ici qu'un envoi précédent a été refusé.
+                            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                        }
+                    }
+                };
+                if tokio::time::timeout(KEEP, hit).await.is_ok() {
+                    return s;
+                }
+            }
+        });
+    }
+    ensure!(all.len() >= WIDTH / 4, "trop peu de prises réseau disponibles");
+    Ok(all.join_next().await.context("éventail fermé")??.into_std()?)
+}
+
+/// Ports à essayer, tous différents. Le pas les répartit dans la plage : un opérateur qui donne des ports voisins est trouvé
+/// aussi vite qu'un autre.
+fn ports(start: u32) -> impl Iterator<Item = u16> {
+    const STEP: u32 = 39_871;
+    (0..PORTS).map(move |i| (FIRST + (start + i * STEP) % PORTS) as u16)
+}
+
+/// Frappe à la porte d'un poste qui a ouvert son éventail vers `from`. `rest` : pause entre deux groupes d'envois.
+pub async fn knock(from: &UdpSocket, ip: Ipv4Addr, rest: Duration) {
+    let msg = proto::punch(&Default::default());
+    let mut to = ports(rand::random_range(0..PORTS)).take(SHOTS as usize);
+    loop {
+        for _ in 0..BURST {
+            let Some(p) = to.next() else { return };
+            let _ = from.send_to(&msg, (ip, p));
+        }
+        tokio::time::sleep(rest).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn ports_repartis() {
+        let all: BTreeSet<u16> = ports(64_000).collect();
+        assert_eq!((all.len() as u32, *all.first().unwrap() as u32), (PORTS, FIRST));
+        // Où que soient 256 ports voisins, l'un d'eux est essayé très tôt.
+        for start in [0, 17, 40_000, PORTS - 1] {
+            let tried: BTreeSet<u16> = ports(start).take(700).collect();
+            for from in (FIRST..65536 - 256).step_by(97) {
+                assert!(tried.range(from as u16..(from + 256) as u16).next().is_some(), "{start} {from}");
+            }
+        }
+    }
+
+    /// Sans box entre les deux : l'éventail reconnaît celui à qui il est ouvert, et la prise trouvée reste utilisable.
+    #[tokio::test]
+    async fn eventail_trouve() {
+        let (me, other) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
+        let SocketAddr::V4(at) = me.local_addr().unwrap() else { panic!() };
+        let task = tokio::spawn(open(at));
+        let found = tokio::task::spawn_blocking(move || {
+            let mut b = [0u8; 64];
+            let mut last = None;
+            for _ in 0..WIDTH {
+                last = Some(me.recv_from(&mut b).unwrap().1);
+            }
+            let msg = proto::punch(&Default::default());
+            other.send_to(&msg, last.unwrap()).unwrap();
+            me.send_to(b"autre chose", last.unwrap()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            (me, last.unwrap(), msg)
+        });
+        let (me, last, msg) = found.await.unwrap();
+        assert!(!task.is_finished());
+        me.send_to(&msg, last).unwrap();
+        let s = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+        assert_eq!(s.local_addr().unwrap().port(), last.port());
+    }
+}

@@ -349,9 +349,10 @@ pub fn field(ui: &mut Ui, icon: &str, width: f32, edit: egui::TextEdit<'_>) -> R
 }
 
 /// Zone défilante. Sans barre : celle d'egui 0.38 redemande une image à chaque image dès que le contenu dépasse. Le
-/// fondu en bas de la zone montre qu'il y a une suite.
-pub fn scroll() -> egui::ScrollArea {
-    egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+/// fondu en bas de la zone montre qu'il y a une suite. `name` : propre à chaque zone. Deux zones de même place dans deux colonnes
+/// auraient sinon le même état, que chacune effacerait à chaque image : la fenêtre se redessinerait sans fin.
+pub fn scroll(name: &str) -> egui::ScrollArea {
+    egui::ScrollArea::vertical().id_salt(name).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
 }
 
 /// Majuscule au début d'une raison venue du moteur, écrite pour suivre un deux-points.
@@ -412,5 +413,29 @@ mod tests {
             assert!(has(icons(), i), "{i:?}");
         }
         assert!(has(bold(), "Éàèùçœ « » ’ … Écran réglé"));
+    }
+
+    /// Rien ne bouge, la souris est posée sur une zone défilante : la fenêtre ne doit plus se redessiner.
+    #[test]
+    fn repos_sous_la_souris() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 200.0)));
+            let input = egui::RawInput { time: Some(time), screen_rect, events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                ui.columns(2, |c| {
+                    for (ui, name) in c.iter_mut().zip(["gauche", "droite"]) {
+                        scroll(name).show(ui, |ui| (0..30).for_each(|i| drop(ui.label(format!("Ligne {i}")))));
+                    }
+                });
+            });
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        frame(vec![egui::Event::PointerMoved(egui::pos2(60.0, 60.0))]);
+        let last = (0..120).map(|_| frame(Vec::new())).last().unwrap();
+        assert!(last > std::time::Duration::from_secs(60), "{last:?} : {:?}", ctx.repaint_causes());
     }
 }

@@ -234,6 +234,13 @@ $r = & "$bin/examples/sonde.exe" cartes
 Verifier ($r -match '^[1-4] cartes') "carte réseau trouvée, pour l'allumage à distance"
 
 "`n== images du presse-papiers"
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class Papiers {
+    [DllImport("user32.dll")] public static extern bool OpenClipboard(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool CloseClipboard();
+}
+'@
 function Dessin($l, $h, $couleur) {
     $b = New-Object Drawing.Bitmap $l, $h
     $g = [Drawing.Graphics]::FromImage($b); $g.Clear($couleur); $g.Dispose()
@@ -252,6 +259,9 @@ $c = Start-Process "$bin/examples/sonde.exe" 'client 127.0.0.1:47230 essai-local
     -RedirectStandardInput "$tmp/image.actions" -RedirectStandardOutput "$out/image-client.txt" -RedirectStandardError "$out/image-client.log"
 Start-Sleep 3
 Dessin 500 300 ([Drawing.Color]::Crimson)
+# Comme un historique du presse-papiers qui le lit au même moment : la copie doit attendre, pas se perdre.
+$tenu = [Papiers]::OpenClipboard([IntPtr]::Zero); Start-Sleep -Milliseconds 1200; [void][Papiers]::CloseClipboard()
+Verifier $tenu "presse-papiers retenu 1,2 s par un autre programme"
 Start-Sleep 5
 # Les deux postes partagent ici le même presse-papiers : l'image ne doit passer qu'une fois.
 $n = @(Select-String -Path "$out/image-hote.log" 'image 500x300 reçue').Count

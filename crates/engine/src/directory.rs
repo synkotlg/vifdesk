@@ -294,6 +294,7 @@ struct Peer {
     state: State,
     ticket: u16,
     token: Option<Vec<u8>>,
+    held: Option<i64>,
 }
 
 impl Peer {
@@ -307,6 +308,8 @@ impl Peer {
 struct Keeper {
     at: SocketAddrV4,
     token: Vec<u8>,
+    /// Numéro de la fiche qu'elle avait, valable ou non.
+    held: Option<i64>,
 }
 
 struct Net {
@@ -373,7 +376,7 @@ impl Net {
         let target = key.target(t);
         let far: Id = target.map(|b| !b);
         let distance = |id: &Id| -> Id { std::array::from_fn(|i| id[i] ^ target[i]) };
-        let new = |id, at| Peer { id, at, state: State::New, ticket: 0, token: None };
+        let new = |id, at| Peer { id, at, state: State::New, ticket: 0, token: None, held: None };
         let mut peers: Vec<Peer> = self.known.iter().map(|a| new(far, *a)).collect();
         let (start, mut entered) = (Instant::now(), false);
         let mut best: Option<(i64, Vec<SocketAddrV4>)> = None;
@@ -447,7 +450,7 @@ impl Net {
                 p.state = State::Dead;
                 continue;
             }
-            (p.state, p.id, p.token) = (State::Answered, r.id, r.token);
+            (p.state, p.id, p.token, p.held) = (State::Answered, r.id, r.token, r.item.as_ref().map(|i| i.seq));
             if let Some(i) = r.item.filter(|i| best.as_ref().is_none_or(|b| i.seq > b.0)) {
                 if let Some(at) = key.read(t, &i) {
                     best = Some((i.seq, at));
@@ -463,7 +466,7 @@ impl Net {
         ensure!(!alive.is_empty(), "l'annuaire public ne répond pas : ce réseau le bloque peut-être, ou Internet est coupé");
         log::debug!("annuaire : {t:?}, {} réponses en {} ms, fiche : {}", alive.len(), start.elapsed().as_millis(), best.is_some());
         self.remember(alive.iter().map(|p| p.at));
-        Ok((best, alive.into_iter().filter_map(|p| Some(Keeper { at: p.at, token: p.token? })).take(COPIES).collect()))
+        Ok((best, alive.into_iter().filter_map(|p| Some(Keeper { at: p.at, token: p.token?, held: p.held })).take(COPIES).collect()))
     }
 
     fn remember(&mut self, seen: impl Iterator<Item = SocketAddrV4>) {
@@ -488,26 +491,43 @@ impl Net {
         Ok(keepers)
     }
 
-    /// Dépose la fiche de l'hôte, puis la cherche comme le fera un invité, en repartant de l'entrée du réseau. Tant qu'elle
-    /// manque là où il arriverait, la dépose là aussi : « prêt » doit être prouvé.
+    /// Dépose la fiche de l'hôte par ses machines retenues et par l'entrée du réseau, d'où partent les invités : ces deux chemins
+    /// finissent parfois ailleurs, et une ancienne adresse resterait sur l'un d'eux. Puis la cherche comme le fera un invité.
+    /// Tant qu'elle manque là où il arriverait, la dépose là aussi : « prêt » doit être prouvé.
     async fn post(&mut self, key: &Key, at: &[SocketAddrV4]) -> Result<()> {
         let t = Topic::Host;
-        let (old, keepers) = self.search(key, t).await?;
-        let item = key.write(t, now().max(old.map_or(0, |o| o.0.saturating_add(1))), at)?;
-        self.put(key, t, &item, &keepers).await?;
+        let mut entry = Self::open(None).await?;
+        let (known, new) = tokio::join!(self.search(key, t), entry.search(key, t));
+        let old = [&known, &new].into_iter().flatten().filter_map(|(seen, _)| seen.as_ref().map(|s| s.0)).max();
+        let item = key.write(t, now().max(old.map_or(0, |o| o.saturating_add(1))), at)?;
+        let (known, new) = tokio::join!(
+            async { self.put(key, t, &item, &known?.1).await },
+            async { entry.put(key, t, &item, &new?.1).await }
+        );
+        // Un seul des deux suffit pour l'instant : la relecture dira s'il manque quelque part.
+        if let (Err(e), Err(_)) = (known, new) {
+            return Err(e);
+        }
         for _ in 0..PROOFS {
             let mut guest = Self::open(None).await?;
             let (seen, keepers) = match guest.search(key, t).await {
                 Ok(r) => r,
                 // Entrées du réseau injoignables pour l'instant : au moins vérifier le dépôt par le chemin connu.
-                Err(_) => self.search(key, t).await?,
+                Err(_) => {
+                    let seen = self.search(key, t).await?.0;
+                    ensure!(seen.is_some_and(|(seq, _)| seq >= item.seq), "l'annuaire public garde mal l'adresse de ce poste");
+                    return Ok(());
+                }
             };
+            let late: Vec<_> = keepers.into_iter().filter(|k| k.held.is_none_or(|seq| seq < item.seq)).collect();
+            if !late.is_empty() {
+                log::debug!("annuaire : fiche absente ou ancienne chez {} machines du chemin d'un invité, déposée là aussi", late.len());
+                if let Err(e) = guest.put(key, t, &item, &late).await {
+                    log::debug!("annuaire : {e:#}");
+                }
+            }
             if seen.is_some_and(|(seq, _)| seq >= item.seq) {
                 return Ok(());
-            }
-            log::debug!("annuaire : fiche absente du chemin d'un invité, déposée là aussi");
-            if let Err(e) = guest.put(key, t, &item, &keepers).await {
-                log::debug!("annuaire : {e:#}");
             }
         }
         bail!("l'annuaire public garde mal l'adresse de ce poste")
@@ -854,7 +874,8 @@ mod tests {
         assert!(times[times.len() / 2] < Duration::from_secs(5) && times[times.len() - 1] < Duration::from_secs(10), "{times:?}");
     }
 
-    /// L'hôte guette là où l'invité écrit, même quand la recherche tombe dans une impasse.
+    /// L'hôte guette là où l'invité écrit, même quand une recherche tombe dans une impasse. Une recherche qui se perd coûte à
+    /// l'invité un second appel, jamais un troisième : il ne doit pas se perdre toujours au même endroit.
     #[tokio::test]
     async fn hote_et_invite_partagent_des_machines() {
         entries();
@@ -863,16 +884,22 @@ mod tests {
             all.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(i * 150)).await;
                 let key = Key::new(DeskId::random()).await.unwrap();
-                let (mut host, mut guest) = (Net::open(None).await.unwrap(), Net::open(None).await.unwrap());
-                let (h, g) = tokio::join!(host.search(&key, Topic::Guest), guest.search(&key, Topic::Guest));
-                let (h, g) = (h.unwrap().1, g.unwrap().1);
-                assert!(h.len() >= NEAR && g.len() >= NEAR, "{} et {}", h.len(), g.len());
-                h.iter().take(NEAR).filter(|h| g.iter().any(|g| g.at == h.at)).count()
+                let mut host = Net::open(None).await.unwrap();
+                let watched = lookout(&mut host, &key).await.unwrap().1;
+                assert!(watched.len() >= NEAR, "{}", watched.len());
+                let mut shared = [0; 2];
+                for n in &mut shared {
+                    let guest = Net::open(None).await.unwrap().search(&key, Topic::Guest).await.unwrap().1;
+                    assert!(guest.len() >= NEAR, "{}", guest.len());
+                    *n = guest.iter().filter(|g| watched.contains(&g.at)).count();
+                }
+                shared
             });
         }
         let shared = all.join_all().await;
-        println!("en commun, sur {NEAR} : {shared:?}");
-        assert!(shared.iter().all(|n| *n > 0));
+        println!("en commun, aux deux appels : {shared:?}");
+        assert!(shared.iter().all(|n| n.iter().sum::<usize>() > 0), "{shared:?}");
+        assert!(shared.iter().flatten().filter(|n| **n == 0).count() <= 2, "{shared:?}");
     }
 
     #[tokio::test]

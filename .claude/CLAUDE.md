@@ -94,6 +94,8 @@ pour mesurer ce qu'il apporte.
   sous un nom tiré de la liste ; une annulation l'efface. `Turn` donne la main au même envoi relancé, car l'hôte peut
   s'apercevoir de la coupure après le client.
 - Débit de fichiers : mesurer dans `/dev/shm`. Un disque lent fait croire à une régression du réseau.
+- Sous Windows, un seul programme à la fois ouvre le presse-papiers, et `arboard` n'attend que 25 ms. `Clipboard::poll` et `set`
+  réessaient, sinon une copie se perd quand un autre programme la lit au même moment.
 - `arboard` ne vide pas le presse-papiers de Windows avant d'y mettre des fichiers : garder `set_files`.
 - `Rate::ceiling` retient le débit qui a saturé la liaison. Sans lui, le débit remonte jusqu'à la saturer de nouveau
   toutes les quelques secondes, avec un arrêt visible à chaque fois.
@@ -138,6 +140,8 @@ pour mesurer ce qu'il apporte.
   et invité n'aboutissent pas au même endroit. L'hôte guette là où mènent ses deux chemins (`lookout`) : avec un seul, 1 à 2 % des
   appels se perdaient sur le réseau simulé, parfois tous ceux d'un même invité. « Prêt » seulement après relecture par le chemin
   d'un invité (`Net::post`).
+  Les machines retenues et l'entrée du réseau mènent parfois à deux endroits : `Net::post` dépose par les deux, sinon l'ancienne
+  adresse restait là où arrive un invité. Mesurer ces défauts sur un cœur surchargé, ils sont rares ailleurs.
   Une ancienne fiche survit chez certaines machines après un changement d'adresse : `look` repart donc d'un autre chemin à chaque
   recherche et ne garde que la plus récente.
   Le vrai réseau est injoignable depuis un conteneur : l'essayer par le workflow `annuaire.yml` (deux machines).

@@ -644,10 +644,10 @@ pub fn set_files(paths: &[std::path::PathBuf]) -> Result<()> {
     unsafe {
         while let Err(e) = OpenClipboard(None) {
             tries += 1;
-            if tries == 20 {
+            if tries == 30 {
                 return Err(e.into());
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let r = (|| {
             EmptyClipboard()?;

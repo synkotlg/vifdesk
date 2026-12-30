@@ -7,7 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, str::FromStr};
 
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 /// Plus ancienne version avec laquelle celle-ci sait parler.
 pub const OLDEST: u16 = 6;
 /// Port UDP d'écoute par défaut d'un hôte.
@@ -107,6 +107,13 @@ pub enum Verdict {
     Locked { secs: u32 },
     Version { host: u16 },
     Busy,
+}
+
+/// Nom que se donne l'hôte, envoyé seulement après l'authentification : avant preuve du mot de passe, le `Challenge`
+/// le laisse vide, pour ne pas révéler le nom du PC à qui connaît juste l'adresse ou l'identifiant.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Named {
+    pub name: String,
 }
 
 // ---------------------------------------------------------------------------------------------

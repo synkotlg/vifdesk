@@ -21,7 +21,7 @@ use vifdesk_engine::client::Target;
 use vifdesk_engine::config::{Access, Config};
 use vifdesk_engine::directory::Listing;
 use vifdesk_engine::door::Invite;
-use vifdesk_engine::core::auth::{self, Secret, MIN_PASSWORD};
+use vifdesk_engine::core::auth::{self, Secret};
 use vifdesk_engine::host::{Host, HostEvent};
 use vifdesk_engine::platform;
 
@@ -137,7 +137,9 @@ fn run(args: &[&str]) -> Result<()> {
         ["host"] => host(None),
         ["password"] => {
             let p = read_line().context("mot de passe attendu sur l'entrée standard")?;
-            ensure!(p.chars().count() >= MIN_PASSWORD, "{MIN_PASSWORD} caractères au minimum");
+            if let Some(e) = auth::password_problem(&p) {
+                anyhow::bail!(e);
+            }
             Config::update(|c| c.set_password(Some(&p)))?;
             println!("Mot de passe permanent défini.");
             Ok(())

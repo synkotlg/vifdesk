@@ -7,8 +7,8 @@ use crate::directory::{self, Listing};
 use crate::card::{self, CARD};
 use crate::{clip, discovery, files, listen, rendezvous};
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, VecDeque};
-use std::net::{SocketAddr, SocketAddrV4};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,8 +20,8 @@ use vifdesk_core::proto::{
     self, ClientMsg, DeskId, DisplayInfo, FileAsk, HostMsg, Purpose, Rights, Tool, Verdict, ALL_DISPLAYS, MAX_CLIPBOARD,
     MAX_CONTROL_MSG, MAX_POINTS, PEN_COLOR,
 };
-use vifdesk_core::quic::{Bound, Identity};
-use vifdesk_core::quinn::{Connection, Incoming, RecvStream, SendStream};
+use vifdesk_core::quic::{Bound, Identity, RECV_WINDOW};
+use vifdesk_core::quinn::{Connection, Incoming, RecvStream, SendStream, VarInt};
 use vifdesk_core::rescue;
 use vifdesk_platform::files::downloads;
 use vifdesk_platform::{self as platform, board::Board, presence::Presence, Capture, Display, Input};
@@ -30,6 +30,49 @@ const MAX_SESSIONS: usize = 4;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Connexions en cours d'authentification acceptées en même temps.
 const MAX_PENDING: usize = 16;
+/// Au plus tant de connexions en cours d'authentification depuis une même adresse : sans cela, une seule pourrait retenir
+/// les seize places pendant tout le délai de connexion.
+const MAX_PENDING_PER_IP: u32 = 4;
+
+/// Regroupe une adresse IPv6 par préfixe /48, comme [`vifdesk_core::auth::Throttle`] : un même abonné n'a qu'une poignée de places.
+fn group(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(a) => Ipv6Addr::from_bits(a.to_bits() >> 80 << 80).into(),
+        v4 => v4,
+    }
+}
+
+/// Place tenue par une adresse pendant son authentification, rendue dès que celle-ci se termine.
+struct PendingSlot<'a> {
+    map: &'a Mutex<HashMap<IpAddr, u32>>,
+    ip: IpAddr,
+}
+
+impl<'a> PendingSlot<'a> {
+    /// Prend une place, ou `None` si l'adresse en occupe déjà le maximum.
+    fn take(map: &'a Mutex<HashMap<IpAddr, u32>>, ip: IpAddr) -> Option<Self> {
+        let ip = group(ip);
+        let mut m = map.lock().unwrap();
+        let n = m.entry(ip).or_insert(0);
+        if *n >= MAX_PENDING_PER_IP {
+            return None;
+        }
+        *n += 1;
+        Some(Self { map, ip })
+    }
+}
+
+impl Drop for PendingSlot<'_> {
+    fn drop(&mut self) {
+        let mut m = self.map.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
 
 pub struct HostOptions {
     pub name: String,
@@ -86,6 +129,8 @@ struct Shared {
     rights: RwLock<Rights>,
     next: AtomicU32,
     pending: AtomicUsize,
+    /// Connexions en cours d'authentification, par adresse : empêche une seule de retenir toutes les places.
+    pending_by_ip: Mutex<HashMap<IpAddr, u32>>,
     /// Threads d'injection en vie : chacun relâche ses touches avant de finir.
     inputs: Arc<AtomicUsize>,
     local: Arc<Local>,
@@ -140,6 +185,7 @@ impl Host {
             sessions: Mutex::default(),
             next: AtomicU32::new(1),
             pending: AtomicUsize::new(0),
+            pending_by_ip: Mutex::default(),
             inputs: Arc::default(),
             local: Arc::default(),
             internet: AtomicBool::new(false),
@@ -439,6 +485,8 @@ async fn admit(inc: Incoming, shared: &Shared, door: Option<&Door>) -> Result<Op
     if let Some(d) = door {
         d.arrived(ip);
     }
+    // Tenue jusqu'au bout de l'authentification : une adresse ne garde qu'une poignée de places parmi les seize.
+    let slot = PendingSlot::take(&shared.pending_by_ip, ip);
     let (mut tx, mut rx) = conn.accept_bi().await?;
     let refuse = {
         let mut t = shared.throttle.lock().unwrap();
@@ -446,7 +494,7 @@ async fn admit(inc: Incoming, shared: &Shared, door: Option<&Door>) -> Result<Op
         let secs = t.wait_secs(ip, now);
         if secs > 0 {
             Some(Verdict::Locked { secs })
-        } else if shared.sessions.lock().unwrap().len() >= MAX_SESSIONS {
+        } else if slot.is_none() || shared.sessions.lock().unwrap().len() >= MAX_SESSIONS {
             Some(Verdict::Busy)
         } else {
             t.attempt(ip, now);
@@ -456,7 +504,7 @@ async fn admit(inc: Incoming, shared: &Shared, door: Option<&Door>) -> Result<Op
     if let Some(v) = refuse {
         // Le client attend d'abord un défi : on lui en donne un, factice, avant le refus.
         let _: proto::Hello = proto::recv(&mut rx, 4096).await?;
-        auth::reject(&mut tx, &mut rx, &shared.name, v.clone()).await?;
+        auth::reject(&mut tx, &mut rx, v.clone()).await?;
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
         anyhow::bail!("{v:?}");
     }
@@ -469,6 +517,8 @@ async fn admit(inc: Incoming, shared: &Shared, door: Option<&Door>) -> Result<Op
     match auth::accept(&conn, &mut tx, &mut rx, &shared.name, &secrets, version).await {
         Ok((name, purpose)) => {
             shared.throttle.lock().unwrap().success(ip);
+            // Le mot de passe est prouvé : la liaison peut désormais utiliser toute sa mémoire (envoi de fichiers, grande image).
+            conn.set_receive_window(VarInt::from_u32(RECV_WINDOW));
             Ok(Some((conn, Guest { name, purpose }, tx, rx)))
         }
         Err(e) => {

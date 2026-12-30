@@ -6,7 +6,7 @@
 //! échoue. Aucune autorité de certification n'est donc nécessaire, et le relais n'a pas à être de
 //! confiance.
 
-use crate::proto::{self, Challenge, Hello, PakeOffer, PakeProof, Purpose, Response, Verdict};
+use crate::proto::{self, Challenge, Hello, Named, PakeOffer, PakeProof, Purpose, Response, Verdict};
 use anyhow::{bail, ensure, Result};
 use hmac::{Hmac, Mac};
 use quinn::{Connection, RecvStream, SendStream};
@@ -48,6 +48,29 @@ impl Secret {
 pub fn random_password() -> String {
     const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
     (0..8).map(|_| ALPHABET[rand::random_range(0..ALPHABET.len())] as char).collect()
+}
+
+/// Raison de refuser un mot de passe permanent, ou `None` s'il convient. Il ouvre l'accès sans personne devant le poste :
+/// un mot de passe trop court ou trop répandu se devinerait, l'identifiant étant public dans l'annuaire.
+pub fn password_problem(password: &str) -> Option<String> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Some(format!("{MIN_PASSWORD} caractères au minimum"));
+    }
+    // Quelques mots de passe parmi les plus répandus. La courte liste ne prétend pas tout couvrir : elle écarte les pires.
+    const COMMON: &[&str] = &[
+        "12345678", "123456789", "1234567890", "azertyui", "azertyuiop", "qwertyui", "qwertyuiop", "motdepasse",
+        "password", "passw0rd", "00000000", "11111111", "iloveyou", "abcdefgh", "changeme", "adminadmin",
+        "bonjour1", "soleil123", "vifdesk12", "administrator",
+    ];
+    let low = password.trim().to_lowercase();
+    if COMMON.contains(&low.as_str()) {
+        return Some("mot de passe trop répandu : en choisir un autre".into());
+    }
+    // Un seul caractère répété.
+    if low.chars().collect::<Vec<_>>().windows(2).all(|w| w[0] == w[1]) {
+        return Some("mot de passe trop simple : varier les caractères".into());
+    }
+    None
 }
 
 fn ids() -> (Identity, Identity) {
@@ -137,7 +160,10 @@ pub async fn login(
             let Some((_, secret)) = proven else {
                 return Err(LoginError::Other(anyhow::anyhow!("l'hôte n'a pas prouvé son identité, connexion interrompue")));
             };
-            Ok((ch.name, secret))
+            // Le nom du PC ne vient qu'ici, après preuve : un `Challenge` vide le promet dans un message à part. Un hôte d'avant
+            // la version 0.23 le donnait déjà dans le `Challenge`.
+            let name = if ch.name.is_empty() { proto::recv::<Named>(rx, MAX_MSG).await?.name } else { ch.name };
+            Ok((name.chars().filter(|c| !c.is_control()).take(64).collect(), secret))
         }
         Verdict::BadPassword => Err(LoginError::BadPassword),
         Verdict::Locked { secs } => Err(LoginError::Locked { secs }),
@@ -167,7 +193,8 @@ pub async fn accept(
         states.push(state);
         methods.push(PakeOffer { salt: s.salt, msg });
     }
-    proto::send(tx, &Challenge { version: proto::VERSION, name: name.into(), methods }).await?;
+    // Nom vide avant toute preuve : il ne part qu'une fois le mot de passe prouvé (message `Named`, plus bas).
+    proto::send(tx, &Challenge { version: proto::VERSION, name: String::new(), methods }).await?;
     if hello.version < proto::OLDEST {
         bail!("version du client incompatible : {}", hello.version);
     }
@@ -189,16 +216,19 @@ pub async fn accept(
         bail!(WrongPassword);
     };
     proto::send(tx, &v).await?;
+    // Le mot de passe est prouvé : le nom du PC peut partir.
+    proto::send(tx, &Named { name: name.into() }).await?;
     let clean = hello.name.chars().filter(|c| !c.is_control()).take(64).collect();
     Ok((clean, resp.purpose))
 }
 
-/// Refuse un client qui a déjà envoyé `Hello`, sans vérifier de mot de passe ni donner d'indice.
-pub async fn reject(tx: &mut SendStream, rx: &mut RecvStream, name: &str, v: Verdict) -> Result<()> {
+/// Refuse un client qui a déjà envoyé `Hello`, sans vérifier de mot de passe ni donner d'indice. Le nom de l'hôte reste caché,
+/// comme dans un vrai défi.
+pub async fn reject(tx: &mut SendStream, rx: &mut RecvStream, v: Verdict) -> Result<()> {
     let (a, b) = ids();
     let (_, msg) = Spake2::<Ed25519Group>::start_b(&Password::new(rand::random::<[u8; 32]>()), &a, &b);
     let methods = vec![PakeOffer { salt: rand::random(), msg }];
-    proto::send(tx, &Challenge { version: proto::VERSION, name: name.into(), methods }).await?;
+    proto::send(tx, &Challenge { version: proto::VERSION, name: String::new(), methods }).await?;
     let _: Response = proto::recv(rx, MAX_MSG).await?;
     proto::send(tx, &v).await?;
     let _ = tx.finish();
@@ -355,5 +385,19 @@ mod tests {
         ["2a01:e0a:1:2::1", "2a01:e0a:1:3:4::5", "2a01:e0a:1:2::7"].into_iter().for_each(|s| t.attempt(six(s), now));
         assert_eq!(t.wait_secs(six("2a01:e0a:1:ffff::9"), now), 2);
         assert_eq!(t.wait_secs(six("2a01:e0a:2::1"), now), 0);
+    }
+
+    #[test]
+    fn mots_de_passe_faibles_refuses() {
+        for bad in ["court", "1234567", "12345678", "azertyuiop", "PassWord", "aaaaaaaa", "00000000", "  password  "] {
+            assert!(password_problem(bad).is_some(), "{bad} aurait dû être refusé");
+        }
+        for good in ["un bon mot de passe", "tr0mbone-agrafe", "Xk7m-aze9qp"] {
+            assert!(password_problem(good).is_none(), "{good} aurait dû passer");
+        }
+        // Un mot de passe temporaire tiré au hasard est toujours accepté.
+        for _ in 0..200 {
+            assert!(password_problem(&random_password()).is_none());
+        }
     }
 }

@@ -859,8 +859,8 @@ impl Home {
                 theme::field(ui, "", f32::INFINITY, egui::TextEdit::singleline(&mut f.password).password(true).hint_text(hint));
                 ui.horizontal(|ui| {
                     if theme::button(ui, icon::CHECK, "Définir").clicked() {
-                        if f.password.chars().count() < auth::MIN_PASSWORD {
-                            f.message = format!("{} caractères au minimum.", auth::MIN_PASSWORD);
+                        if let Some(e) = auth::password_problem(&f.password) {
+                            f.message = format!("{e}.");
                         } else {
                             let p = std::mem::take(&mut f.password);
                             if self.save(|c| c.set_password(Some(&p))) {

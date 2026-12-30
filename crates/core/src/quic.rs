@@ -129,14 +129,20 @@ impl ClientCertVerifier for SelfSigned {
     }
 }
 
-fn transport() -> Arc<TransportConfig> {
+/// Mémoire de réception d'une session authentifiée : assez pour qu'une grande image ou un envoi de fichier remplisse la liaison.
+pub const RECV_WINDOW: u32 = 24 << 20;
+/// Tant que le mot de passe n'est pas prouvé, l'hôte n'accepte que de quoi faire l'authentification : un inconnu ne peut pas
+/// faire gonfler sa mémoire. L'hôte élargit ensuite la fenêtre par [`quinn::Connection::set_receive_window`].
+const PRE_AUTH_WINDOW: u32 = 512 << 10;
+
+fn transport(receive_window: u32) -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     t.congestion_controller_factory(Arc::new(crate::congestion::Factory))
         .initial_rtt(Duration::from_millis(100))
         .keep_alive_interval(Some(Duration::from_secs(4)))
         .max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(15_000))))
         .stream_receive_window(VarInt::from_u32(16 << 20))
-        .receive_window(VarInt::from_u32(24 << 20))
+        .receive_window(VarInt::from_u32(receive_window))
         .send_window(24 << 20)
         .max_concurrent_bidi_streams(4u32.into())
         .max_concurrent_uni_streams(4u32.into());
@@ -259,7 +265,8 @@ pub fn adopt(sock: UdpSocket, identity: Option<&Identity>) -> Result<Bound> {
     };
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    client.transport_config(transport());
+    // Côté client, la fenêtre reçoit la vidéo de l'hôte : elle est pleine d'emblée.
+    client.transport_config(transport(RECV_WINDOW));
 
     let server = match identity {
         Some(id) => {
@@ -270,7 +277,8 @@ pub fn adopt(sock: UdpSocket, identity: Option<&Identity>) -> Result<Bound> {
                 .with_single_cert(certs, key)?;
             tls.alpn_protocols = vec![ALPN.to_vec()];
             let mut c = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-            c.transport_config(transport());
+            // Côté hôte, la fenêtre reste petite jusqu'à ce que le mot de passe soit prouvé (voir `host::admit`).
+            c.transport_config(transport(PRE_AUTH_WINDOW));
             Some(c)
         }
         None => None,

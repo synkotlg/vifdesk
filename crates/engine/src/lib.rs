@@ -20,6 +20,7 @@ pub mod discovery;
 mod fan;
 mod flow;
 mod rendezvous;
+mod six;
 mod sound;
 pub mod stun;
 pub mod update;

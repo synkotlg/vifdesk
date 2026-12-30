@@ -439,6 +439,12 @@ impl Home {
                 Some((Entry::Arrived, _)) => {
                     theme::status(ui, theme::ACCENT, "L'autre PC est arrivé. Il lui reste à donner le bon mot de passe.")
                 }
+                Some((Entry::Stuck, _)) if self.access.ready() => theme::status(
+                    ui,
+                    theme::DANGER,
+                    "L'autre PC n'est pas encore là. Essayez plutôt avec l'identifiant : il passe par un chemin de plus que le code. \
+                     Même version de Vifdesk sur les deux PC.",
+                ),
                 Some((Entry::Stuck, _)) => theme::status(
                     ui,
                     theme::DANGER,

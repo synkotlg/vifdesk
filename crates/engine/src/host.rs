@@ -93,7 +93,7 @@ struct Shared {
     internet: AtomicBool,
     door: Mutex<Option<OpenDoor>>,
     /// Adresse de la porte à inscrire dans l'annuaire, et ce qui l'y tient à jour.
-    place: watch::Sender<Option<SocketAddrV4>>,
+    place: watch::Sender<Vec<SocketAddr>>,
     listing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     listed: Mutex<Option<Listing>>,
     /// Invités annoncés par l'annuaire.
@@ -189,11 +189,16 @@ impl Host {
         let _guard = self.rt.enter();
         open_door(&self.shared, self.id, &self.identity);
         let (w, w2) = (Arc::downgrade(&self.shared), Arc::downgrade(&self.shared));
-        let call = move |at| {
+        let call = move |at: &[SocketAddr]| {
             let Some(shared) = w.upgrade() else { return };
             shared.calls.fetch_add(1, Ordering::Relaxed);
-            if let Some(d) = shared.door() {
-                d.call(at);
+            let Some(door) = shared.door() else { return };
+            // Une adresse de chaque sorte au plus : c'est celle d'un seul poste.
+            if let Some(a) = at.iter().find_map(door::four) {
+                door.call(a);
+            }
+            if let Some(a) = at.iter().find_map(door::six) {
+                door.call_six(a);
             }
         };
         let tell = move |l: Listing| {
@@ -235,14 +240,16 @@ impl Host {
         let door = self.shared.door();
         let heard = door.as_ref().map_or(0, |d| d.heard());
         let kind = door.as_ref().map_or("non", |d| d.kind());
+        let six = if door.as_ref().is_some_and(|d| d.six().is_some()) { "oui" } else { "non" };
         let guests = self.shared.guests.lock().unwrap().len();
         let listed = self.shared.listed.lock().unwrap().clone();
         format!(
-            "côté contrôlé, port de ce PC : {}\npare-feu Windows : {}\naccès par Internet : {}, {} poste(s) déjà venu(s)\n\
+            "côté contrôlé, port de ce PC : {}\npare-feu Windows : {}\naccès par Internet : {}, IPv6 : {}, {} poste(s) déjà venu(s)\n\
              code de l'autre poste : {}\nannuaire : {}, {} demande(s) d'entrée\ncarte graphique : {}",
             self.port,
             if platform::firewall_blocks(self.port) { "bloque les postes du réseau local" } else { "aucun blocage trouvé" },
             kind,
+            six,
             guests,
             match self.entry() {
                 None => "aucun".into(),
@@ -337,12 +344,15 @@ fn open_door(shared: &Arc<Shared>, me: DeskId, identity: &Identity) {
         Ok((door, mut found)) => {
             let door = Arc::new(door);
             let (keeper, events) = (door.clone(), shared.events.clone());
-            let weak = Arc::downgrade(shared);
+            let (weak, six) = (Arc::downgrade(shared), door.clone());
             let keep = tokio::spawn(async move {
                 let tell = |i: Invite| {
                     if let Some(shared) = weak.upgrade() {
-                        let at = i.address();
-                        shared.place.send_if_modified(|p| std::mem::replace(p, at) != at);
+                        let mut at: Vec<SocketAddr> = i.address().into_iter().map(Into::into).collect();
+                        if !at.is_empty() {
+                            at.extend(six.six().map(SocketAddr::from));
+                        }
+                        shared.place.send_if_modified(|p| std::mem::replace(p, at.clone()) != at);
                     }
                     events(HostEvent::Invite(i));
                 };
@@ -366,7 +376,7 @@ fn open_door(shared: &Arc<Shared>, me: DeskId, identity: &Identity) {
 fn close_door(shared: &Shared, (code, why): (u32, &str)) {
     if let Some(OpenDoor { door, tasks }) = shared.door.lock().unwrap().take() {
         tasks.iter().for_each(|t| t.abort());
-        shared.place.send_replace(None);
+        shared.place.send_replace(Vec::new());
         door.close(code, why);
     }
 }

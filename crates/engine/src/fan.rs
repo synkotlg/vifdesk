@@ -131,12 +131,12 @@ mod tests {
                     all.push(me.recv_from(&mut b).unwrap().1);
                 }
                 // Une prise n'écrit qu'à une des portes de côté : celle qui a écrit à la porte voulue.
-                let last = Some(beside.map_or(all[WIDTH - 1], |i: usize| sides[i].recv_from(&mut b).unwrap().1));
+                let last = beside.map_or(all[WIDTH - 1], |i: usize| sides[i].recv_from(&mut b).unwrap().1);
                 let msg = proto::punch(&Default::default());
-                other.send_to(&msg, last.unwrap()).unwrap();
-                me.send_to(b"autre chose", last.unwrap()).unwrap();
+                other.send_to(&msg, last).unwrap();
+                me.send_to(b"autre chose", last).unwrap();
                 std::thread::sleep(Duration::from_millis(100));
-                (last.unwrap(), msg, sides)
+                (last, msg, sides)
             });
             let (last, msg, _sides) = found.await.unwrap();
             assert!(!task.is_finished());

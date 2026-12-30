@@ -125,7 +125,11 @@ serveurs publics (STUN de Cloudflare et de Google), qui ne voient que cette adre
 **Connexions qui changent de port à chaque correspondant** (4G, 5G, certaines entreprises) : Vifdesk cherche le bon port, sans
 serveur. Cela marche quand un seul des deux postes est dans ce cas, avec la version 0.17 ou plus récente sur les deux, et demande
 quelques secondes de plus, parfois davantage. Essayé sur un Internet simulé, pas encore avec un vrai opérateur. Quand les deux y sont,
-aucune liaison directe n'est possible : Vifdesk le dit, et il faut alors un des moyens de la fin de cette partie.
+seul l'IPv6 les relie. Sans lui, Vifdesk le dit, et il faut alors un des moyens de la fin de cette partie.
+
+**IPv6** : quand les deux postes en ont une adresse, comme chez la plupart des opérateurs fixes, Vifdesk essaie aussi ce chemin en
+même temps que l'autre, et garde le premier qui aboutit. Aucune adresse n'y est partagée entre abonnés. Il faut la version 0.20 sur
+les deux, et entrer par l'identifiant : un code d'invitation ne porte qu'une adresse IPv4. Essayé sur un Internet simulé.
 
 **Box qui répondent aux paquets inconnus**, ou qui les confient à un appareil (« DMZ ») : jusqu'à la 0.17, la connexion pouvait ne
 jamais aboutir. En 0.18, la première passait, mais un essai abandonné pouvait bloquer les suivants. En 0.19, d'autres box bloquaient :
@@ -284,7 +288,7 @@ Ce code n'a pas fait l'objet d'un audit de sécurité externe.
 - Pas de macOS ni de Wayland. Le micro n'est pas transmis.
 - La fenêtre d'accueil de Vifdesk ne se règle pas à distance, même sur ses propres postes.
 - Le rallumage à distance ne passe pas par Internet : il faut un autre poste allumé sur le même réseau.
-- IPv4 et UDP seulement : un réseau qui bloque l'UDP empêche la connexion.
+- UDP seulement : un réseau qui le bloque empêche la connexion. L'IPv6 ne sert que par Internet, avec l'identifiant.
 
 ## Compiler
 

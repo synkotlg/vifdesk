@@ -13,6 +13,8 @@
 # ATTENTE : secondes avant de saisir un code (3). ESSAI : secondes laissées à une liaison (14). DUREE : d'une session, en ms (3000).
 # PAUSE : secondes entre deux étapes (3). LOIN : machines entre les deux box (8), 1 pour deux abonnés voisins. BIN : dossier des programmes ; BINA et BINB, pour deux
 # versions différentes. DISPLAY : écran à partager.
+# SIX=1 : les box donnent aussi une adresse IPv6, et n'y laissent entrer que les réponses. COUPE=4 ou 6 : rien ne passe entre elles en IPv4 ou en IPv6.
+#   Le noyau d'un conteneur est parfois sans IPv6 : voir `ipv6.sh`.
 # Plusieurs à la fois : NOM différent pour chacun, quatre au plus. Rien ne reste après l'essai, sauf les journaux, dont il donne le dossier.
 MODE=$1; CHEZ_A=$2; CHEZ_B=$3; T=${NOM:-b}; BIN=${BIN:-${CARGO_TARGET_DIR:-target}/fast}; O=$(mktemp -d); I=${T}I
 NS="$I ${T}A ${T}B ${T}2 ${T}3 ${T}a ${T}b"; PIDS=""
@@ -73,13 +75,28 @@ nat() { # ROUTEUR INTERFACE [options] : laisse sortir, ne laisse entrer que les 
   dans $n iptables -P FORWARD DROP; dans $n iptables -A FORWARD -i lan -j ACCEPT
   dans $n iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED,DNAT -j ACCEPT
 }
+lien6() { # HAUT INTERFACE BAS INTERFACE RESEAU : relie en IPv6, de haut en bas
+  ip -n $1 addr add $5::1/64 dev $2 nodad; ip -n $3 addr add $5::2/64 dev $4 nodad; ip -n $3 route add default via $5::1
+}
+six() { # ROUTEUR POSTE NUMERO DOUBLE
+  local r=2a0f:$3 n
+  for n in $I $1 $T$3; do dans $n sysctl -qw net.ipv6.conf.all.forwarding=1; done
+  lien6 $I w$3 $1 wan $r:1; ip -n $I route add $r::/32 via $r:1::2
+  if [ "$4" ]; then
+    lien6 $1 lan $T$3 eth0 $r:2; lien6 $T$3 lan $2 eth0 $r:3; ip -n $1 route add $r:3::/64 via $r:2::2
+  else lien6 $1 lan $2 eth0 $r:3; fi
+  dans $1 ip6tables -P FORWARD DROP; dans $1 ip6tables -A FORWARD -i lan -j ACCEPT
+  dans $1 ip6tables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+}
 box() { # ROUTEUR POSTE NUMERO TYPE
   python3 -I $O/cable.py $I w$3 $1 wan > $O/cable$3.log & PIDS="$PIDS $!"
   until grep -q ok $O/cable$3.log; do sleep .05; done
   ip -n $I addr add 198.18.$3.1/24 dev w$3; ip -n $I link set w$3 up
   ip -n $1 addr add 198.18.$3.9/24 dev wan; ip -n $1 link set wan up; ip -n $1 route add default via 198.18.$3.1
   case $4 in op-*) dans $1 iptables -t mangle -A PREROUTING -i lan -j TTL --ttl-dec ${SAUTS:-1}; set -- $1 $2 $3 ${4#op-} op;; esac
-  if [ $4 = double -o "$5" ]; then lan $1 $T$3 192.168.$3; lan $T$3 $2 10.7.0; nat $T$3 eth0 -j MASQUERADE; else lan $1 $2 192.168.$3; fi
+  local D=$5; [ $4 = double ] && D=1
+  if [ "$D" ]; then lan $1 $T$3 192.168.$3; lan $T$3 $2 10.7.0; nat $T$3 eth0 -j MASQUERADE; else lan $1 $2 192.168.$3; fi
+  [ "$SIX" ] && six $1 $2 $3 $D
   case $4 in sourd-*) dans $1 iptables -A FORWARD -o wan -m ttl --ttl-lt 8 -j DROP; set -- $1 $2 $3 ${4#sourd-};; esac
   case $4 in court-*) dans $1 sysctl -qw net.netfilter.nf_conntrack_udp_timeout=${COURT:-12} net.netfilter.nf_conntrack_udp_timeout_stream=${COURT:-12}; set -- $1 $2 $3 ${4#court-};; esac
   case $4 in
@@ -97,6 +114,8 @@ box() { # ROUTEUR POSTE NUMERO TYPE
   printf '127.0.0.1 localhost\n198.18.0.10 stun.cloudflare.com router.bittorrent.com\n198.18.0.11 stun.l.google.com\n' > /etc/netns/$2/hosts
 }
 box ${T}A ${T}a 2 $CHEZ_A; box ${T}B ${T}b 3 $CHEZ_B
+[ "$COUPE" = 4 ] && dans $I iptables -A FORWARD -p udp -j DROP
+[ "$COUPE" = 6 ] && dans $I ip6tables -A FORWARD -p udp -j DROP
 dans $I python3 -I $O/stun.py & PIDS="$PIDS $!"
 [ $MODE = id ] && { dans $I $BIN/examples/annuaire 198.18.0.10 100 > $O/annuaire.log 2>&1 & PIDS="$PIDS $!"; }
 sleep .5; export RUST_LOG=info,vifdesk_engine=debug

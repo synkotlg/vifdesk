@@ -30,6 +30,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
   `together.rs` : tous les écrans en une seule image, un thread de capture par écran.
   `windows/encoder.rs` : encodeurs H.264 des cartes graphiques (Media Foundation), chacun sur son thread.
 - `crates/engine` : hôte, client, contrôle de débit, découverte, mise en relation, réglages.
+  `six.rs` : second chemin par Internet, en IPv6, essayé en même temps que celui de `door.rs`.
   `stun.rs` : adresse sous laquelle la box montre une prise. Le port 0 veut dire « change à chaque correspondant » (4G).
   `door.rs` : connexion directe sans rien ouvrir sur la box (les deux postes s'écrivent en même temps), portes de côté, codes d'invitation.
   `fan.rs` : trouver le port de celui qui en change (256 prises d'un côté, des ports essayés de l'autre).
@@ -147,6 +148,9 @@ pour mesurer ce qu'il apporte.
   entre abonnés) garde ceux de cette partie : `settle` y place la porte et l'invité. L'ordre de `SIDES` fait partie du protocole.
 - Deux opérateurs différents : le cas courant est Free (`plage`) contre un routeur de l'opérateur derrière la box (`op-…`). Le rejouer
   avec `SAUTS=3`, 6 et 9 : la 0.19 passait à 3 sauts et bloquait à 5, dans un seul sens. D'où plusieurs portées dans `SIDES` et `fan::REACH`.
+- IPv6 : son adresse suit les deux adresses IPv4 dans la fiche de l'annuaire, où les versions d'avant la 0.20 ne la lisent pas. Prise
+  ouverte à cette seule adresse, relue régulièrement car Windows en change. Essais de mot de passe comptés par bloc `/48` (`Throttle`),
+  un abonné ayant des milliards d'adresses. Le conteneur est sans IPv6 : `ipv6.sh` rejoue `deux-box.sh` dans une machine virtuelle.
 - Un verrou pris dans `format!` ou un `match` y reste jusqu'au bout : le prendre une seconde fois fige la fenêtre (« Copier le diagnostic »,
   0.18 et 0.19). Lire d'abord, écrire le texte ensuite ; `Shared::door()` rend une copie.
 - Ne jamais essayer une seule connexion : la première passait, et les suivantes non (0.18). `deux-box.sh` rejoue les deux sens, les
@@ -215,5 +219,5 @@ pour mesurer ce qu'il apporte.
 ## Limites assumées
 
 Un programme du poste contrôlé qui simule des clics (AutoHotkey) compte comme la personne sur place.
-IPv4 et UDP seulement, pas de Wayland ni de macOS, pas de micro, pas de rallumage par Internet. Sous
+UDP seulement, IPv6 par Internet et avec l'identifiant seulement, pas de Wayland ni de macOS, pas de micro, pas de rallumage par Internet. Sous
 Windows, l'écran UAC et l'écran de connexion demandent « Accès complet ». Devant eux, la priorité à la personne sur place n'est pas garantie.

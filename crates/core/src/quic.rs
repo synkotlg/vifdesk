@@ -231,8 +231,12 @@ impl Bound {
 
 /// Ouvre la prise UDP. Avec une identité, l'extrémité accepte aussi les connexions entrantes.
 pub fn bind(port: u16, identity: Option<&Identity>) -> Result<Bound> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).with_context(|| format!("port UDP {port} indisponible"))?;
-    adopt(sock, identity)
+    bind_at((Ipv4Addr::UNSPECIFIED, port).into(), identity)
+}
+
+/// Comme [`bind`], à une seule des adresses de ce poste.
+pub fn bind_at(at: SocketAddr, identity: Option<&Identity>) -> Result<Bound> {
+    adopt(UdpSocket::bind(at).with_context(|| format!("port UDP {} indisponible", at.port()))?, identity)
 }
 
 /// Comme [`bind`], sur une prise déjà ouverte.
@@ -276,7 +280,8 @@ pub fn adopt(sock: UdpSocket, identity: Option<&Identity>) -> Result<Bound> {
     let buffers = socket2::SockRef::from(&sock);
     let _ = buffers.set_recv_buffer_size(4 << 20);
     let _ = buffers.set_send_buffer_size(4 << 20);
-    let (raw, ttl) = (sock.try_clone()?, sock.ttl()?);
+    // Windows ne la donne pas pour une prise IPv6, où `whisper` ne sert pas.
+    let (raw, ttl) = (sock.try_clone()?, sock.ttl().unwrap_or(64));
     let runtime = quinn::default_runtime().context("exécuteur tokio requis")?;
     let ((stun, answers), knocks) = (mpsc::channel(8), broadcast::Sender::new(16));
     let tap = Arc::new(Tap { inner: runtime.wrap_udp_socket(sock)?, stun, knocks: knocks.clone() });

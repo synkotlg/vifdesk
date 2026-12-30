@@ -24,10 +24,10 @@
 //! Ces ports voisins se devinent seulement si la box les garde. Une box qui n'a qu'une partie des ports (adresse partagée entre
 //! abonnés) garde ceux de cette partie : [`settle`] y déplace la prise.
 
-use crate::{fan, listen, stun};
+use crate::{fan, listen, six, stun};
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -252,6 +252,10 @@ pub struct Door {
     probe: Mutex<Probe>,
     others: Mutex<Vec<Other>>,
     entries: mpsc::UnboundedSender<Arc<Bound>>,
+    /// Second chemin, en IPv6 : adresse et prise.
+    six: Mutex<Option<(SocketAddrV6, Arc<Bound>)>>,
+    /// Invités à qui écrire par ce chemin.
+    greeted: Mutex<Vec<(SocketAddrV6, tokio::task::JoinHandle<()>)>>,
     /// Dernier code saisi sur ce poste : adresse, heure, et où en est l'invité.
     asked: Mutex<Option<(SocketAddrV4, Instant, Entry)>>,
     /// Paquets reçus de lui depuis.
@@ -292,6 +296,8 @@ impl Door {
             probe: Mutex::new(Probe { task: None, left: PROBES, at: now }),
             others: Mutex::default(),
             entries,
+            six: Mutex::default(),
+            greeted: Mutex::default(),
             asked: Mutex::default(),
             heard: AtomicU32::new(0),
             opened: now,
@@ -311,6 +317,43 @@ impl Door {
 
     fn port(&self) -> u16 {
         local(&self.net())
+    }
+
+    /// Adresse IPv6 où entrer aussi.
+    pub fn six(&self) -> Option<SocketAddrV6> {
+        self.six.lock().unwrap().as_ref().map(|s| s.0)
+    }
+
+    /// Suit l'adresse IPv6 de ce poste, que Windows renouvelle de lui-même.
+    fn follow_six(&self) {
+        let here = six::address();
+        let mut six = self.six.lock().unwrap();
+        if six.as_ref().map(|s| *s.0.ip()) == here {
+            return;
+        }
+        if let Some((_, net)) = six.take() {
+            // Ceux qui sont entrés par l'ancienne y restent.
+            self.others.lock().unwrap().push(Other { ears: net.knocks.subscribe(), net, seen: Instant::now(), side: None });
+        }
+        *six = here.and_then(|ip| six::open(ip, self.port(), Some(&self.identity)));
+        if let Some((_, net)) = &*six {
+            log::info!("accès possible en IPv6 aussi");
+            let _ = self.entries.send(net.clone());
+        }
+    }
+
+    /// Écrit en IPv6 à un poste qui s'est annoncé dans l'annuaire, comme [`call`](Self::call).
+    pub fn call_six(&self, at: SocketAddrV6) {
+        let Some(net) = self.six.lock().unwrap().as_ref().map(|s| s.1.clone()) else { return };
+        let mut g = self.greeted.lock().unwrap();
+        g.retain(|(_, t)| !t.is_finished());
+        if g.iter().any(|(a, _)| *a == at) {
+            return;
+        }
+        if g.len() >= MAX_CALLS {
+            g.remove(0).1.abort();
+        }
+        g.push((at, tokio::spawn(six::knock(net, at, CALL_FOR))));
     }
 
     /// Paquets venus du poste dont le code a été saisi : s'il y en a, seules nos réponses se perdent.
@@ -523,6 +566,10 @@ impl Door {
         if let Some(t) = self.probe.lock().unwrap().task.take() {
             t.abort();
         }
+        self.greeted.lock().unwrap().drain(..).for_each(|(_, t)| t.abort());
+        if let Some((_, net)) = self.six.lock().unwrap().take() {
+            net.endpoint.close(code.into(), why.as_bytes());
+        }
         self.net().endpoint.close(code.into(), why.as_bytes());
         for o in self.others.lock().unwrap().drain(..) {
             o.net.endpoint.close(code.into(), why.as_bytes());
@@ -578,6 +625,7 @@ impl Door {
             let every = if to.is_empty() { Duration::ZERO } else { RECHECK };
             if asked.is_none_or(|t| !fast && t.elapsed() >= every) {
                 asked = Some(now);
+                self.follow_six();
                 let mut at = stun::mapped(&net).await;
                 if let Some(seen) = at.as_ref().ok().copied() {
                     // Déplacer la porte ne coupe personne : seulement quand elle est vide.
@@ -605,10 +653,11 @@ impl Door {
                     }
                     Err(e) => Invite::Closed(format!("{e:#}")),
                 };
-                if last.as_ref() != Some(&state) {
+                let now = Some((state.clone(), self.six()));
+                if last != now {
                     log::info!("invitation : {state:?}");
-                    tell(state.clone());
-                    last = Some(state);
+                    tell(state);
+                    last = now;
                 }
             }
             let _ = tokio::time::timeout(if fast { FAST } else { KEEP }, self.changed.notified()).await;
@@ -684,9 +733,9 @@ pub async fn place(net: Arc<Bound>) -> Result<(Arc<Bound>, SocketAddrV4)> {
 }
 
 /// Un essai de liaison. Il garde aussi notre box ouverte aux paquets de l'hôte.
-async fn dial(net: &Bound, to: SocketAddrV4) -> Result<Option<Connection>> {
+pub async fn dial(net: &Bound, to: SocketAddr) -> Result<Option<Connection>> {
     const TRY: Duration = Duration::from_secs(2);
-    let c = tokio::time::timeout(TRY, net.connect(to.into())?).await;
+    let c = tokio::time::timeout(TRY, net.connect(to)?).await;
     if let Ok(Err(e)) = &c {
         log::info!("essai vers l'hôte : {e:#}");
         tokio::time::sleep(FAST).await;
@@ -695,10 +744,10 @@ async fn dial(net: &Bound, to: SocketAddrV4) -> Result<Option<Connection>> {
 }
 
 /// Rend la main quand `from` a frappé ici.
-async fn heard(knocks: &mut broadcast::Receiver<SocketAddr>, from: SocketAddrV4) {
+pub async fn heard(knocks: &mut broadcast::Receiver<SocketAddr>, from: SocketAddr) {
     loop {
         match knocks.recv().await {
-            Ok(at) if at == SocketAddr::V4(from) => return,
+            Ok(at) if at == from => return,
             Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
             _ => {}
         }
@@ -764,7 +813,7 @@ pub async fn reach(
         loop {
             match knocks.recv().await {
                 Ok(SocketAddr::V4(at)) if at.ip() == to.ip() && at != to => {
-                    if let Some(c) = dial(&net, at).await? {
+                    if let Some(c) = dial(&net, at.into()).await? {
                         return Ok((net, c));
                     }
                 }
@@ -793,8 +842,8 @@ pub async fn reach(
                 Manner::Back if since.elapsed() < RECALL => Duration::ZERO,
                 Manner::Back => RECALL_EVERY,
             };
-            open |= !wait.is_zero() && tokio::time::timeout(wait, heard(&mut called, to)).await.is_ok();
-            if let Some(c) = dial(&net, to).await? {
+            open |= !wait.is_zero() && tokio::time::timeout(wait, heard(&mut called, to.into())).await.is_ok();
+            if let Some(c) = dial(&net, to.into()).await? {
                 return Ok((net.clone(), c));
             }
         }
@@ -804,7 +853,7 @@ pub async fn reach(
             let (found, at) = fan::open(to).await?;
             let found = Arc::new(quic::adopt(found, None)?);
             for _ in 0..3 {
-                if let Some(c) = dial(&found, at).await? {
+                if let Some(c) = dial(&found, at.into()).await? {
                     return Ok((found, c));
                 }
             }
@@ -825,12 +874,12 @@ async fn beside(net: Arc<Bound>, to: SocketAddrV4, loud: bool) -> Result<(Arc<Bo
     let mut called = net.knocks.subscribe();
     if !loud {
         net.whisper(to, FAR);
-        while tokio::time::timeout(WHISPER, heard(&mut called, to)).await.is_err() {
+        while tokio::time::timeout(WHISPER, heard(&mut called, to.into())).await.is_err() {
             net.whisper(to, FAR);
         }
     }
     loop {
-        if let Some(c) = dial(&net, to).await? {
+        if let Some(c) = dial(&net, to.into()).await? {
             return Ok((net, c));
         }
     }
@@ -937,6 +986,14 @@ impl Drop for Door {
     fn drop(&mut self) {
         self.close(0, "hôte arrêté");
     }
+}
+
+pub fn four(at: &SocketAddr) -> Option<SocketAddrV4> {
+    if let SocketAddr::V4(a) = at { Some(*a) } else { None }
+}
+
+pub fn six(at: &SocketAddr) -> Option<SocketAddrV6> {
+    if let SocketAddr::V6(a) = at { Some(*a) } else { None }
 }
 
 /// Adresse d'un correspondant venu par la porte.

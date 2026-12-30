@@ -13,7 +13,7 @@ use quinn::{Connection, RecvStream, SendStream};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 const MAX_MSG: usize = 4096;
@@ -222,9 +222,17 @@ impl Throttle {
     const FREE: u32 = 3;
     const MAX_DELAY: u64 = 300;
 
+    /// Un abonné dispose de milliards d'adresses IPv6 : elles comptent pour une seule, avec celles de ses proches voisins.
+    fn who(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(a) => Ipv6Addr::from_bits(a.to_bits() >> 80 << 80).into(),
+            v4 => v4,
+        }
+    }
+
     /// Secondes d'attente imposées à cette adresse, ou 0.
     pub fn wait_secs(&self, ip: IpAddr, now: Instant) -> u32 {
-        let Some((n, last)) = self.0.get(&ip) else { return 0 };
+        let Some((n, last)) = self.0.get(&Self::who(ip)) else { return 0 };
         if *n < Self::FREE {
             return 0;
         }
@@ -237,12 +245,12 @@ impl Throttle {
         if self.0.len() > 4096 {
             self.0.retain(|_, (_, t)| now.saturating_duration_since(*t) < Duration::from_secs(3600));
         }
-        let e = self.0.entry(ip).or_insert((0, now));
+        let e = self.0.entry(Self::who(ip)).or_insert((0, now));
         *e = (e.0.saturating_add(1), now);
     }
 
     pub fn success(&mut self, ip: IpAddr) {
-        self.0.remove(&ip);
+        self.0.remove(&Self::who(ip));
     }
 }
 
@@ -342,5 +350,10 @@ mod tests {
         assert_eq!(t.wait_secs(ip, now + Duration::from_secs(301)), 0);
         t.success(ip);
         assert_eq!(t.wait_secs(ip, now), 0);
+        // Changer d'adresse IPv6 chez soi ne donne pas d'essais de plus.
+        let six = |s: &str| s.parse::<IpAddr>().unwrap();
+        ["2a01:e0a:1:2::1", "2a01:e0a:1:3:4::5", "2a01:e0a:1:2::7"].into_iter().for_each(|s| t.attempt(six(s), now));
+        assert_eq!(t.wait_secs(six("2a01:e0a:1:ffff::9"), now), 2);
+        assert_eq!(t.wait_secs(six("2a01:e0a:2::1"), now), 0);
     }
 }

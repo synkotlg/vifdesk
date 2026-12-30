@@ -128,7 +128,10 @@ pub async fn dial(target: &Target, relay: &RelayConfig, me: Me, tell: impl Fn(Hi
             Err(e) if relay.host.is_empty() && e.is::<NotOnLan>() => {
                 tell(Hint::Internet);
                 let (net, conn) = directory::enter(*id, me.peers, &me.door).await?;
-                me.door.store(net.raw.local_addr()?.port(), Ordering::Relaxed);
+                // En IPv6, aucun port à retenir : celui de l'autre chemin reste bon.
+                if let std::net::SocketAddr::V4(at) = net.raw.local_addr()? {
+                    me.door.store(at.port(), Ordering::Relaxed);
+                }
                 return Ok(Link { addr: conn.remote_address(), conn, via: Via::Direct, _net: net });
             }
             r => r?,

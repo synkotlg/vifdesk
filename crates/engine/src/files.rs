@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Notify};
+use vifdesk_core::congestion::Bulk;
 use vifdesk_core::proto::{self, FileAck, FileEntry, FileList, Offer, MAX_CONTROL_MSG};
 use vifdesk_core::picture::{self, Picture};
 use vifdesk_core::quinn::{ReadError, RecvStream, SendStream, VarInt, WriteError};
@@ -315,6 +316,7 @@ pub async fn send(
     };
     tell(meter.at(from));
 
+    let _bulk = Bulk::new();
     let (q, mut ready) = mpsc::channel(AHEAD);
     let reader = {
         let tree = tree.clone();

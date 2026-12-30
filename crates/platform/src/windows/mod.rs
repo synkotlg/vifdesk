@@ -9,6 +9,7 @@ pub mod http;
 pub mod presence;
 pub mod service;
 pub mod setup;
+mod wifi;
 
 use crate::firewall::{self, Profile, Rule};
 use crate::{Capture, Cursor, CursorUpdate, Display, Inject};
@@ -119,6 +120,7 @@ pub fn boost(on: bool) {
         }
         let _ = SetPriorityClass(me, if on { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS });
     }
+    wifi::steady(on);
 }
 
 /// Lit seulement les règles, ce que tout utilisateur a le droit de faire.

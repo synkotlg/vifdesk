@@ -20,6 +20,8 @@
 //!   envoie FICHIER|FICHIER... | recupere NUMERO (avec « + » à la suite du verbe : sans attendre la fin)
 //!   controle (demande l'écran après « fichiers ») | listen MS | ecran N ou « tous » (ECRAN donne celui du début)
 //!   clip TEXTE | latency N | pen X Y X Y ... | erase X Y X Y ... | clear
+//!
+//! `CADENCE=144` demande autant d'images par seconde, comme un écran rapide.
 
 use anyhow::{Context, Result};
 use std::io::BufRead;
@@ -220,6 +222,9 @@ fn main() -> Result<()> {
                 wait_frame(&rx, Duration::from_secs(5))?;
                 println!("première image {:?} en {:?} chez {}", s.screen().size(), t.elapsed(), s.host_name);
             }
+            if let Some(max_fps) = std::env::var("CADENCE").ok().and_then(|v| v.parse().ok()) {
+                s.send(ClientMsg::Settings(Settings { max_fps, ..Default::default() }));
+            }
             for line in std::io::stdin().lock().lines() {
                 act(&s, &rx, &line?)?;
             }
@@ -227,15 +232,24 @@ fn main() -> Result<()> {
             if secs > 0.0 {
                 let before = s.screen().stats;
                 let t = Instant::now();
-                let (mut ages, mut last) = (Vec::new(), None);
+                // L'image déjà là au départ n'apprend rien.
+                let (mut ages, mut last, mut fresh) = (Vec::new(), Some(stamp(&s, (0, 0)).0), Vec::new());
                 let mut shown: Vec<Instant> = Vec::new();
+                let (mut whole, mut low) = (Vec::new(), Some(stamp(&s, LOW).0));
                 while t.elapsed().as_secs_f64() < secs {
                     match rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(Event::Closed { why: w, .. }) => anyhow::bail!("fermé : {w}"),
                         Ok(Event::Frame) => {
-                            let (stamp, age) = stamp(&s);
+                            let (end, age) = stamp(&s, LOW);
+                            if low.replace(end) != Some(end) && age < 60_000 {
+                                whole.push(age);
+                            }
+                            let (stamp, age) = stamp(&s, (0, 0));
                             if last.replace(stamp) != Some(stamp) && age < 60_000 {
                                 ages.push(age);
+                                if shown.last().is_some_and(|t| t.elapsed() > Duration::from_millis(250)) {
+                                    fresh.push(age);
+                                }
                                 shown.push(Instant::now());
                             }
                         }
@@ -260,6 +274,15 @@ fn main() -> Result<()> {
                             gaps.iter().filter(|g| **g > 50.0).count()
                         );
                     }
+                }
+                whole.sort_unstable();
+                if !whole.is_empty() {
+                    println!("bas de l'image : âge médian {} ms, 95e centile {} ms", whole[whole.len() / 2], whole[whole.len() * 95 / 100]);
+                }
+                fresh.sort_unstable();
+                if fresh.len() > 2 {
+                    let (mid, max) = (fresh[fresh.len() / 2], fresh[fresh.len() - 1]);
+                    println!("après un calme : première image en {mid} ms (médiane), au pire {max} ms ({} mesures)", fresh.len());
                 }
                 let a = s.screen().stats;
                 let n = a.frames - before.frames;
@@ -294,15 +317,18 @@ fn describe(i: &Item) -> String {
     }
 }
 
+/// Second repère de `mire`, dans la partie de l'image qui part en dernier.
+const LOW: (usize, usize) = (1200, 832);
+
 /// Heure affichée par `mire` dans l'image reçue, et temps écoulé depuis, en millisecondes.
-fn stamp(s: &Session) -> (u64, u64) {
+fn stamp(s: &Session, (x, y): (usize, usize)) -> (u64, u64) {
     let g = s.screen();
     let (w, h) = g.size();
-    if w < 24 * 16 || h < 16 {
+    if w < x + 24 * 16 || h < y + 16 {
         return (0, u64::MAX);
     }
     let px = g.pixels();
-    let shown = (0..24).filter(|b| px[(8 * w + b * 16 + 8) * 4 + 1] > 127).fold(0u64, |v, b| v | 1 << b);
+    let shown = (0..24).filter(|b| px[((y + 8) * w + x + b * 16 + 8) * 4 + 1] > 127).fold(0u64, |v, b| v | 1 << b);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     (shown, now.wrapping_sub(shown) & 0xFF_FFFF)
 }

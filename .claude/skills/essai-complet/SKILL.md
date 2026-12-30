@@ -25,7 +25,12 @@ Outils : `xvfb openbox xterm xdotool xclip imagemagick`.
    Passer par une liaison simulée, `lien PORT 127.0.0.1:47110 DELAI GIGUE PERTES DEBIT TAMPON` :
    Wi-Fi `2 8 0.5 60 100`, Wi-Fi faible `3 30 2 25 100`, fibre `10 3 0.3 50 100`, envoi lent `20 5 0.3 8 150`,
    très lent `20 5 0.3 1 150`. Refaire aussi `latency` sur le Wi-Fi faible : les touches se perdent comme les images.
-   Les résultats varient d'un essai à l'autre : en faire deux avant de conclure. `RUST_LOG=vifdesk_engine=debug`
+   Modes `reprise` (défilement avec des pauses) et `bascule` (page entière qui change) : `sonde` donne alors l'image qui suit un calme,
+   et l'âge du bas de l'image, qui part en dernier si la souris est en haut (`move X Y` sur l'entrée la place). `CADENCE=144` sur
+   `sonde client` demande plus de 60 images par seconde. `LIEN_ARRETS="2000 80"` et `LIEN_CREUX="4000 1000 4"` sur `lien` : Wi-Fi qui
+   s'arrête, débit qui tombe.
+   Les résultats varient d'un essai à l'autre : en faire deux avant de conclure, et au moins vingt pour un débit de fichier sur un
+   Wi-Fi irrégulier (du simple au triple d'une fois sur l'autre). `RUST_LOG=vifdesk_engine=debug`
    sur l'hôte détaille chaque image.
 5. Interface réelle : `vifdesk` sur `:11`, `vifdesk view 127.0.0.1` sur un second écran virtuel, piloté par
    `xdotool`, contrôlé par `import -window root vue.png`. À regarder après un changement visuel : accueil vide, avec

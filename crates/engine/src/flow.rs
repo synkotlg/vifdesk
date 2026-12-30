@@ -209,6 +209,8 @@ pub struct Rate {
     /// Débit vidéo qui a saturé la liaison. On ne s'en approche plus que doucement : y retomber fige l'image.
     ceiling: f64,
     limit: usize,
+    /// Taille d'une image qui se verra vite.
+    budget: usize,
 }
 
 impl Rate {
@@ -222,6 +224,7 @@ impl Rate {
             video_kbps: 6000.0,
             ceiling: f64::INFINITY,
             limit: 128 * 1024,
+            budget: usize::MAX,
         }
     }
 
@@ -233,6 +236,9 @@ impl Rate {
     pub fn update(&mut self, flow: &Flow, path: &Path, fps: u8) {
         let now = Instant::now();
         self.limit = (path.cwnd as usize).clamp(12 * 1024, 8 << 20);
+        // Ce que la liaison transmet en 12 ms : au-delà, l'image part en plusieurs fois.
+        let rtt = path.rtt.as_secs_f64().max(0.001);
+        self.budget = ((self.limit as f64 / rtt * 0.012) as usize).max(8 * 1024);
         let frames = 3 + (path.rtt.as_secs_f64() * fps as f64).ceil() as usize;
         flow.set_limits(self.limit, frames.min(30));
 
@@ -272,6 +278,8 @@ impl Rate {
             refine: Refine::Lossless,
             refine_budget: budget,
             waited_ms: 0,
+            budget: self.budget,
+            focus: (0, 0),
         };
         match q {
             Quality::Auto => auto,

@@ -189,7 +189,11 @@ d'avant si la nouvelle ne démarre pas.
 - Rien n'est encodé tant que le réseau n'a pas absorbé ce qui précède : on voit toujours l'état le plus
   récent, jamais une file d'images en retard.
 - Quelques paquets perdus, courants en Wi-Fi, ne ralentissent pas l'envoi. Seule une file d'attente qui se
-  forme le fait, car c'est elle qui crée du retard.
+  forme le fait, car c'est elle qui crée du retard. Elle est repérée en cours de route, sans attendre un aller-retour.
+- Une grande image (page changée, fenêtre ouverte) part en morceaux quand la liaison est lente, en commençant par l'endroit où
+  va la souris, d'après sa vitesse et sa direction. Un morceau qui change avant d'être parti est remplacé.
+- La cadence suit l'écran de celui qui regarde, jusqu'à 240 images par seconde ; les vidéos restent à 60.
+- Sous Windows, le Wi-Fi est prié de rester sur sa liaison pendant une session, au lieu de chercher d'autres réseaux.
 - Chaque image, touche ou geste part avec un petit secours calculé, qui remplace un paquet perdu sans attendre son
   renvoi. C'est ce renvoi qui figeait l'image par à-coups.
 - Quand le débit ou le processeur ne suit pas, la vidéo passe en demi-définition au lieu de sauter des images. Le
@@ -224,6 +228,20 @@ médian de l'image à l'arrivée. Trois contenus : vidéo, page qui défile, fen
 Source en 1280x720. Sur le Wi-Fi faible, l'image se figeait plus de 50 ms cinq à sept fois par seconde avant les
 secours ; moins d'une fois par seconde depuis. La frappe y revient en moins de 65 ms dans 95 % des cas, contre
 environ 190 ms.
+
+Envoi lent, source en 1600x900, avant et depuis la 0.22 (moyennes de trois à six essais alternés ; « 95 % » : 95 % des images
+arrivent avant ce délai) :
+
+| Geste | 0.21 | 0.22 |
+|---|---|---|
+| Page qui défile sans arrêt, 95 % | 359 ms | 104 ms |
+| Fenêtre déplacée, 95 % | 179 ms | 97 ms |
+| Défilement avec des pauses, médiane | 160 ms | 74 ms |
+| Page entière qui change, première partie visible | 300 ms | 46 ms |
+
+Sur la fibre, seul le changement de page y gagne (67 puis 52 ms) : le reste était déjà proche du délai du réseau. Rien de gagné non plus
+quand le Wi-Fi s'arrête net pendant 80 ms. En local, un écran à 144 Hz qui regarde une source à 144 images par seconde les reçoit
+toutes, en 6 ms au lieu de 10, pour 59 % d'un coeur chez l'hôte au lieu de 35 %. L'effet du réglage du Wi-Fi n'a pas pu être mesuré.
 
 Avec un envoi de 1 Mb/s, une vidéo tient environ 54 images par seconde, mais un grand mouvement de fenêtre reste
 saccadé : environ 14.

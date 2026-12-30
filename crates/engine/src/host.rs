@@ -7,7 +7,7 @@ use crate::directory::{self, Listing};
 use crate::card::{self, CARD};
 use crate::{clip, discovery, files, listen, rendezvous};
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -494,6 +494,57 @@ struct Pointer {
     display: Mutex<Option<Display>>,
     /// Dernière position imposée par le client, et son heure.
     injected: Mutex<Option<((i32, i32), Instant)>>,
+    aim: Mutex<Aim>,
+}
+
+/// Où va le pointeur : sa vitesse des derniers instants dit quelle partie de l'écran sera regardée quand l'image arrivera.
+#[derive(Default)]
+struct Aim(VecDeque<((i32, i32), Instant)>);
+
+impl Aim {
+    /// Durée sur laquelle se mesure la vitesse. Plus court, un seul déplacement en retard la fausserait.
+    const MEMORY: Duration = Duration::from_millis(80);
+
+    fn moved(&mut self, p: (i32, i32), now: Instant) {
+        // Au-delà de cet arrêt, c'est un nouveau geste.
+        if self.0.back().is_some_and(|(_, t)| now - *t > Self::MEMORY) {
+            self.0.clear();
+        }
+        while self.0.front().is_some_and(|(_, t)| now - *t > Self::MEMORY) {
+            self.0.pop_front();
+        }
+        self.0.push_back((p, now));
+    }
+
+    /// Position attendue dans `ahead`, ou la dernière connue si le pointeur est arrêté.
+    fn at(&self, now: Instant, ahead: Duration) -> Option<(i32, i32)> {
+        let (&(from, start), &(last, end)) = (self.0.front()?, self.0.back()?);
+        let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64() * 1000.0;
+        let half = start + (end - start) / 2;
+        let (mid, turn) = *self.0.iter().min_by_key(|(_, t)| if *t > half { *t - half } else { half - *t })?;
+        let (first, second) = (ms(start, turn), ms(turn, end));
+        if now.saturating_duration_since(end) > Self::MEMORY || first < 4.0 || second < 4.0 {
+            return Some(last);
+        }
+        let ahead = ms(end, now + ahead);
+        let go = |a: i32, m: i32, b: i32| {
+            let (before, speed) = ((m - a) as f64 / first, (b - m) as f64 / second);
+            let gain = (speed - before) / ((first + second) / 2.0);
+            let far = if before * speed <= 0.0 {
+                0.0
+            } else if speed.abs() < before.abs() {
+                // La main freine : elle s'arrêtera là où sa vitesse tombe à zéro.
+                let t = ahead.min(-speed / gain);
+                speed * t + gain * t * t / 2.0
+            } else {
+                speed * ahead * 0.7
+            };
+            // Jamais plus loin que ce qu'elle vient de parcourir : un geste court ne doit pas viser l'autre bord.
+            let most = (b - a).abs() as f64;
+            b.saturating_add(far.clamp(-most, most) as i32)
+        };
+        Some((go(from.0, mid.0, last.0), go(from.1, mid.1, last.1)))
+    }
 }
 
 /// Ce qui est permis dans une session, et si le client a demandé à voir l'écran.
@@ -1009,7 +1060,9 @@ fn input_loop(rx: std::sync::mpsc::Receiver<Action>, pointer: &Pointer, ctl: &mp
             ClientMsg::MouseMove { x, y } => {
                 let Some(d) = pointer.display.lock().unwrap().clone() else { continue };
                 let p = (d.x + on_screen(x, d.width), d.y + on_screen(y, d.height));
-                *pointer.injected.lock().unwrap() = Some((p, Instant::now()));
+                let now = Instant::now();
+                *pointer.injected.lock().unwrap() = Some((p, now));
+                pointer.aim.lock().unwrap().moved(p, now);
                 input.mouse_move(p.0, p.1)
             }
             ClientMsg::MouseButton { button, down } => input.mouse_button(button, down),
@@ -1117,6 +1170,7 @@ impl Screen {
             // qu'elle existe au lieu d'attendre son tour.
             let mut due = Instant::now();
             let mut waited = Duration::ZERO;
+            let mut filming = false;
             loop {
                 let t = Instant::now();
                 match self.flow.wait(Duration::from_millis(100)) {
@@ -1146,6 +1200,7 @@ impl Screen {
                     params.half = Half::Always;
                 }
                 params.waited_ms = std::mem::take(&mut waited).as_millis() as u64;
+                params.focus = self.focus(path.rtt);
                 let allowed = CARD.allowed();
                 if std::mem::replace(&mut card, allowed) != allowed {
                     enc.use_hardware(card::cards());
@@ -1154,13 +1209,19 @@ impl Screen {
                     CARD.report(v);
                 }
 
-                let gap = Duration::from_secs_f64(1.0 / (settings.max_fps.clamp(1, 240) as f64 * 1.05));
+                // Un écran rapide sert aux gestes et au texte, qui coûtent peu. En vidéo, il ferait perdre la pleine définition.
+                let fps = settings.max_fps.clamp(1, if filming { 60 } else { 240 });
+                let gap = Duration::from_secs_f64(1.0 / (fps as f64 * 1.05));
                 std::thread::sleep((due - gap).saturating_duration_since(Instant::now()));
 
                 let refine = enc.refine_due_in(now_ms(start)).map_or(250, |ms| ms.clamp(1, 250));
                 match self.step(&mut *cap, &mut enc, &params, Duration::from_millis(refine), start)? {
                     Step::Sent(at, video) => {
-                        due = due.max(at) + gap;
+                        // La suite d'une grande image n'attend que la liaison.
+                        if enc.stats().late_tiles == 0 {
+                            due = due.max(at) + gap;
+                        }
+                        filming = video.is_some();
                         if let Some(took) = video {
                             effort.video(at, took, gap);
                         }
@@ -1208,6 +1269,16 @@ impl Screen {
         Ok(if self.video.blocking_send(packet).is_ok() { Step::Sent(at, enc.stats().video.then_some(took)) } else { Step::Closed })
     }
 
+    /// Point de l'écran vers lequel va le pointeur, au moment où l'image préparée maintenant sera vue.
+    fn focus(&self, rtt: Duration) -> (usize, usize) {
+        let ahead = (rtt + Duration::from_millis(100)).min(Duration::from_millis(400));
+        let aim = self.pointer.aim.lock().unwrap().at(Instant::now(), ahead);
+        let display = self.pointer.display.lock().unwrap();
+        let (Some(p), Some(d)) = (aim, &*display) else { return (0, 0) };
+        let to = |v: i32, size: u32| v.clamp(0, size.max(1) as i32 - 1) as usize;
+        (to(p.0.saturating_sub(d.x), d.width), to(p.1.saturating_sub(d.y), d.height))
+    }
+
     fn track_cursor(&self, cursor: &mut Option<Box<dyn platform::Cursor>>) {
         let Some(c) = cursor else { return };
         let Ok(u) = c.poll() else { return };
@@ -1248,6 +1319,36 @@ pub static STATS: Stats = Stats { frames: AtomicU64::new(0), bytes: AtomicU64::n
 mod tests {
     use super::*;
     use vifdesk_core::quic;
+
+    /// Gestes de la main vers une cible, accélérés puis freinés, avec les retards du réseau : viser vaut mieux que suivre.
+    #[test]
+    fn le_pointeur_est_devance() {
+        let zero = Instant::now();
+        assert_eq!(Aim::default().at(zero, Duration::ZERO), None);
+        let (mut follow, mut guess) = (0.0, 0.0);
+        for (goal, time) in [(200.0, 200.0), (600.0, 300.0), (1200.0, 400.0), (1500.0, 700.0)] {
+            let path = |ms: u64| {
+                let t = (ms as f64 / time).min(1.0);
+                (goal * t.powi(3) * (10.0 - 15.0 * t + 6.0 * t * t)) as i32
+            };
+            let mut aim = Aim::default();
+            for ms in (0..time as u64).step_by(8) {
+                let now = zero + Duration::from_millis(ms + ms * 7 % 11);
+                aim.moved((path(ms), 500 - path(ms) / 3), now);
+                let (x, y) = aim.at(now, Duration::from_millis(150)).unwrap();
+                assert!(x as f64 <= goal * 1.7 && y <= 500, "{x} {y} à {ms} ms");
+                // Position réelle quand l'image sera vue.
+                let real = path(ms + 150) as f64;
+                follow += (real - path(ms) as f64).abs() / goal;
+                guess += (real - x as f64).abs() / goal;
+            }
+            // Pointeur arrêté depuis un moment : la zone est celle où il se trouve.
+            let end = path(time as u64 / 8 * 8);
+            aim.moved((end, 0), zero + Duration::from_millis(900));
+            assert_eq!(aim.at(zero + Duration::from_millis(1200), Duration::from_millis(150)), Some((end, 0)));
+        }
+        assert!(guess < follow * 0.75, "écart {guess}, contre {follow} sans viser");
+    }
 
     #[test]
     fn la_personne_sur_place_garde_la_main() {

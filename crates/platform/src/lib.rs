@@ -89,7 +89,7 @@ impl Drop for KeepAwake {
     }
 }
 
-/// Maintient les minuteries précises et le programme prioritaire tant que la valeur existe : un par
+/// Maintient les minuteries précises, le programme prioritaire et le Wi-Fi sur sa liaison tant que la valeur existe : un par
 /// session, hôte ou visionneuse. Sans effet ailleurs que sous Windows.
 pub struct Boost(());
 

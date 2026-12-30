@@ -178,6 +178,8 @@ pub struct Viewer {
     /// Écran choisi ici, redemandé après une coupure.
     wanted: u8,
     settings: Settings,
+    /// La fréquence de l'écran où se trouve la fenêtre est connue.
+    paced: bool,
     shape: Option<Option<CursorShape>>,
     cursor: Option<CustomCursor>,
     remote_pointer: Option<(u16, u16)>,
@@ -266,6 +268,7 @@ impl Viewer {
             display: 0,
             wanted: 0,
             settings: Settings { sound: !cfg.muted, ..Default::default() },
+            paced: false,
             shape: None,
             cursor: None,
             remote_pointer: None,
@@ -372,6 +375,19 @@ impl Viewer {
             let _ = tx.send(msg);
             waker.wake();
         });
+    }
+
+    /// Demande autant d'images que cet écran peut en montrer : au-delà de 60, un geste se voit plus tôt.
+    fn set_pace(&mut self, win: &Window) {
+        let hz = win.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60, |m| (m + 500) / 1000);
+        let fps = hz.clamp(60, 240) as u8;
+        if fps != self.settings.max_fps {
+            log::info!("écran à {hz} Hz : jusqu'à {fps} images par seconde");
+            self.settings.max_fps = fps;
+            if let Some(s) = &self.session {
+                s.send(ClientMsg::Settings(self.settings));
+            }
+        }
     }
 
     fn drain(&mut self) {
@@ -988,6 +1004,9 @@ impl View for Viewer {
     }
 
     fn event(&mut self, ev: &WindowEvent, win: &Window) -> bool {
+        if let WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } = ev {
+            self.paced = false;
+        }
         if let WindowEvent::Focused(f) = ev {
             self.focused = *f;
             if !f {
@@ -1231,6 +1250,10 @@ impl View for Viewer {
     }
 
     fn after(&mut self, win: &Window, el: &ActiveEventLoop) {
+        if !self.paced {
+            self.paced = true;
+            self.set_pace(win);
+        }
         if let Some(Some(c)) = &self.shape {
             let made = CustomCursor::from_rgba(c.rgba.clone(), c.width, c.height, c.hot_x, c.hot_y);
             match made {

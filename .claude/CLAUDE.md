@@ -15,7 +15,8 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 ## Organisation
 
 - `crates/core` : codec d'écran, protocole, authentification, QUIC. Aucun appel système.
-  `congestion.rs` : contrôle de congestion, fondé sur l'allongement du trajet et non sur les pertes.
+  `congestion.rs` : contrôle de congestion, fondé sur l'allongement du trajet et non sur les pertes. `Gauge` y plafonne
+  ce qui est en route dès qu'une file se forme.
   `rescue.rs` : morceaux de secours (Reed-Solomon) envoyés en datagrammes, pour les images et les commandes du client.
   `sound.rs` : tranches Opus, reprise de l'ordre et réserve contre la gigue. Pur, essayé sur un réseau imaginaire.
   `picture.rs` : image du presse-papiers, compressée sans perte.
@@ -23,6 +24,7 @@ Produit original : ne reprendre ni code, ni nom, ni identité visuelle d'AnyDesk
 - `crates/platform` : capture, injection, curseur, presse-papiers, interception clavier.
   `firewall.rs` : dit si le pare-feu Windows bloque ce programme. `presence.rs` : détecte la personne sur place. `board.rs` : fenêtre de dessin superposée.
   `sound.rs` : écoute de ce que joue le poste et lecture (WASAPI, PulseAudio). `guard.rs` : fenêtre qui ignore l'invité.
+  `windows/wifi.rs` : Wi-Fi maintenu sur sa liaison pendant une session (par `Boost`).
   `windows/http.rs` : téléchargement par WinHTTP, pour les mises à jour.
   `windows/setup.rs` : installation ordinaire (dossier de la personne, raccourcis, démarrage, fiche des applications installées).
   `agent.rs` et `windows/service.rs` : accès complet (écran de connexion, UAC, Ctrl+Alt+Suppr), service et agent.
@@ -93,6 +95,15 @@ pour mesurer ce qu'il apporte.
   part 4 ms avant son secours, sinon les deux sont dans le même paquet et se perdent ensemble.
 - Contrôle de congestion : ne juger une réduction inutile que si le débit a baissé avec elle. Sur le seul trajet, un départ
   trop rapide passait pour un allongement étranger, et l'image prenait 50 ms de retard pendant une récupération.
+- Plafond (`Gauge`) : suspendu pendant l'envoi d'un fichier (`congestion::Bulk`). Quand c'est lui qui limite le débit, toute attente
+  semble venir de nous : sur un Wi-Fi irrégulier il se resserrait pour rien (20 % plus lent). Ses essais sont chaotiques : juger sur
+  de nombreuses liaisons imaginaires, et sur vingt envois réels au moins, versions lancées en même temps.
+- Grandes images : au-delà de `EncodeParams::budget`, `choose` garde les blocs les plus proches de `focus` et remet le reste
+  (`Late`). Une zone remise n'est pas une zone calme : ne pas la compter comme telle ni l'affiner, et ne pas la prendre pour de la vidéo.
+- Visée (`Aim`, host.rs) : le déplacement annoncé tient compte du freinage et ne dépasse pas ce qui vient d'être parcouru, sinon elle
+  dépasse la cible. Elle ne peut avancer que ce qui est déjà affiché chez l'hôte.
+- Cadence : `Settings.max_fps` suit l'écran de la visionneuse, mais une vidéo reste à 60, sinon elle perdrait la pleine définition.
+- `mire` dessine à part puis copie d'un coup : dessinée par morceaux, un défilement n'était pas reconnu et faussait les mesures.
 - Fichiers : un flux QUIC par échange, moins prioritaire que l'image, et un seul à la fois, sinon leurs fenêtres prennent
   toute la mémoire de la connexion et l'image attend. Mesurer l'image pendant un transfert dans les deux sens.
 - Fichiers reçus : écrits dans « Vifdesk en cours », rangés à la fin, sans jamais écraser. Une coupure garde le dossier

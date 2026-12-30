@@ -318,6 +318,8 @@ fn sequence_aleatoire_toujours_exacte() {
         let (w, h) = (rng.random_range(200..1100), rng.random_range(150..800));
         let mut img = Img::new(w, h, [200, 210, 220]);
         for _ in 0..60 {
+            l.p.budget = [usize::MAX, 4000, 30_000][rng.random_range(0..3)];
+            l.p.focus = (rng.random_range(0..w), rng.random_range(0..h));
             let (x, y) = (rng.random_range(0..w - 1), rng.random_range(0..h - 1));
             let r = Rect::new(x, y, rng.random_range(1..=w - x), rng.random_range(1..=h - y));
             match rng.random_range(0..5) {
@@ -338,6 +340,102 @@ fn sequence_aleatoire_toujours_exacte() {
         l.settle();
         l.assert_exact(&img);
     });
+}
+
+/// Un changement de fenêtre sur une liaison lente : la zone du pointeur d'abord, le reste par morceaux, sans rien envoyer deux fois.
+#[test]
+fn grande_image_en_plusieurs_fois() {
+    let mut img = Img::new(1280, 720, [250, 250, 250]);
+    let mut whole = Link::new();
+    whole.send(&img);
+    let mut l = Link::new();
+    l.send(&img);
+    img.text(Rect::new(0, 0, 1280, 720), 40, 0);
+    let total = whole.send(&img);
+    (l.p.budget, l.p.focus) = (total / 5, (300, 400));
+    let first = l.send(&img);
+    assert!(first < total / 3, "{first} octets sur {total}");
+    // Les abords du point visé sont arrivés, exacts ; les bords attendent.
+    let here = |x: usize, y: usize| (0..200).all(|i| l.dec.pixels()[(y * 1280 + x + i) * 4..][..3] == img.px[(y * 1280 + x + i) * 4..][..3]);
+    let near = [here(200, 400), here(200, 360), here(200, 24), here(1080, 690)];
+    assert_eq!(near, [true, true, false, false], "{first} octets sur {total}");
+    let (mut sent, mut images) = (first, 1);
+    while l.enc.stats().late_tiles > 0 {
+        assert_eq!(l.enc.refine_due_in(l.now), Some(0));
+        l.now += 16;
+        sent += l.deliver(None);
+        images += 1;
+    }
+    l.assert_exact(&img);
+    assert!((4..=8).contains(&images), "{images} images");
+    assert!(sent < total * 11 / 10, "{sent} octets au lieu de {total}");
+    assert_eq!(l.deliver(None), 0);
+}
+
+/// Ce qui a changé avant de partir n'est jamais envoyé dans son ancien état.
+#[test]
+fn reste_remplace_avant_de_partir() {
+    let mut l = Link::new();
+    let mut img = Img::new(1280, 720, [250, 250, 250]);
+    l.send(&img);
+    l.p.budget = 8000;
+    img.text(Rect::new(0, 0, 1280, 720), 40, 0);
+    l.send(&img);
+    assert!(l.enc.stats().late_tiles > 0);
+    img.rect(Rect::new(0, 0, 1280, 720), [20, 30, 40]);
+    let n = l.send(&img);
+    l.assert_exact(&img);
+    assert!(n < 3000 && l.enc.stats().late_tiles == 0, "{n} octets");
+}
+
+/// Une photo immobile qui arrive en plusieurs fois n'est pas une vidéo, même si autre chose bouge ; une vraie vidéo est
+/// reconnue bien que chaque image ne parte qu'en partie.
+#[test]
+fn video_reconnue_malgre_les_morceaux() {
+    for moves in [false, true] {
+        let mut l = Link::new();
+        let mut img = Img::new(1280, 720, [250, 250, 250]);
+        l.send(&img);
+        l.p.budget = 20_000;
+        let area = Rect::new(64, 64, 1024, 576);
+        img.photo(area, 0.0);
+        let mut seen = None;
+        for i in 0..20 {
+            if moves {
+                img.photo(area, i as f32 * 0.3);
+            }
+            img.rect(Rect::new(1200, 700, 6, 12), [i as u8 * 9; 3]);
+            l.send(&img);
+            l.now += 14;
+            if l.enc.stats().video {
+                seen.get_or_insert(i);
+            }
+        }
+        assert_eq!(seen.is_some_and(|i| i < 9), moves, "{seen:?}");
+        l.now += 2000;
+        l.settle();
+        l.assert_exact(&img);
+    }
+}
+
+/// Du texte qui défile plus vite que la liaison ne le transmet reste en copies et en texte exact, jamais en vidéo.
+#[test]
+fn defilement_sur_liaison_saturee() {
+    let mut l = Link::new();
+    let mut img = Img::new(1280, 720, [250, 250, 250]);
+    (l.p.budget, l.p.video_kbps, l.p.waited_ms) = (4000, 2000, 60);
+    let mut late = 0;
+    for i in 0..40 {
+        img.text(Rect::new(0, 0, 1280, 720), 40, i * 36);
+        l.send(&img);
+        late += l.enc.stats().late_tiles;
+        assert!(!l.enc.stats().video, "image {i}");
+    }
+    assert!(late > 0, "liaison jamais dépassée");
+    l.p.waited_ms = 0;
+    l.now += 2000;
+    l.settle();
+    l.assert_exact(&img);
 }
 
 /// Un hôte malveillant ne doit pouvoir provoquer qu'une erreur, jamais une panique.

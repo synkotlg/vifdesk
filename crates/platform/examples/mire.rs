@@ -1,10 +1,12 @@
 //! Fenêtre animée pour les mesures.
-//!   mire LARGEUR HAUTEUR IMAGES_PAR_SECONDE SECONDES [video | page | fenetre]
+//!   mire LARGEUR HAUTEUR IMAGES_PAR_SECONDE SECONDES [video | page | fenetre | reprise | bascule]
 //!
 //! `video` : photographie en mouvement. `page` : texte et images qui défilent. `fenetre` : une fenêtre de
-//! texte déplacée au-dessus d'un fond photographique.
+//! texte déplacée au-dessus d'un fond photographique. `reprise` : la page défile 0,4 s, puis s'arrête 0,6 s. `bascule` : une tout
+//! autre page toutes les 0,8 s. Ces deux derniers montrent le retard de la première image qui suit un calme.
 //!
-//! Le coin supérieur gauche porte l'heure, en 24 carrés noirs ou blancs : `sonde` y lit l'âge de l'image.
+//! Le coin supérieur gauche porte l'heure, en 24 carrés noirs ou blancs : `sonde` y lit l'âge de l'image. Une fenêtre d'au moins
+//! 1584x848 la porte aussi vers le bas à droite : une image envoyée en plusieurs fois y arrive en dernier.
 
 use std::time::{Duration, Instant};
 
@@ -76,6 +78,9 @@ fn page(w: usize, h: usize) -> Vec<u8> {
     px
 }
 
+/// Second repère, le même que dans `sonde`.
+const LOW: (usize, usize) = (1200, 832);
+
 impl Scene {
     fn new(w: usize, h: usize) -> Self {
         Self { w, h, photo: (w + 600, photo(w + 600, h + 200)), page: (w, page(w, h * 4)) }
@@ -98,6 +103,13 @@ impl Scene {
                 let at = (wave(1.3, 0.0, w / 5), wave(1.7, 1.0, h / 5));
                 Self::blit(img, w, h, at, (w * 3 / 5, h * 3 / 5), &self.page, (0, 0));
             }
+            // Vitesse d'une molette : 1500 points par seconde. Tout le contenu y passe, dans un sens puis dans l'autre.
+            "reprise" => {
+                let run = t.floor() * 0.4 + (t.fract()).min(0.4);
+                let at = (run * 1500.0) as usize % (h * 6);
+                Self::blit(img, w, h, (0, 0), (w, h), &self.page, (0, at.min(h * 6 - at)));
+            }
+            "bascule" => Self::blit(img, w, h, (0, 0), (w, h), &self.page, (0, (t / 0.8) as usize * 977 % (h * 3))),
             _ => Self::blit(img, w, h, (0, 0), (w, h), &self.photo, (wave(0.8, 0.0, 300), wave(1.1, 1.6, 100))),
         }
         for p in img.chunks_exact_mut(4) {
@@ -106,9 +118,11 @@ impl Scene {
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         for bit in 0..24 {
             let v = if ms >> bit & 1 == 1 { 255 } else { 0 };
-            for y in 0..16 {
-                for x in 0..16 {
-                    img[(y * w + bit * 16 + x) * 4..][..3].fill(v);
+            for (at, top) in [(0, 0), LOW].into_iter().filter(|(x, y)| w >= x + 24 * 16 && h >= y + 16) {
+                for y in top..top + 16 {
+                    for x in 0..16 {
+                        img[(y * w + at + bit * 16 + x) * 4..][..3].fill(v);
+                    }
                 }
             }
         }
@@ -125,8 +139,16 @@ fn main() -> anyhow::Result<()> {
     let mut show = window(w, h)?;
     let start = Instant::now();
     for i in 0..fps * secs {
-        scene.draw(&mode, i as f32 / fps as f32, &mut img);
-        show(&img)?;
+        let t = i as f32 / fps as f32;
+        let still = match &mode[..] {
+            "reprise" => t.fract() > 0.4,
+            "bascule" => i > 0 && (t / 0.8) as usize == ((i - 1) as f32 / fps as f32 / 0.8) as usize,
+            _ => false,
+        };
+        if !still {
+            scene.draw(&mode, t, &mut img);
+            show(&img)?;
+        }
         let next = start + Duration::from_secs_f64((i + 1) as f64 / fps as f64);
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
@@ -141,16 +163,20 @@ fn window(w: usize, h: usize) -> anyhow::Result<Show> {
     use x11rb::protocol::xproto::*;
     let (c, n) = x11rb::connect(None)?;
     let s = &c.setup().roots[n];
-    let (depth, win, gc) = (s.root_depth, c.generate_id()?, c.generate_id()?);
+    let (depth, win, gc, back) = (s.root_depth, c.generate_id()?, c.generate_id()?, c.generate_id()?);
     let aux = CreateWindowAux::new().override_redirect(1);
     c.create_window(depth, win, s.root, 0, 0, w as u16, h as u16, 0, WindowClass::INPUT_OUTPUT, 0, &aux)?;
     c.create_gc(gc, win, &CreateGCAux::new())?;
+    c.create_pixmap(depth, back, win, w as u16, h as u16)?;
     c.map_window(win)?;
     Ok(Box::new(move |img| {
+        // Dessinée à part puis montrée d'un coup, comme le font les vraies applications : par bandes, la capture verrait
+        // deux moments du défilement dans la même image.
         for (k, band) in img.chunks(w * 4 * 64).enumerate() {
             let rows = band.len() / (w * 4);
-            c.put_image(ImageFormat::Z_PIXMAP, win, gc, w as u16, rows as u16, 0, (k * 64) as i16, 0, depth, band)?;
+            c.put_image(ImageFormat::Z_PIXMAP, back, gc, w as u16, rows as u16, 0, (k * 64) as i16, 0, depth, band)?;
         }
+        c.copy_area(back, win, gc, 0, 0, 0, 0, w as u16, h as u16)?;
         c.get_input_focus()?.reply()?;
         Ok(())
     }))

@@ -36,7 +36,7 @@ enum Msg {
 enum Phase {
     Ask { why: String },
     Connecting,
-    Knocking { code: String },
+    Knocking { code: String, ports: &'static str, since: Instant },
     Live,
     Closed(String),
 }
@@ -233,7 +233,7 @@ impl Viewer {
         let k = keys.clone();
         let hook = keygrab::install(move |sc, down| k.key(sc, down));
         Ok(Self {
-            me: Me { peers: Some(cfg.peers()), door: Arc::new(cfg.door_to(&target.to_string()).into()) },
+            me: Me { peers: Some(cfg.peers()), door: Arc::new(cfg.door_to(&target.to_string()).into()), ..Me::default() },
             far: false,
             relay: RelayConfig { host: cfg.relay.clone(), key: cfg.relay_key.clone() },
             title: cfg.title(&target.to_string()),
@@ -401,7 +401,7 @@ impl Viewer {
                     self.phase = Phase::Live;
                     self.bar_until = Instant::now() + Duration::from_secs(4);
                 }
-                Msg::Hint(Hint::GiveCode(code)) => self.phase = Phase::Knocking { code },
+                Msg::Hint(Hint::GiveCode(code, ports)) => self.phase = Phase::Knocking { code, ports, since: Instant::now() },
                 Msg::Hint(Hint::Internet) => self.far = true,
                 Msg::Refused { why, ask_password } => {
                     if ask_password {
@@ -607,7 +607,7 @@ impl Viewer {
                             self.quit |= theme::button(ui, icon::CLOSE, "Fermer").clicked();
                         }
                     }
-                    Phase::Knocking { code } => {
+                    Phase::Knocking { code, ports, since } => {
                         ui.label("Donnez ce code à la personne devant l'autre PC :");
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(code).monospace().size(24.0).color(theme::ACCENT));
@@ -615,13 +615,26 @@ impl Viewer {
                         });
                         ui.label(theme::muted(
                             "Elle le colle dans « Code de l'autre poste », sous son code d'invitation, puis clique sur « Laisser entrer ». \
-                             La connexion se fait alors toute seule, en quelques secondes. Gardez cette fenêtre ouverte.",
+                             La connexion se fait alors toute seule. Gardez cette fenêtre ouverte.",
                         ));
-                        ui.label(theme::muted(
-                            "Rien ne se passe ? L'autre PC dit pourquoi sous son code. Il lui faut la même version de Vifdesk que celui-ci.",
-                        ));
+                        ui.label(theme::muted(format!(
+                            "Rien après une minute ? Vérifiez que l'invitation affichée là-bas est toujours {}, et que les deux PC ont la même \
+                             version de Vifdesk.",
+                            self.target
+                        )));
                         ui.add_space(4.0);
-                        self.quit |= theme::button(ui, icon::CLOSE, "Annuler").clicked();
+                        ui.horizontal(|ui| {
+                            self.quit |= theme::button(ui, icon::CLOSE, "Annuler").clicked();
+                            if theme::button(ui, icon::COPY, "Copier le diagnostic").on_hover_text("À coller dans un message d'aide. Aucun mot de passe.").clicked() {
+                                ui.ctx().copy_text(format!(
+                                    "Vifdesk {}, {}\ncôté qui contrôle, code affiché depuis {} s\naccès par Internet : {ports}\n{} paquet(s) reçu(s) de l'autre poste",
+                                    crate::version(),
+                                    std::env::consts::OS,
+                                    since.elapsed().as_secs(),
+                                    self.me.heard.load(Ordering::Relaxed),
+                                ));
+                            }
+                        });
                     }
                     Phase::Ask { why } => {
                         ui.label(theme::muted("Mot de passe affiché sur le poste distant, ou son mot de passe permanent"));

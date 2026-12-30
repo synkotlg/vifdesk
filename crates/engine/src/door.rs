@@ -16,17 +16,23 @@
 //!   l'hôte, une fois le code saisi ;
 //! - l'hôte fait de même pour garder sa box ouverte à ceux qui sont déjà venus ;
 //! - une demande abandonnée, où l'hôte a frappé pour rien, ne gêne pas la suivante, faite d'un autre port ;
-//! - l'hôte ouvre aussi des portes de côté ([`SIDES`]), pour les invités qui frappent trop tôt : ceux d'avant la version 0.19, et
-//!   ceux qui reviennent.
+//!
+//! Aucune façon de frapper ne convient à toutes les box : certaines jettent justement les paquets de courte portée, et entre deux
+//! box voisines ils ne s'arrêtent pas en chemin. L'invité les essaie donc toutes en même temps, chacune entre deux ports qui ne servent
+//! qu'à elle : portes de côté de l'hôte ([`SIDES`]), et prises voisines de l'invité ([`BESIDE`]). Ce qu'une façon a gâché ne gêne pas les autres.
+//!
+//! Ces ports voisins se devinent seulement si la box les garde. Une box qui n'a qu'une partie des ports (adresse partagée entre
+//! abonnés) garde ceux de cette partie : [`settle`] y déplace la prise.
 
 use crate::{fan, listen, stun};
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::task::JoinSet;
 use vifdesk_core::proto::{self, DeskId};
 use vifdesk_core::quic::{self, Bound, Identity};
 use vifdesk_core::quinn::Connection;
@@ -54,18 +60,43 @@ const PROBES: f32 = 3.0;
 const PROBE_EVERY: Duration = Duration::from_secs(120);
 /// Avant de chercher de nouveau pour le même invité.
 const PROBE_AGAIN: Duration = Duration::from_secs(12);
-/// Portes de côté : la suivante de chaque port de la porte, et le nombre de machines que passent les paquets de l'invité. Deux
-/// suffisent pour sortir de sa box, plus s'il y a un second routeur ou celui d'un opérateur.
-const SIDES: [u32; 6] = [2, 4, 7, 2, 4, 7];
-/// Les trois dernières s'ouvrent après ce délai : l'inverse arrive aussi, quand l'hôte frappe avant que l'invité ne le connaisse.
+/// Portes de côté : la suivante de chaque port de la porte. Dans l'ordre, comment l'invité y frappe.
+const SIDES: [Knock; 9] = [
+    Knock::Short(2),
+    Knock::Short(4),
+    Knock::Short(7),
+    Knock::Short(2),
+    Knock::Short(4),
+    // Pour les box qui jettent les paquets de courte portée. Si celle de l'hôte note les paquets inconnus, il doit parler le premier :
+    // les suivantes attendent donc, le temps que les personnes se transmettent les codes.
+    Knock::Loud(0),
+    Knock::Loud(10),
+    Knock::Loud(30),
+    Knock::Loud(60),
+];
+/// Celles-ci s'ouvrent après ce délai : l'inverse arrive aussi, quand l'hôte frappe avant que l'invité ne le connaisse.
 const LATE: Duration = Duration::from_secs(8);
+const LATER: std::ops::Range<usize> = 3..5;
+
+#[derive(Clone, Copy)]
+enum Knock {
+    /// Paquets arrêtés après ce nombre de machines. Deux suffisent pour sortir de sa box, plus s'il y a un second routeur ou celui
+    /// d'un opérateur.
+    Short(u32),
+    /// Paquets ordinaires, à partir de cette seconde.
+    Loud(u64),
+}
+
+/// Prises de l'invité voisines de la sienne, qui frappent à la porte principale : l'une sans attendre, l'autre d'un peu plus loin.
+/// Elles servent quand l'hôte n'a pas de portes de côté.
+const BESIDE: u16 = 2;
 /// Rythme de ces paquets arrêtés en chemin.
 const WHISPER: Duration = Duration::from_secs(10);
 /// Leur portée vers la porte principale : de quoi sortir de sa box, ou aussi d'un second routeur et de celui d'un opérateur. La
 /// seconde peut atteindre un voisin, abonné au même opérateur.
 const NEAR: u32 = 2;
 const FAR: u32 = 5;
-/// Ports de la porte. Une adresse d'hôte qui en porte un autre vient d'une box qui les change : pas de portes de côté chez lui.
+/// Ports de la porte, quand la box les a tous.
 const DOORS: std::ops::Range<u16> = 41000..47000;
 /// L'invité qui revient frappe d'abord vraiment, puis de temps en temps : la liaison peut avoir été coupée.
 const RECALL: Duration = Duration::from_secs(6);
@@ -201,11 +232,13 @@ struct Other {
     seen: Instant,
     /// Rang dans [`SIDES`], pour une porte de côté.
     side: Option<usize>,
+    ears: broadcast::Receiver<SocketAddr>,
 }
 
 /// Porte de l'hôte : une prise à part, car une vieille règle de la box sur le port habituel détournerait les paquets.
 pub struct Door {
-    pub net: Arc<Bound>,
+    main: Mutex<Arc<Bound>>,
+    id: DeskId,
     identity: Identity,
     guests: Mutex<Vec<Guest>>,
     changed: Notify,
@@ -218,6 +251,8 @@ pub struct Door {
     entries: mpsc::UnboundedSender<Arc<Bound>>,
     /// Dernier code saisi sur ce poste : adresse, heure, et où en est l'invité.
     asked: Mutex<Option<(SocketAddrV4, Instant, Entry)>>,
+    /// Paquets reçus de lui depuis.
+    heard: AtomicU32,
     opened: Instant,
 }
 
@@ -244,7 +279,8 @@ impl Door {
         let guests = known.map(|at| Guest { at: *at, since: now, until: None, fast, called: false, probed: None }).collect();
         let (entries, found) = mpsc::unbounded_channel();
         let door = Self {
-            net,
+            main: Mutex::new(net),
+            id,
             identity: identity.clone(),
             guests: Mutex::new(guests),
             changed: Notify::new(),
@@ -254,6 +290,7 @@ impl Door {
             others: Mutex::default(),
             entries,
             asked: Mutex::default(),
+            heard: AtomicU32::new(0),
             opened: now,
         };
         Ok((door, found))
@@ -261,15 +298,28 @@ impl Door {
 
     /// Ce que la box fait du port de ce poste, pour le diagnostic.
     pub fn kind(&self) -> &'static str {
-        match (self.shifting.load(Ordering::Relaxed), self.kept.load(Ordering::Relaxed)) {
-            (true, _) => "prête, port différent pour chaque correspondant",
-            (_, true) => "prête, port gardé par la box",
-            _ => "prête, port changé par la box",
-        }
+        kind(self.shifting.load(Ordering::Relaxed), self.kept.load(Ordering::Relaxed))
+    }
+
+    /// Prise principale. Elle peut changer peu après l'ouverture : la nouvelle passe alors par le second élément d'[`open`](Self::open).
+    pub fn net(&self) -> Arc<Bound> {
+        self.main.lock().unwrap().clone()
     }
 
     fn port(&self) -> u16 {
-        self.net.raw.local_addr().map_or(0, |a| a.port())
+        local(&self.net())
+    }
+
+    /// Paquets venus du poste dont le code a été saisi : s'il y en a, seules nos réponses se perdent.
+    pub fn heard(&self) -> u32 {
+        self.heard.load(Ordering::Relaxed)
+    }
+
+    /// Un paquet vient de cette adresse.
+    pub fn hear(&self, ip: IpAddr) {
+        if self.asked.lock().unwrap().is_some_and(|(at, ..)| *at.ip() == ip) {
+            self.heard.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Laisse entrer le poste qui affiche ce code.
@@ -281,6 +331,7 @@ impl Door {
         );
         self.keep(code.at, Some(Instant::now() + PATIENCE));
         *self.asked.lock().unwrap() = Some((code.at, Instant::now(), Entry::Waiting));
+        self.heard.store(0, Ordering::Relaxed);
         // Une personne le demande : ce n'est pas un inconnu de l'annuaire.
         let mut p = self.probe.lock().unwrap();
         p.left = p.left.max(1.0);
@@ -339,6 +390,8 @@ impl Door {
         // Son port aura changé la prochaine fois : l'adresse d'aujourd'hui ne servirait à rien.
         g.retain(|g| !(stun::shifting(g.at) && g.at.ip() == at.ip()));
         let lasting = g.len() == before;
+        // Entré par une prise voisine : ne plus frapper à celle de son code.
+        g.retain(|g| g.until.is_none() || g.at.ip() != at.ip() || !(1..=BESIDE).contains(&at.port().wrapping_sub(g.at.port())));
         drop(g);
         // Il avait le mot de passe : les recherches faites pour lui ne comptent pas.
         let mut p = self.probe.lock().unwrap();
@@ -379,29 +432,32 @@ impl Door {
     /// Ouvre les portes de côté tant qu'un invité attend, et y frappe pour lui.
     fn flank(&self) {
         let now = Instant::now();
-        // Combien de portes pour chaque invité.
-        let waiting: Vec<(SocketAddrV4, usize)> = {
+        // Avec quelles portes pour chaque invité.
+        let waiting: Vec<(SocketAddrV4, bool)> = {
             let g = self.guests.lock().unwrap();
             let waits = g.iter().filter(|g| g.until.is_some() || now < g.fast);
-            waits.map(|g| (g.at, if now - g.since < LATE { SIDES.len() / 2 } else { SIDES.len() })).collect()
+            waits.map(|g| (g.at, now - g.since >= LATE)).collect()
         };
-        let Some(most) = waiting.iter().map(|w| w.1).max().filter(|_| self.kept.load(Ordering::Relaxed)) else { return };
+        if waiting.is_empty() || !self.kept.load(Ordering::Relaxed) {
+            return;
+        }
+        let wants = |w: &(SocketAddrV4, bool), i: usize| w.1 || !LATER.contains(&i);
         let first = self.port();
         let mut others = self.others.lock().unwrap();
-        for i in 0..most {
+        for i in (0..SIDES.len()).filter(|i| waiting.iter().any(|w| wants(w, *i))) {
             if !others.iter().any(|o| o.side == Some(i)) {
                 let Some(port) = first.checked_add(1 + i as u16) else { continue };
                 // Port pris : les autres portes suffiront.
                 let Ok(net) = quic::bind(port, Some(&self.identity)).map(Arc::new) else { continue };
                 let _ = self.entries.send(net.clone());
-                others.push(Other { net, seen: now, side: Some(i) });
+                others.push(Other { ears: net.knocks.subscribe(), net, seen: now, side: Some(i) });
             }
         }
         let knock = proto::punch(&Default::default());
         for o in others.iter_mut() {
             let Some(i) = o.side else { continue };
             o.seen = now;
-            for (at, _) in waiting.iter().filter(|w| i < w.1 && !stun::shifting(w.0)) {
+            for (at, _) in waiting.iter().filter(|w| wants(w, i) && !stun::shifting(w.0)) {
                 let _ = o.net.raw.send_to(&knock, at);
             }
         }
@@ -435,7 +491,7 @@ impl Door {
                     Err(_) => log::info!("recherche de port : l'invité n'a pas trouvé"),
                 }
             }));
-        } else if let Ok(raw) = self.net.raw.try_clone() {
+        } else if let Ok(raw) = self.net().raw.try_clone() {
             let others = self.others.lock().unwrap();
             let side = others.iter().find(|o| o.side == Some(fan::SIDE as usize - 1)).and_then(|o| o.net.raw.try_clone().ok());
             p.task = Some(tokio::spawn(async move {
@@ -448,7 +504,7 @@ impl Door {
     /// Cette prise mène à l'invité : lui dire laquelle c'est, et l'écouter.
     fn found(&self, s: std::net::UdpSocket, at: SocketAddrV4) -> Result<()> {
         let net = Arc::new(quic::adopt(s, Some(&self.identity))?);
-        self.others.lock().unwrap().push(Other { net: net.clone(), seen: Instant::now(), side: None });
+        self.others.lock().unwrap().push(Other { ears: net.knocks.subscribe(), net: net.clone(), seen: Instant::now(), side: None });
         let _ = self.entries.send(net.clone());
         tokio::spawn(async move {
             for _ in 0..8 {
@@ -464,7 +520,7 @@ impl Door {
         if let Some(t) = self.probe.lock().unwrap().task.take() {
             t.abort();
         }
-        self.net.endpoint.close(code.into(), why.as_bytes());
+        self.net().endpoint.close(code.into(), why.as_bytes());
         for o in self.others.lock().unwrap().drain(..) {
             o.net.endpoint.close(code.into(), why.as_bytes());
         }
@@ -474,13 +530,18 @@ impl Door {
     pub async fn run(self: Arc<Self>, tell: impl Fn(Invite)) {
         let knock = proto::punch(&Default::default());
         let (mut asked, mut last) = (None::<Instant>, None);
+        let mut net = self.net();
+        let mut ears = net.knocks.subscribe();
+        // Adresse où aucun port n'est gardé : inutile de recommencer.
+        let mut hopeless = None;
         loop {
             let now = Instant::now();
             let (to, fast) = {
                 let mut g = self.guests.lock().unwrap();
                 g.retain(|g| g.until.is_none_or(|u| now < u));
                 // Adresse, et si l'invité est attendu.
-                let to = g.iter().filter(|g| !stun::shifting(g.at)).map(|g| (g.at, g.until.is_some() || now < g.fast));
+                let to = g.iter().filter(|g| !stun::shifting(g.at));
+                let to = to.map(|g| (g.at, g.until.is_some() || now < g.fast, g.until.is_some() && !g.called));
                 (to.collect::<Vec<_>>(), g.iter().any(|g| now < g.fast))
             };
             self.flank();
@@ -492,18 +553,48 @@ impl Door {
                 }
                 used
             });
-            for (at, awaited) in &to {
+            for (at, awaited, new) in &to {
                 if *awaited {
-                    let _ = self.net.raw.send_to(&knock, at);
+                    for port in (0..=if *new { BESIDE } else { 0 }).filter_map(|i| at.port().checked_add(i)) {
+                        let _ = net.raw.send_to(&knock, SocketAddrV4::new(*at.ip(), port));
+                    }
                 } else {
                     // Seulement garder notre box ouverte : la sienne ne nous attend peut-être plus.
-                    self.net.whisper(*at, FAR);
+                    net.whisper(*at, FAR);
+                }
+            }
+            for e in self.others.lock().unwrap().iter_mut().map(|o| &mut o.ears).chain([&mut ears]) {
+                loop {
+                    match e.try_recv() {
+                        Ok(from) => self.hear(from.ip()),
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(_) => break,
+                    }
                 }
             }
             let every = if to.is_empty() { Duration::ZERO } else { RECHECK };
             if asked.is_none_or(|t| !fast && t.elapsed() >= every) {
                 asked = Some(now);
-                let state = match stun::mapped(&self.net).await {
+                let mut at = stun::mapped(&net).await;
+                if let Some(seen) = at.as_ref().ok().copied() {
+                    // Déplacer la porte ne coupe personne : seulement quand elle est vide.
+                    let idle = net.endpoint.open_connections() == 0 && hopeless != Some(*seen.ip());
+                    if idle && !kept(&net, seen) && !stun::shifting(seen) {
+                        match settle(seen, self.id.number(), Some(&self.identity)).await {
+                            Some(new) => {
+                                log::info!("porte déplacée dans la partie des ports qu'a la box");
+                                at = Ok(SocketAddrV4::new(*seen.ip(), local(&new)));
+                                let old = std::mem::replace(&mut net, Arc::new(new));
+                                ears = net.knocks.subscribe();
+                                *self.main.lock().unwrap() = net.clone();
+                                let _ = self.entries.send(net.clone());
+                                old.endpoint.close(0u32.into(), b"");
+                            }
+                            None => hopeless = Some(*seen.ip()),
+                        }
+                    }
+                }
+                let state = match at {
                     Ok(at) => {
                         self.shifting.store(stun::shifting(at), Ordering::Relaxed);
                         self.kept.store(at.port() == self.port(), Ordering::Relaxed);
@@ -537,6 +628,56 @@ impl Manner {
     const CODES: Self = Self::New { far: Duration::from_secs(40), loud: Duration::from_secs(120) };
     /// L'annuaire prévient l'hôte en quelques secondes.
     pub const CALLED: Self = Self::New { far: Duration::from_secs(8), loud: Duration::from_secs(20) };
+}
+
+fn kind(shifting: bool, kept: bool) -> &'static str {
+    match (shifting, kept) {
+        (true, _) => "port différent pour chaque correspondant",
+        (_, true) => "port gardé par la box",
+        _ => "port changé par la box",
+    }
+}
+
+fn local(net: &Bound) -> u16 {
+    net.raw.local_addr().map_or(0, |a| a.port())
+}
+
+/// Vrai si la box montre cette prise sous son propre port : elle garde alors sans doute aussi les ports voisins.
+fn kept(net: &Bound, seen: SocketAddrV4) -> bool {
+    seen.port() == local(net)
+}
+
+/// Ports à essayer chez une box qui montre celui-ci à la place du nôtre : elle n'en a sans doute qu'une partie. D'abord au milieu du
+/// quart où il se trouve, comme chez les opérateurs qui partagent une adresse entre quatre abonnés, puis tout près de lui.
+fn nearby(seen: u16, pick: u32) -> [u16; 2] {
+    [(seen & 0xC000) + 0x2000 + (pick % 4000) as u16, (seen & !0x3FF) + (pick % 1000) as u16]
+}
+
+/// Prise dont la box garde le port, quand elle ne l'a pas fait pour une autre, qu'elle montre à l'adresse `seen`. `pick` : choix du
+/// port, le même d'une fois sur l'autre pour un hôte.
+async fn settle(seen: SocketAddrV4, pick: u32, identity: Option<&Identity>) -> Option<Bound> {
+    for port in nearby(seen.port(), pick) {
+        let Ok(net) = quic::bind(port, identity) else { continue };
+        if stun::mapped(&net).await.is_ok_and(|at| kept(&net, at)) {
+            return Some(net);
+        }
+    }
+    None
+}
+
+/// Adresse de cette prise d'un invité, vue d'Internet. Une autre la remplace si sa box en garde mieux le port.
+pub async fn place(net: Arc<Bound>) -> Result<(Arc<Bound>, SocketAddrV4)> {
+    let at = stun::mapped(&net).await?;
+    if kept(&net, at) || stun::shifting(at) {
+        return Ok((net, at));
+    }
+    Ok(match settle(at, rand::random(), None).await {
+        Some(new) => {
+            let at = SocketAddrV4::new(*at.ip(), local(&new));
+            (Arc::new(new), at)
+        }
+        None => (net, at),
+    })
 }
 
 /// Un essai de liaison. Il garde aussi notre box ouverte aux paquets de l'hôte.
@@ -579,13 +720,20 @@ pub async fn reach(
         Some(p) if there => quic::bind(p, None).ok().map(Arc::new),
         _ => None,
     };
+    let knock = proto::punch(&Default::default());
     let whisper = || {
-        // Sans portes de côté pour porter plus loin que la nôtre, la principale doit suffire.
-        let far = !DOORS.contains(&to.port()) || matches!(manner, Manner::New { far, .. } if since.elapsed() >= far);
+        // Sans portes de côté pour porter plus loin que la nôtre, la principale doit suffire. C'est le cas des hôtes d'avant la version
+        // 0.20 dont la box change les ports ; ceux d'après se placent comme le fait `nearby`.
+        let alone = !DOORS.contains(&to.port()) && !(0x2000..0x2000 + 4000).contains(&(to.port() & 0x3FFF));
+        let far = alone || matches!(manner, Manner::New { far, .. } if since.elapsed() >= far);
         net.whisper(to, if far { FAR } else { NEAR });
-        for (i, hops) in SIDES.into_iter().enumerate() {
-            if let Some(port) = to.port().checked_add(1 + i as u16) {
-                net.whisper(SocketAddrV4::new(*to.ip(), port), hops);
+        for (i, how) in SIDES.into_iter().enumerate() {
+            let Some(at) = to.port().checked_add(1 + i as u16).map(|p| SocketAddrV4::new(*to.ip(), p)) else { continue };
+            match how {
+                Knock::Short(hops) => net.whisper(at, hops),
+                // Une seconde de marge : la minuterie n'est pas exacte.
+                Knock::Loud(from) if since.elapsed().as_secs() + 1 >= from => drop(net.raw.send_to(&knock, at)),
+                Knock::Loud(_) => {}
             }
         }
     };
@@ -665,6 +813,23 @@ pub async fn reach(
     }
 }
 
+/// Frappe à la porte principale par une prise voisine de l'invité : sans attendre, ou par des paquets d'assez longue portée pour
+/// passer un second routeur, jusqu'à ce que l'hôte réponde.
+async fn beside(net: Arc<Bound>, to: SocketAddrV4, loud: bool) -> Result<(Arc<Bound>, Connection)> {
+    let mut called = net.knocks.subscribe();
+    if !loud {
+        net.whisper(to, FAR);
+        while tokio::time::timeout(WHISPER, heard(&mut called, to)).await.is_err() {
+            net.whisper(to, FAR);
+        }
+    }
+    loop {
+        if let Some(c) = dial(&net, to).await? {
+            return Ok((net, c));
+        }
+    }
+}
+
 /// Port que ce poste prenait toujours comme invité, avant la version 0.19.
 pub fn first_port(me: DeskId) -> u16 {
     35000 + (me.number() % 6000) as u16
@@ -686,24 +851,46 @@ pub fn usual(port: u16) -> Option<Arc<Bound>> {
 }
 
 /// Entre chez l'hôte qui a donné cette invitation. `port` : celui par lequel ce poste y est déjà entré, ou 0. `tell` reçoit le code
-/// à lui donner, s'il faut le lui donner.
-pub async fn enter(to: SocketAddrV4, port: &AtomicU16, tell: impl Fn(String)) -> Result<(Arc<Bound>, Connection)> {
+/// à lui donner, s'il faut le lui donner, et ce que la box d'ici fait des ports. `heard` compte les paquets venus de l'hôte.
+pub async fn enter(
+    to: SocketAddrV4,
+    port: &AtomicU16,
+    heard: &Arc<AtomicU32>,
+    tell: impl Fn(String, &'static str),
+) -> Result<(Arc<Bound>, Connection)> {
     let mut back = usual(port.load(Ordering::Relaxed));
     let net = match back.take_if(|_| stun::shifting(to)) {
         Some(net) => net,
         None => Arc::new(fresh()?),
     };
-    let at = stun::mapped(&net).await?;
+    let (net, at) = place(net).await?;
     ensure!(
         at.ip() != to.ip(),
         "Les deux postes sont derrière la même box : saisissez plutôt l'identifiant à 9 chiffres de l'autre poste."
     );
+    let row = (1..=BESIDE).filter(|_| kept(&net, at) && !stun::shifting(to)).filter_map(|i| quic::bind(at.port().checked_add(i)?, None).ok());
+    let row: Vec<_> = row.map(Arc::new).collect();
+    heard.store(0, Ordering::Relaxed);
+    let mut ears = JoinSet::new();
+    for n in row.iter().chain([&net]).chain(&back) {
+        let (mut knocks, heard) = (n.knocks.subscribe(), heard.clone());
+        ears.spawn(async move {
+            loop {
+                match knocks.recv().await {
+                    Ok(from) if from.ip() == IpAddr::V4(*to.ip()) => drop(heard.fetch_add(1, Ordering::Relaxed)),
+                    Err(broadcast::error::RecvError::Closed) => return,
+                    _ => {}
+                }
+            }
+        });
+    }
+    let what = kind(stun::shifting(at), kept(&net, at));
     let since = Instant::now();
     back = back.filter(|_| !stun::shifting(at));
     let ask = async {
         // Un hôte qui se souvient de nous répond bien avant.
         tokio::time::sleep(if back.is_some() { Duration::from_secs(4) } else { Duration::ZERO }).await;
-        tell(Code { side: Side::Guest, at }.to_string());
+        tell(Code { side: Side::Guest, at }.to_string(), what);
         std::future::pending::<()>().await
     };
     let again = async {
@@ -712,10 +899,23 @@ pub async fn enter(to: SocketAddrV4, port: &AtomicU16, tell: impl Fn(String)) ->
             None => std::future::pending().await,
         }
     };
+    let nearby = async {
+        let mut tries = JoinSet::new();
+        for (i, n) in row.into_iter().enumerate() {
+            tries.spawn(beside(n, to, i == 0));
+        }
+        while let Some(r) = tries.join_next().await {
+            if let Ok(Ok(r)) = r {
+                return Ok(r);
+            }
+        }
+        std::future::pending().await
+    };
     let entry = async {
         tokio::select! {
             r = reach(net, Some(at), to, Manner::CODES, since) => r,
             r = again => r,
+            r = nearby => r,
         }
     };
     tokio::select! {
@@ -827,7 +1027,10 @@ mod tests {
     /// Une box qui note tout paquet inconnu ferme la porte principale pour un invité : seules les portes de côté mènent alors à l'hôte.
     #[tokio::test]
     async fn porte_de_cote() {
-        let (door, mut found) = Door::open(DeskId::random(), &Identity::generate().unwrap(), &[]).unwrap();
+        // Une porte dont les ports suivants sont libres : un autre programme peut en tenir un.
+        let free = |p: u16| (1..=SIDES.len() as u16).all(|i| std::net::UdpSocket::bind(("0.0.0.0", p + i)).is_ok());
+        let open = || Door::open(DeskId::random(), &Identity::generate().unwrap(), &[]).unwrap();
+        let (door, mut found) = std::iter::repeat_with(open).find(|(d, _)| free(d.port())).unwrap();
         let door = Arc::new(door);
         // Rien à ouvrir sans invité, ni quand la box ne garde pas les ports.
         door.kept.store(true, Ordering::Relaxed);
@@ -850,8 +1053,8 @@ mod tests {
         while let Ok(s) = found.try_recv() {
             sides.push(s);
         }
-        // D'abord la moitié des portes : les autres servent si celles-ci ont été gâchées de la même façon.
-        assert_eq!(sides.len(), SIDES.len() / 2);
+        // Les autres servent si celles-ci ont été gâchées de la même façon.
+        assert_eq!(sides.len(), SIDES.len() - LATER.len());
         let mut all = tokio::task::JoinSet::new();
         for s in sides.clone() {
             all.spawn(async move { s.endpoint.accept().await.unwrap().await.unwrap() });
@@ -862,7 +1065,57 @@ mod tests {
 
         door.guests.lock().unwrap()[0].since -= LATE;
         door.flank();
-        assert_eq!(std::iter::from_fn(|| found.try_recv().ok()).count(), SIDES.len() / 2);
+        assert_eq!(std::iter::from_fn(|| found.try_recv().ok()).count(), LATER.len());
+    }
+
+    /// Une box qui n'a qu'une partie des ports garde ceux de cette partie : les essais doivent y tomber, avec la place des portes de côté.
+    #[test]
+    fn ports_de_la_box() {
+        let room = SIDES.len() as u16;
+        for seen in [16384u16, 20000, 32767, 32768, 65535, 2000] {
+            for pick in [0, 1, 3999, 123_456_789, u32::MAX] {
+                let [quarter, close] = nearby(seen, pick);
+                assert_eq!((quarter >> 14, quarter.checked_add(room).unwrap() >> 14), (seen >> 14, seen >> 14));
+                assert_eq!((close >> 10, close.checked_add(room).unwrap() >> 10), (seen >> 10, seen >> 10));
+                assert!(quarter >= 1024 && nearby(seen, pick) == [quarter, close]);
+            }
+        }
+    }
+
+    /// Ce que l'hôte sait d'un invité qui n'arrive pas, et ce qu'il en garde une fois entré par une prise voisine.
+    #[test]
+    fn invite_entendu() {
+        let rt = crate::runtime().unwrap();
+        let _guard = rt.enter();
+        let (door, _found) = Door::open(DeskId::random(), &Identity::generate().unwrap(), &[]).unwrap();
+        door.hear("90.1.1.1".parse().unwrap());
+        door.let_in(&code(Side::Guest, "90.1.1.1:36000").to_string()).unwrap();
+        door.hear("90.1.1.2".parse().unwrap());
+        assert_eq!(door.heard(), 0);
+        door.hear("90.1.1.1".parse().unwrap());
+        assert_eq!(door.heard(), 1);
+        assert!(door.entered("90.1.1.1:36002".parse().unwrap()));
+        let left: Vec<_> = door.guests.lock().unwrap().iter().map(|g| (g.at.port(), g.until.is_none())).collect();
+        assert_eq!(left, [(36002, true)]);
+    }
+
+    /// Une prise voisine frappe sans attendre, l'autre seulement quand l'hôte lui parle.
+    #[tokio::test]
+    async fn prises_voisines() {
+        for loud in [true, false] {
+            let host = quic::bind(0, Some(&Identity::generate().unwrap())).unwrap();
+            let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, local(&host));
+            let net = Arc::new(quic::bind(0, None).unwrap());
+            let me = SocketAddrV4::new(Ipv4Addr::LOCALHOST, local(&net));
+            let guest = tokio::spawn(beside(net, to, loud));
+            let come = |t| tokio::time::timeout(Duration::from_millis(t), host.endpoint.accept());
+            if !loud {
+                assert!(come(600).await.is_err());
+                host.raw.send_to(&proto::punch(&Default::default()), me).unwrap();
+            }
+            let _conn = come(3000).await.unwrap().unwrap().await.unwrap();
+            guest.await.unwrap().unwrap();
+        }
     }
 
     /// L'accueil ne dit « entré » que si quelqu'un l'est vraiment.

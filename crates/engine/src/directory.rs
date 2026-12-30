@@ -762,8 +762,11 @@ async fn look(key: &Key, to: DeskId, memo: Option<&Path>, found: &watch::Sender<
 pub async fn enter(to: DeskId, memo: Option<PathBuf>, port: &AtomicU16) -> Result<(Arc<Bound>, Connection)> {
     let key = Key::new(to).await?;
     let back = door::usual(port.load(Ordering::Relaxed));
-    let net = Arc::new(door::fresh()?);
-    let mine = stun::mapped(&net).await;
+    let mut net = Arc::new(door::fresh()?);
+    let mine = door::place(net.clone()).await.map(|(n, at)| {
+        net = n;
+        at
+    });
     let (found, mut hosts) = watch::channel(Vec::<SocketAddrV4>::new());
     let look = look(&key, to, memo.as_deref(), &found);
     let call = async {

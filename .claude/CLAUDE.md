@@ -139,9 +139,15 @@ pour mesurer ce qu'il apporte.
   doit donc atteindre une box qui ne l'attend pas, dans les deux sens et à tout moment, y compris entre deux connexions :
   le nouvel invité n'envoie que des `Bound::whisper`, arrêtés avant la box d'en face, jusqu'à ce que l'hôte lui parle (`Manner::New`) ;
   l'hôte garde sa box ouverte aux anciens invités de la même façon ; un port neuf à chaque demande laisse derrière lui ce qu'un essai
-  abandonné a bloqué. Les portes de côté (`SIDES`, code + 1 à 6, si la box garde les ports) restent pour ceux qui frappent trop tôt :
-  l'invité qui revient et les versions d'avant la 0.19. Sans portes de côté, l'invité porte tout de suite plus loin (`FAR`), sinon un second
-  routeur chez lui coûterait 40 s.
+  abandonné a bloqué.
+- Aucune façon de frapper ne convient à toutes les box, donc ne jamais en remplacer une par une autre : la 0.19 n'envoyait plus que des
+  paquets de courte portée, et bloquait chez les box qui les jettent et entre deux box voisines, où ils ne s'arrêtent pas en chemin. L'invité
+  les essaie toutes ensemble, chacune sur ses propres ports : `SIDES` (portes de côté de l'hôte, code + 1 à 9) et `BESIDE` (prises de l'invité,
+  code + 1 et 2). Ces ports se devinent seulement si la box garde le nôtre (`kept`). Une box qui n'a qu'une partie des ports (adresse partagée
+  entre abonnés) garde ceux de cette partie : `settle` y place la porte et l'invité. L'ordre de `SIDES` fait partie du protocole.
+- Deux opérateurs différents : le cas courant est Free (`plage`) contre un routeur de l'opérateur derrière la box (`op-…`). Le rejouer.
+- Un verrou pris dans `format!` ou un `match` y reste jusqu'au bout : le prendre une seconde fois fige la fenêtre (« Copier le diagnostic »,
+  0.18 et 0.19). Lire d'abord, écrire le texte ensuite ; `Shared::door()` rend une copie.
 - Ne jamais essayer une seule connexion : la première passait, et les suivantes non (0.18). `deux-box.sh` rejoue les deux sens, les
   retours, les essais abandonnés et les relances.
 - `Bound::whisper` change la portée (TTL) de toute la prise le temps d'un envoi, sous un verrou. Sous Windows, le routeur qui arrête le

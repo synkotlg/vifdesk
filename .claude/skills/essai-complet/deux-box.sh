@@ -4,11 +4,13 @@
 #   deux-box.sh code|id BOX_A BOX_B
 # Box : simple (jette en silence tout paquet inconnu), repond (y répond), dmz (le confie à un appareil), plage (n'a qu'une partie des
 # ports), plage+repond, plage+dmz, 4g (change de port à chaque correspondant), double (un second routeur derrière la box). Avec « court- »
-# devant : la box oublie en COURT secondes (12) ce qui n'a plus de trafic.
+# devant : la box oublie en COURT secondes (12) ce qui n'a plus de trafic. Avec « sourd- » : elle jette les paquets de courte portée.
+# « mini » : elle n'a que 64 ports, donc ne garde presque jamais le nôtre. Avec « op- » devant : ce type est celui d'un routeur de
+# l'opérateur, derrière une box simple. Free (adresse partagée) : plage ou plage+repond. SFR fibre : op-mini, op-plage ou op-4g.
 # SUITE : ce qui se passe, dans l'ordre. « BA » : B entre chez A. « xBA » : B demande à entrer puis renonce, et son code est saisi trop
-#   tard. « RA » : Vifdesk est relancé chez A. « cBA » : il l'est pendant que B attend A. « ++ » : les deux sens ensemble.
+#   tard. « oBA » : B reprend la première invitation de A. « RA » : Vifdesk est relancé chez A. « cBA » : il l'est pendant que B attend A. « ++ » : les deux sens ensemble.
 # ATTENTE : secondes avant de saisir un code (3). ESSAI : secondes laissées à une liaison (14). DUREE : d'une session, en ms (3000).
-# PAUSE : secondes entre deux étapes (3). LOIN : machines entre les deux box (8). BIN : dossier des programmes ; BINA et BINB, pour deux
+# PAUSE : secondes entre deux étapes (3). LOIN : machines entre les deux box (8), 1 pour deux abonnés voisins. BIN : dossier des programmes ; BINA et BINB, pour deux
 # versions différentes. DISPLAY : écran à partager.
 # Plusieurs à la fois : NOM différent pour chacun, quatre au plus. Rien ne reste après l'essai, sauf les journaux, dont il donne le dossier.
 MODE=$1; CHEZ_A=$2; CHEZ_B=$3; T=${NOM:-b}; BIN=${BIN:-${CARGO_TARGET_DIR:-target}/fast}; O=$(mktemp -d); I=${T}I
@@ -75,10 +77,13 @@ box() { # ROUTEUR POSTE NUMERO TYPE
   until grep -q ok $O/cable$3.log; do sleep .05; done
   ip -n $I addr add 198.18.$3.1/24 dev w$3; ip -n $I link set w$3 up
   ip -n $1 addr add 198.18.$3.9/24 dev wan; ip -n $1 link set wan up; ip -n $1 route add default via 198.18.$3.1
-  if [ $4 = double ]; then lan $1 $T$3 192.168.$3; lan $T$3 $2 10.7.0; nat $T$3 eth0 -j MASQUERADE; else lan $1 $2 192.168.$3; fi
+  case $4 in op-*) dans $1 iptables -t mangle -A PREROUTING -i lan -j TTL --ttl-dec 1; set -- $1 $2 $3 ${4#op-} op;; esac
+  if [ $4 = double -o "$5" ]; then lan $1 $T$3 192.168.$3; lan $T$3 $2 10.7.0; nat $T$3 eth0 -j MASQUERADE; else lan $1 $2 192.168.$3; fi
+  case $4 in sourd-*) dans $1 iptables -A FORWARD -o wan -m ttl --ttl-lt 8 -j DROP; set -- $1 $2 $3 ${4#sourd-};; esac
   case $4 in court-*) dans $1 sysctl -qw net.netfilter.nf_conntrack_udp_timeout=${COURT:-12} net.netfilter.nf_conntrack_udp_timeout_stream=${COURT:-12}; set -- $1 $2 $3 ${4#court-};; esac
   case $4 in
     4g*) nat $1 wan -j MASQUERADE --random-fully;;
+    mini*) nat $1 wan -p udp -j MASQUERADE --to-ports 17000-17063;;
     plage*) nat $1 wan -p udp -j MASQUERADE --to-ports 16384-32767;;
     *) nat $1 wan -j MASQUERADE;;
   esac
@@ -104,6 +109,7 @@ hote A; hote B
 for p in A B; do attend 'Invite\(Code' $O/hote$p.log 12 || echo "pas d'invitation chez $p"; done
 [ $MODE = id ] && for p in A B; do attend 'Listing\(Listed' $O/hote$p.log 25 || echo "$p absent de l'annuaire"; done
 cible() { # HOTE : ce que saisit l'invité
+  [ -n "$VIEUX" ] && { grep -oP 'Invite\(Code\("\K[^"]+' $O/hote$1.log | head -1; return; }
   if [ $MODE = id ]; then sed -nE 's/^id (.*) port.*/\1/p' $O/hote$1.log | tail -1; else grep -oP 'Invite\(Code\("\K[^"]+' $O/hote$1.log | tail -1; fi
 }
 session() { # NUMERO SENS : une session, son résultat dans $O/r$1
@@ -126,6 +132,7 @@ for sens in ${SUITE:-BA AB BA AB}; do
       VIFDESK_DIR=$O/$c ip netns exec $T${N[$c]} $BIN/examples/sonde client "$A" motdepasse-essai 0 < /dev/null > $J 2>&1 8>&- 9>&- & C=$!
       sleep ${ABSENT:-9}; hote $h; D=$(date +%s%N)
       attend 'première image|Error' $J ${ESSAI:-25}; R="$R retour de $h : $(grep -oE 'première image|Error.*' $J | cut -c1-60) $((($(date +%s%N) - D) / 1000000))ms;"; kill $C 2>/dev/null; wait $C 2>/dev/null;;
+    o??) VIEUX=1 session $k ${sens:1}; R="$R (ancienne)$(cat $O/r$k)";;
     x??) c=${sens:1:1}; h=${sens:2:1}; A=$(cible $h); J=$O/$k-$sens.log
       VIFDESK_DIR=$O/$c ip netns exec $T${N[$c]} $BIN/examples/sonde client "$A" motdepasse-essai 0 < /dev/null > $J 2>&1 8>&- 9>&- & C=$!
       attend GiveCode $J 12; sleep 2; kill $C; wait $C 2>/dev/null; sleep ${ABANDON:-20}; f=${F[$h]}; grep -oP 'GiveCode\("\K[^"]+' $J >&$f; R="$R (abandon $c);";;

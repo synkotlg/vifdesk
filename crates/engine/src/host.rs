@@ -102,6 +102,13 @@ struct Shared {
     events: Events,
 }
 
+impl Shared {
+    /// Porte ouverte vers Internet. Copiée, pour ne pas garder son verrou.
+    fn door(&self) -> Option<Arc<Door>> {
+        self.door.lock().unwrap().as_ref().map(|d| d.door.clone())
+    }
+}
+
 /// Code de fermeture : l'hôte change de programme, revenir tout de suite.
 pub const HANDED_OVER: u32 = 3;
 const CLOSED: (u32, &str) = (0, "accès par Internet arrêté");
@@ -185,8 +192,7 @@ impl Host {
         let call = move |at| {
             let Some(shared) = w.upgrade() else { return };
             shared.calls.fetch_add(1, Ordering::Relaxed);
-            let door = shared.door.lock().unwrap().as_ref().map(|d| d.door.clone());
-            if let Some(d) = door {
+            if let Some(d) = shared.door() {
                 d.call(at);
             }
         };
@@ -206,13 +212,12 @@ impl Host {
 
     /// Laisse entrer le poste qui affiche ce code.
     pub fn let_in(&self, code: &str) -> Result<()> {
-        let door = self.shared.door.lock().unwrap().as_ref().map(|d| d.door.clone());
-        door.context("L'accès par Internet n'est pas prêt : réessayez dans un instant.")?.let_in(code)
+        self.shared.door().context("L'accès par Internet n'est pas prêt : réessayez dans un instant.")?.let_in(code)
     }
 
     /// Suite donnée au dernier code laissé entrer, et depuis combien de temps.
     pub fn entry(&self) -> Option<(Entry, Duration)> {
-        self.shared.door.lock().unwrap().as_ref()?.door.entry()
+        self.shared.door()?.entry()
     }
 
     pub fn port(&self) -> u16 {
@@ -226,20 +231,26 @@ impl Host {
 
     /// Ce qu'il faut savoir pour comprendre pourquoi personne n'entre. Aucun mot de passe.
     pub fn diagnostic(&self) -> String {
+        // Rien ne se verrouille dans `format!`, qui garde ses verrous jusqu'au bout.
+        let door = self.shared.door();
+        let heard = door.as_ref().map_or(0, |d| d.heard());
+        let kind = door.as_ref().map_or("non", |d| d.kind());
+        let guests = self.shared.guests.lock().unwrap().len();
+        let listed = self.shared.listed.lock().unwrap().clone();
         format!(
-            "port de ce PC : {}\npare-feu Windows : {}\ninvitation : {}, {} poste(s) déjà venu(s)\n\
+            "côté contrôlé, port de ce PC : {}\npare-feu Windows : {}\naccès par Internet : {}, {} poste(s) déjà venu(s)\n\
              code de l'autre poste : {}\nannuaire : {}, {} demande(s) d'entrée\ncarte graphique : {}",
             self.port,
             if platform::firewall_blocks(self.port) { "bloque les postes du réseau local" } else { "aucun blocage trouvé" },
-            self.shared.door.lock().unwrap().as_ref().map_or("non", |d| d.door.kind()),
-            self.shared.guests.lock().unwrap().len(),
+            kind,
+            guests,
             match self.entry() {
                 None => "aucun".into(),
                 Some((Entry::Entered, _)) => "saisi, le poste est entré".into(),
                 Some((Entry::Arrived, _)) => "saisi, le poste est arrivé, sans mot de passe accepté".into(),
-                Some((_, since)) => format!("saisi il y a {} s, rien n'est arrivé", since.as_secs()),
+                Some((_, since)) => format!("saisi il y a {} s, pas de liaison, {} paquet(s) reçu(s) de lui", since.as_secs(), heard),
             },
-            match &*self.shared.listed.lock().unwrap() {
+            match &listed {
                 Some(Listing::Listed) => "inscrit",
                 Some(Listing::Unlisted(why)) => why,
                 None => "non",
@@ -337,7 +348,7 @@ fn open_door(shared: &Arc<Shared>, me: DeskId, identity: &Identity) {
                 };
                 keeper.run(tell).await
             });
-            let accept = tokio::spawn(accept_loop(door.net.clone(), shared.clone(), Some(door.clone())));
+            let accept = tokio::spawn(accept_loop(door.net(), shared.clone(), Some(door.clone())));
             let (weak, by) = (Arc::downgrade(shared), door.clone());
             let more = tokio::spawn(async move {
                 while let Some(net) = found.recv().await {
@@ -401,6 +412,9 @@ async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>, door: Option<Arc<Door
 }
 
 async fn admit(inc: Incoming, shared: &Shared, door: Option<&Door>) -> Result<Option<(Connection, Guest, SendStream, RecvStream)>> {
+    if let Some(d) = door {
+        d.hear(inc.remote_address().ip());
+    }
     // Le client doit d'abord prouver qu'il reçoit bien à cette adresse : on ne peut donc pas bloquer
     // quelqu'un d'autre en usurpant la sienne.
     if !inc.remote_address_validated() {
@@ -1277,6 +1291,41 @@ mod tests {
             let conn = rt.block_on(guest.connect((std::net::Ipv4Addr::LOCALHOST, free).into()).unwrap()).unwrap();
             drop(host);
             drop(conn);
+        }
+    }
+
+    /// Avec l'accès par Internet, copier le diagnostic a figé toute la fenêtre (0.18 et 0.19) : un verrou y était pris deux fois.
+    #[test]
+    fn diagnostic_sans_blocage() {
+        let rt = crate::runtime().unwrap();
+        let _guard = rt.enter();
+        let o = HostOptions {
+            name: "essai".into(),
+            id: DeskId::random(),
+            identity: Identity::generate().unwrap(),
+            port: 0,
+            secrets: Vec::new(),
+            relay: String::new(),
+            relay_key: String::new(),
+            internet: true,
+            peers: None,
+            guests: Vec::new(),
+            rights: Rights::default(),
+        };
+        let host = Host::start(o, |_| {}).unwrap();
+        assert!(host.shared.door().is_some());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for code in [None, Some("RR90-62CP-1V5M")] {
+                if let Some(c) = code {
+                    host.let_in(c).unwrap();
+                }
+                tx.send(host.diagnostic()).unwrap();
+            }
+        });
+        for text in ["code de l'autre poste : aucun", "0 paquet(s) reçu(s) de lui"] {
+            let d = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("diagnostic bloqué");
+            assert!(d.contains(text), "{d}");
         }
     }
 

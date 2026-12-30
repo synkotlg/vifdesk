@@ -387,7 +387,11 @@ impl Home {
                 }
             }
             (Some(Listing::Unlisted(why)), _) => {
-                theme::status(ui, theme::MUTED, &format!("Pas encore trouvable par son identifiant : {why}. En attendant, le code d'invitation fonctionne."));
+                // Court une fois le code saisi : la suite doit tenir dans la fenêtre.
+                theme::status(ui, theme::MUTED, &match &self.answer {
+                    Some(_) => "Pas encore trouvable par son identifiant.".into(),
+                    None => format!("Pas encore trouvable par son identifiant : {why}. En attendant, le code d'invitation fonctionne."),
+                });
             }
             _ => {
                 theme::status(ui, theme::MUTED, "Inscription dans l'annuaire public, quelques secondes");
@@ -395,11 +399,6 @@ impl Home {
             }
         }
         self.invitation(ui);
-        if let Some(h) = &self.host {
-            if theme::button(ui, icon::COPY, "Copier le diagnostic").on_hover_text("À coller dans un message d'aide. Aucun mot de passe.").clicked() {
-                ui.ctx().copy_text(format!("Vifdesk {}, {}\n{}", crate::version(), std::env::consts::OS, h.diagnostic()));
-            }
-        }
     }
 
     /// Entrée sans passer par l'annuaire : les deux personnes se donnent un code.
@@ -428,6 +427,12 @@ impl Home {
                 self.guest.clear();
             }
         }
+        // Avant le message, qui le pousserait hors de la fenêtre au moment où il sert.
+        if let Some(h) = &self.host {
+            if theme::button(ui, icon::COPY, "Copier le diagnostic").on_hover_text("À coller dans un message d'aide. Aucun mot de passe.").clicked() {
+                ui.ctx().copy_text(format!("Vifdesk {}, {}\n{}", crate::version(), std::env::consts::OS, h.diagnostic()));
+            }
+        }
         match &self.answer {
             Some(Ok(())) => match self.host.as_ref().and_then(|h| h.entry()) {
                 Some((Entry::Entered, _)) => theme::status(ui, theme::ACCENT, "L'autre PC est entré."),
@@ -437,8 +442,8 @@ impl Home {
                 Some((Entry::Stuck, _)) => theme::status(
                     ui,
                     theme::DANGER,
-                    "L'autre PC n'arrive pas jusqu'ici. Relancez la connexion là-bas, puis saisissez ici son nouveau code. Si rien ne change : \
-                     la même version de Vifdesk sur les deux PC, ou l'un des deux relié à un téléphone.",
+                    "L'autre PC n'est pas encore là. Après une minute, relancez la connexion là-bas, puis saisissez ici son nouveau code. \
+                     Même version de Vifdesk sur les deux PC.",
                 ),
                 _ => {
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));

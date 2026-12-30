@@ -200,7 +200,7 @@ fn main() -> Result<()> {
             let (tx, rx) = channel();
             let t = Instant::now();
             let c = Config::load()?;
-            let me = Me { peers: Some(c.peers()), door: Arc::new(c.door_to(&arg(1)).into()) };
+            let me = Me { peers: Some(c.peers()), door: Arc::new(c.door_to(&arg(1)).into()), ..Default::default() };
             let door = me.door.clone();
             let s = rt.block_on(async {
                 let link = dial(&target, &relay, me, |h| println!("indication : {h:?}")).await?;

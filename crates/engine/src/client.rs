@@ -93,13 +93,15 @@ pub struct Me {
     /// Port par lequel on est déjà entré par Internet chez ce poste, ou 0 (voir [`Config::door_to`](crate::config::Config::door_to)).
     /// Mis à jour à chaque liaison.
     pub door: Arc<AtomicU16>,
+    /// Paquets reçus de l'hôte pendant une entrée par code, pour le diagnostic.
+    pub heard: Arc<AtomicU32>,
 }
 
 /// Ce qu'il faut montrer pendant la mise en relation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hint {
-    /// Code à donner à l'hôte, pour une invitation.
-    GiveCode(String),
+    /// Code à donner à l'hôte, pour une invitation, et ce que la box de ce poste fait des ports.
+    GiveCode(String, &'static str),
     /// Le poste n'est pas sur le réseau local : recherche par Internet, quelques secondes.
     Internet,
 }
@@ -107,7 +109,7 @@ pub enum Hint {
 /// Établit la liaison par le chemin le plus rapide : réseau local, direct à travers les box, relais.
 pub async fn dial(target: &Target, relay: &RelayConfig, me: Me, tell: impl Fn(Hint)) -> Result<Link> {
     if let Target::Invite(to) = target {
-        let (net, conn) = door::enter(*to, &me.door, |c| tell(Hint::GiveCode(c))).await?;
+        let (net, conn) = door::enter(*to, &me.door, &me.heard, |c, what| tell(Hint::GiveCode(c, what))).await?;
         me.door.store(net.raw.local_addr()?.port(), Ordering::Relaxed);
         return Ok(Link { addr: conn.remote_address(), conn, via: Via::Direct, _net: net });
     }

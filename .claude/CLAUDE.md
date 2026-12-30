@@ -142,10 +142,11 @@ pour mesurer ce qu'il apporte.
   abandonné a bloqué.
 - Aucune façon de frapper ne convient à toutes les box, donc ne jamais en remplacer une par une autre : la 0.19 n'envoyait plus que des
   paquets de courte portée, et bloquait chez les box qui les jettent et entre deux box voisines, où ils ne s'arrêtent pas en chemin. L'invité
-  les essaie toutes ensemble, chacune sur ses propres ports : `SIDES` (portes de côté de l'hôte, code + 1 à 9) et `BESIDE` (prises de l'invité,
+  les essaie toutes ensemble, chacune sur ses propres ports : `SIDES` (portes de côté de l'hôte, code + 1 à 11) et `BESIDE` (prises de l'invité,
   code + 1 et 2). Ces ports se devinent seulement si la box garde le nôtre (`kept`). Une box qui n'a qu'une partie des ports (adresse partagée
   entre abonnés) garde ceux de cette partie : `settle` y place la porte et l'invité. L'ordre de `SIDES` fait partie du protocole.
-- Deux opérateurs différents : le cas courant est Free (`plage`) contre un routeur de l'opérateur derrière la box (`op-…`). Le rejouer.
+- Deux opérateurs différents : le cas courant est Free (`plage`) contre un routeur de l'opérateur derrière la box (`op-…`). Le rejouer
+  avec `SAUTS=3`, 6 et 9 : la 0.19 passait à 3 sauts et bloquait à 5, dans un seul sens. D'où plusieurs portées dans `SIDES` et `fan::REACH`.
 - Un verrou pris dans `format!` ou un `match` y reste jusqu'au bout : le prendre une seconde fois fige la fenêtre (« Copier le diagnostic »,
   0.18 et 0.19). Lire d'abord, écrire le texte ensuite ; `Shared::door()` rend une copie.
 - Ne jamais essayer une seule connexion : la première passait, et les suivantes non (0.18). `deux-box.sh` rejoue les deux sens, les

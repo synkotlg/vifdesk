@@ -7,6 +7,7 @@
 # devant : la box oublie en COURT secondes (12) ce qui n'a plus de trafic. Avec « sourd- » : elle jette les paquets de courte portée.
 # « mini » : elle n'a que 64 ports, donc ne garde presque jamais le nôtre. Avec « op- » devant : ce type est celui d'un routeur de
 # l'opérateur, derrière une box simple. Free (adresse partagée) : plage ou plage+repond. SFR fibre : op-mini, op-plage ou op-4g.
+# SAUTS=5 : ce routeur est à 7 sauts au lieu de 3.
 # SUITE : ce qui se passe, dans l'ordre. « BA » : B entre chez A. « xBA » : B demande à entrer puis renonce, et son code est saisi trop
 #   tard. « oBA » : B reprend la première invitation de A. « RA » : Vifdesk est relancé chez A. « cBA » : il l'est pendant que B attend A. « ++ » : les deux sens ensemble.
 # ATTENTE : secondes avant de saisir un code (3). ESSAI : secondes laissées à une liaison (14). DUREE : d'une session, en ms (3000).
@@ -77,7 +78,7 @@ box() { # ROUTEUR POSTE NUMERO TYPE
   until grep -q ok $O/cable$3.log; do sleep .05; done
   ip -n $I addr add 198.18.$3.1/24 dev w$3; ip -n $I link set w$3 up
   ip -n $1 addr add 198.18.$3.9/24 dev wan; ip -n $1 link set wan up; ip -n $1 route add default via 198.18.$3.1
-  case $4 in op-*) dans $1 iptables -t mangle -A PREROUTING -i lan -j TTL --ttl-dec 1; set -- $1 $2 $3 ${4#op-} op;; esac
+  case $4 in op-*) dans $1 iptables -t mangle -A PREROUTING -i lan -j TTL --ttl-dec ${SAUTS:-1}; set -- $1 $2 $3 ${4#op-} op;; esac
   if [ $4 = double -o "$5" ]; then lan $1 $T$3 192.168.$3; lan $T$3 $2 10.7.0; nat $T$3 eth0 -j MASQUERADE; else lan $1 $2 192.168.$3; fi
   case $4 in sourd-*) dans $1 iptables -A FORWARD -o wan -m ttl --ttl-lt 8 -j DROP; set -- $1 $2 $3 ${4#sourd-};; esac
   case $4 in court-*) dans $1 sysctl -qw net.netfilter.nf_conntrack_udp_timeout=${COURT:-12} net.netfilter.nf_conntrack_udp_timeout_stream=${COURT:-12}; set -- $1 $2 $3 ${4#court-};; esac

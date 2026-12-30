@@ -60,7 +60,7 @@ tour de rôle, par codes ou par identifiant. Après tout changement de `door.rs`
 `simple simple`, `repond repond`, `dmz plage+repond`, `plage double`, `double double`, `4g repond` et `simple 4g`, dans les deux modes, puis
 `SUITE="xBA BA BA"` avec `court-repond court-repond`, `PAUSE=24 SUITE="BA BA"` avec `plage court-repond`, `SUITE="BA RA RB AB ++"` et
 `SUITE="BA cBA AB"` avec `repond repond`, un côté dans la version d'avant (`BINA`), `LOIN=1` avec `plage+repond plage+repond` et
-`simple plage+repond`, `ESSAI=16` avec `sourd-simple sourd-simple`, `sourd-plage sourd-plage` et `repond sourd-simple` (8 s la première fois). Deux opérateurs : `plage+repond` avec `op-mini`, `op-4g` (5 s) et `op-plage+repond`. Attendu : moins d'une seconde après le code retour
+`simple plage+repond`, `ESSAI=16` avec `sourd-simple sourd-simple`, `sourd-plage sourd-plage` et `repond sourd-simple` (8 s la première fois). Deux opérateurs : `plage+repond` avec `op-mini`, `op-4g` (7 s) et `op-plage+repond`, chacun avec `SAUTS=3`, 6 et 9 (`op-4g` ne passe pas à 9). Attendu : moins d'une seconde après le code retour
 (jusqu'à 15 s si l'hôte est en 4G), aucun code à redonner au retour sauf en 4G, 3 à 7 s par identifiant (9 s en 4G) ; `4g 4g` donne un
 message clair. Une box `simple` ou une première connexion ne prouvent rien : chacune a caché un défaut qui bloquait de vraies personnes.
 

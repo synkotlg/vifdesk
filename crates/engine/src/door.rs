@@ -54,17 +54,17 @@ pub const MAX_GUESTS: usize = 8;
 /// Invités annoncés par l'annuaire : n'importe qui peut s'y annoncer, ils ont donc peu de place et peu de temps.
 const MAX_CALLS: usize = 3;
 const CALL_FOR: Duration = Duration::from_secs(45);
-/// Recherches de port (voir `fan.rs`) accordées d'un coup, puis une de plus toutes les deux minutes : chacune envoie 2 000 petits
+/// Recherches de port (voir `fan.rs`) accordées d'un coup, puis une de plus toutes les deux minutes : chacune envoie 3 000 petits
 /// paquets à une adresse que n'importe qui a pu inscrire dans l'annuaire.
 const PROBES: f32 = 3.0;
 const PROBE_EVERY: Duration = Duration::from_secs(120);
 /// Avant de chercher de nouveau pour le même invité.
 const PROBE_AGAIN: Duration = Duration::from_secs(12);
 /// Portes de côté : la suivante de chaque port de la porte. Dans l'ordre, comment l'invité y frappe.
-const SIDES: [Knock; 9] = [
+const SIDES: [Knock; 11] = [
     Knock::Short(2),
     Knock::Short(4),
-    Knock::Short(7),
+    Knock::Short(fan::REACH[0]),
     Knock::Short(2),
     Knock::Short(4),
     // Pour les box qui jettent les paquets de courte portée. Si celle de l'hôte note les paquets inconnus, il doit parler le premier :
@@ -73,6 +73,9 @@ const SIDES: [Knock; 9] = [
     Knock::Loud(10),
     Knock::Loud(30),
     Knock::Loud(60),
+    // Le routeur d'un opérateur peut être loin de ses abonnés.
+    Knock::Short(fan::REACH[1]),
+    Knock::Short(13),
 ];
 /// Celles-ci s'ouvrent après ce délai : l'inverse arrive aussi, quand l'hôte frappe avant que l'invité ne le connaisse.
 const LATE: Duration = Duration::from_secs(8);
@@ -81,7 +84,7 @@ const LATER: std::ops::Range<usize> = 3..5;
 #[derive(Clone, Copy)]
 enum Knock {
     /// Paquets arrêtés après ce nombre de machines. Deux suffisent pour sortir de sa box, plus s'il y a un second routeur ou celui
-    /// d'un opérateur.
+    /// d'un opérateur. Trop court, il ne sort pas ; trop long, il arrive jusqu'à la box d'en face : d'où plusieurs portées.
     Short(u32),
     /// Paquets ordinaires, à partir de cette seconde.
     Loud(u64),
@@ -493,9 +496,9 @@ impl Door {
             }));
         } else if let Ok(raw) = self.net().raw.try_clone() {
             let others = self.others.lock().unwrap();
-            let side = others.iter().find(|o| o.side == Some(fan::SIDE as usize - 1)).and_then(|o| o.net.raw.try_clone().ok());
+            let sides = fan::SIDE.map(|n| others.iter().find(|o| o.side == Some(n as usize - 1)).and_then(|o| o.net.raw.try_clone().ok()));
             p.task = Some(tokio::spawn(async move {
-                let from: Vec<_> = [Some(&raw), side.as_ref()].into_iter().flatten().collect();
+                let from: Vec<_> = std::iter::once(&raw).chain(sides.iter().flatten()).collect();
                 fan::knock(&from, *at.ip(), fan::BRISK).await
             }));
         }
@@ -715,11 +718,10 @@ pub async fn reach(
     ensure!(!here || !there, BOTH);
     // Écouter avant d'écrire : la réponse peut suivre aussitôt.
     let (knocks, mut called) = (net.knocks.subscribe(), net.knocks.subscribe());
-    // Ce poste a aussi une porte de côté, pour frapper chez un hôte dont le port change.
-    let side = match net.raw.local_addr()?.port().checked_add(fan::SIDE) {
-        Some(p) if there => quic::bind(p, None).ok().map(Arc::new),
-        _ => None,
-    };
+    // Ce poste a aussi des portes de côté, pour frapper chez un hôte dont le port change.
+    let first = net.raw.local_addr()?.port();
+    let sides = fan::SIDE.into_iter().filter(|_| there).filter_map(|n| quic::bind(first.checked_add(n)?, None).ok().map(Arc::new));
+    let sides: Vec<_> = sides.collect();
     let knock = proto::punch(&Default::default());
     let whisper = || {
         // Sans portes de côté pour porter plus loin que la nôtre, la principale doit suffire. C'est le cas des hôtes d'avant la version
@@ -742,7 +744,7 @@ pub async fn reach(
     }
     let prepare = async {
         if there {
-            let from: Vec<_> = [Some(&net), side.as_ref()].into_iter().flatten().map(|n| &n.raw).collect();
+            let from: Vec<_> = std::iter::once(&net).chain(&sides).map(|n| &n.raw).collect();
             // Vite d'abord, puis plus doucement : avec des codes, l'hôte n'ouvre son éventail qu'une fois le nôtre saisi.
             fan::knock(&from, *to.ip(), fan::BRISK).await;
             loop {
@@ -772,9 +774,13 @@ pub async fn reach(
         }
     }
     let beside = async {
-        match &side {
-            Some(s) => answer(s.clone(), s.knocks.subscribe(), to).await,
-            None => std::future::pending().await,
+        match &sides[..] {
+            [a, b] => tokio::select! {
+                r = answer(a.clone(), a.knocks.subscribe(), to) => r,
+                r = answer(b.clone(), b.knocks.subscribe(), to) => r,
+            },
+            [a] => answer(a.clone(), a.knocks.subscribe(), to).await,
+            _ => std::future::pending().await,
         }
     };
     let straight = async {

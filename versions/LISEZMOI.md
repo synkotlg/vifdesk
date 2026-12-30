@@ -26,6 +26,7 @@ Les deux PC doivent avoir des versions du même groupe, sinon ils refusent de se
 | [0.17](0.17) | 29/12/2026 | F | Mises à jour automatiques, accès par Internet sans rien régler sur la box, un des deux PC peut être en 4G (0.17 sur les deux) | `9e6cb07` |
 | [0.18](0.18) | 29/12/2026 | F | Connexion par Internet à travers plus de box (0.18 sur les deux), menu d'installation, nouvelle barre de fenêtre, copier-coller plus sûr | `19a3d71` |
 | [0.19](0.19) | 29/12/2026 | F | Connexions suivantes par Internet : plus de blocage après un essai abandonné ou en changeant de sens (0.19 sur les deux) | `069f83f` |
+| [0.20](0.20) | 30/12/2026 | F | Connexion par Internet entre opérateurs différents : plusieurs chemins à la fois, dont l'IPv6, retour immédiat chez un poste connu, « Copier le diagnostic » ne fige plus la fenêtre (0.20 sur les deux) | `8064d04` |
 
 Tous ces programmes ont été compilés et essayés par la vérification automatique sous Windows. Empreintes SHA-256 :
 
@@ -48,3 +49,4 @@ Tous ces programmes ont été compilés et essayés par la vérification automat
     0.17  3cc42c2f97ff4e187c1072fc9a45594ab2397174b861674f622f177791219d80
     0.18  9ba5360406dc971d3f1ad4ed0383e2ac5c3825bf724a377512dea2ceb4acf730
     0.19  2c3f74fb82c7d43af416bbf25c716d2633b696ac0dc7b4ea38ad682a4ab6354d
+    0.20  b178e73bee29c8496fded019b06f67d5625f54f4501c5f271e643f5145e0cc1b

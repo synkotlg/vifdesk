@@ -403,6 +403,9 @@ async fn accept_loop(net: Arc<Bound>, shared: Arc<Shared>, door: Option<Arc<Door
             shared.pending.fetch_sub(1, Ordering::Relaxed);
             match login {
                 Ok(Ok(Some((conn, guest, tx, rx)))) => {
+                    if let (Some(d), Some(at)) = (&door, door::six(&conn.remote_address())) {
+                        d.entered_six(at);
+                    }
                     if let (Some(d), Some(at)) = (door, door::guest_of(&conn)) {
                         if d.entered(at) {
                             let mut g = shared.guests.lock().unwrap();

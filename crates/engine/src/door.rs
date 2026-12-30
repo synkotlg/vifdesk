@@ -28,7 +28,7 @@ use crate::{fan, listen, six, stun};
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
@@ -254,6 +254,8 @@ pub struct Door {
     entries: mpsc::UnboundedSender<Arc<Bound>>,
     /// Second chemin, en IPv6 : adresse et prise.
     six: Mutex<Option<(SocketAddrV6, Arc<Bound>)>>,
+    /// Postes déjà entrés par ce chemin : la box leur reste ouverte.
+    friends: Mutex<Vec<SocketAddrV6>>,
     /// Invités à qui écrire par ce chemin.
     greeted: Mutex<Vec<(SocketAddrV6, tokio::task::JoinHandle<()>)>>,
     /// Dernier code saisi sur ce poste : adresse, heure, et où en est l'invité.
@@ -297,6 +299,7 @@ impl Door {
             others: Mutex::default(),
             entries,
             six: Mutex::default(),
+            friends: Mutex::default(),
             greeted: Mutex::default(),
             asked: Mutex::default(),
             heard: AtomicU32::new(0),
@@ -340,6 +343,14 @@ impl Door {
             log::info!("accès possible en IPv6 aussi");
             let _ = self.entries.send(net.clone());
         }
+    }
+
+    /// Un poste est entré en IPv6 : il pourra revenir sans passer par l'annuaire.
+    pub fn entered_six(&self, at: SocketAddrV6) {
+        let mut f = self.friends.lock().unwrap();
+        f.retain(|a| a.ip() != at.ip());
+        f.insert(0, at);
+        f.truncate(MAX_GUESTS);
     }
 
     /// Écrit en IPv6 à un poste qui s'est annoncé dans l'annuaire, comme [`call`](Self::call).
@@ -611,6 +622,11 @@ impl Door {
                 } else {
                     // Seulement garder notre box ouverte : la sienne ne nous attend peut-être plus.
                     net.whisper(*at, FAR);
+                }
+            }
+            if let Some((_, net)) = &*self.six.lock().unwrap() {
+                for at in self.friends.lock().unwrap().iter() {
+                    let _ = net.raw.send_to(&knock, at);
                 }
             }
             for e in self.others.lock().unwrap().iter_mut().map(|o| &mut o.ears).chain([&mut ears]) {
@@ -909,11 +925,11 @@ pub fn usual(port: u16) -> Option<Arc<Bound>> {
 /// à lui donner, s'il faut le lui donner, et ce que la box d'ici fait des ports. `heard` compte les paquets venus de l'hôte.
 pub async fn enter(
     to: SocketAddrV4,
-    port: &AtomicU16,
+    port: u16,
     heard: &Arc<AtomicU32>,
     tell: impl Fn(String, &'static str),
 ) -> Result<(Arc<Bound>, Connection)> {
-    let mut back = usual(port.load(Ordering::Relaxed));
+    let mut back = usual(port);
     let net = match back.take_if(|_| stun::shifting(to)) {
         Some(net) => net,
         None => Arc::new(fresh()?),

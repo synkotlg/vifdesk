@@ -151,6 +151,9 @@ pour mesurer ce qu'il apporte.
 - IPv6 : son adresse suit les deux adresses IPv4 dans la fiche de l'annuaire, où les versions d'avant la 0.20 ne la lisent pas. Prise
   ouverte à cette seule adresse, relue régulièrement car Windows en change. Essais de mot de passe comptés par bloc `/48` (`Throttle`),
   un abonné ayant des milliards d'adresses. Le conteneur est sans IPv6 : `ipv6.sh` rejoue `deux-box.sh` dans une machine virtuelle.
+- Retour chez un poste connu : `directory::again` reprend le chemin noté dans les récents (`Way`), sans annuaire ni code, pendant que la
+  recherche ordinaire continue. L'hôte garde ce chemin ouvert (`Door::entered`, `entered_six`). Un chemin périmé ne doit jamais faire
+  échouer ni attendre la recherche. Mesurer par `deux-box.sh id` avec `SUITE="BA BA AB AB"` : le second essai de chaque sens est un retour.
 - Un verrou pris dans `format!` ou un `match` y reste jusqu'au bout : le prendre une seconde fois fige la fenêtre (« Copier le diagnostic »,
   0.18 et 0.19). Lire d'abord, écrire le texte ensuite ; `Shared::door()` rend une copie.
 - Ne jamais essayer une seule connexion : la première passait, et les suivantes non (0.18). `deux-box.sh` rejoue les deux sens, les

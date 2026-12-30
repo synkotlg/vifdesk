@@ -200,8 +200,8 @@ fn main() -> Result<()> {
             let (tx, rx) = channel();
             let t = Instant::now();
             let c = Config::load()?;
-            let me = Me { peers: Some(c.peers()), door: Arc::new(c.door_to(&arg(1)).into()), ..Default::default() };
-            let door = me.door.clone();
+            let me = Me { peers: Some(c.peers()), way: Arc::new(c.way_to(&arg(1)).into()), ..Default::default() };
+            let way = me.way.clone();
             let s = rt.block_on(async {
                 let link = dial(&target, &relay, me, |h| println!("indication : {h:?}")).await?;
                 println!("liaison {:?} vers {} en {:?}", link.via, link.addr, t.elapsed());
@@ -213,7 +213,7 @@ fn main() -> Result<()> {
             // Comme l'application : la prochaine fois, le même port évite de redonner un code.
             let _ = Config::update(|c| {
                 c.remember(&arg(1), &s.host_name, None);
-                c.remember_door(&arg(1), door.load(std::sync::atomic::Ordering::Relaxed));
+                c.remember_way(&arg(1), *way.lock().unwrap());
             });
             let s = Arc::new(s);
             if purpose != Purpose::Files {

@@ -54,9 +54,13 @@ pub async fn reach(net: Arc<Bound>, to: SocketAddrV6) -> Result<(Arc<Bound>, Con
     let to = SocketAddr::V6(to);
     let mut knocks = net.knocks.subscribe();
     loop {
+        let quick = async {
+            heard(&mut knocks, to).await;
+            dial(&net, to).await
+        };
         let found = tokio::select! {
             c = dial(&net, to) => c?,
-            () = heard(&mut knocks, to) => dial(&net, to).await?,
+            c = quick => c?,
         };
         if let Some(c) = found {
             return Ok((net, c));
@@ -96,12 +100,20 @@ mod tests {
         };
         let (guest, net) = open(Ipv6Addr::LOCALHOST, 0, None).unwrap();
         let knocks = tokio::spawn(knock(server.clone(), guest, Duration::from_secs(5)));
-        let accept = async { server.endpoint.accept().await.unwrap().await.unwrap() };
-        let link = async { tokio::join!(reach(net, host), accept) };
-        let (reached, accepted) = tokio::time::timeout(Duration::from_secs(5), link).await.unwrap();
-        assert_eq!(reached.unwrap().1.remote_address(), SocketAddr::V6(host));
-        assert_eq!(accepted.remote_address(), SocketAddr::V6(guest));
+        // Deux essais peuvent se croiser : l'hôte les accepte tous, l'invité garde le premier qui aboutit.
+        let accept = tokio::spawn(async move {
+            let mut all = Vec::new();
+            while let Some(c) = server.endpoint.accept().await {
+                assert_eq!(c.remote_address(), SocketAddr::V6(guest));
+                all.extend(c.await);
+            }
+        });
+        let (_net, conn) = tokio::time::timeout(Duration::from_secs(5), reach(net, host)).await.unwrap().unwrap();
+        assert_eq!(conn.remote_address(), SocketAddr::V6(host));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(conn.close_reason().is_none());
         knocks.abort();
+        accept.abort();
         // Port pris : un autre sert.
         assert_ne!(open(Ipv6Addr::LOCALHOST, host.port(), None).unwrap().0.port(), host.port());
     }

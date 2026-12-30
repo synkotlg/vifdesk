@@ -3,12 +3,13 @@
 use crate::clip::{Clip, Copies, Copy, Item};
 use crate::files::{self, Progress, Summary};
 use crate::sound::Ear;
+use crate::directory::{Ports, Way};
 use crate::{clip, directory, discovery, door, rendezvous};
 use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -90,9 +91,9 @@ pub struct RelayConfig {
 pub struct Me {
     /// Où retenir des machines de l'annuaire public.
     pub peers: Option<PathBuf>,
-    /// Port par lequel on est déjà entré par Internet chez ce poste, ou 0 (voir [`Config::door_to`](crate::config::Config::door_to)).
-    /// Mis à jour à chaque liaison.
-    pub door: Arc<AtomicU16>,
+    /// Par où on est déjà entré par Internet chez ce poste (voir [`Config::way_to`](crate::config::Config::way_to)). Mis à jour à
+    /// chaque liaison.
+    pub way: Arc<Mutex<Way>>,
     /// Paquets reçus de l'hôte pendant une entrée par code, pour le diagnostic.
     pub heard: Arc<AtomicU32>,
 }
@@ -109,8 +110,9 @@ pub enum Hint {
 /// Établit la liaison par le chemin le plus rapide : réseau local, direct à travers les box, relais.
 pub async fn dial(target: &Target, relay: &RelayConfig, me: Me, tell: impl Fn(Hint)) -> Result<Link> {
     if let Target::Invite(to) = target {
-        let (net, conn) = door::enter(*to, &me.door, &me.heard, |c, what| tell(Hint::GiveCode(c, what))).await?;
-        me.door.store(net.raw.local_addr()?.port(), Ordering::Relaxed);
+        let port = me.way.lock().unwrap().port;
+        let (net, conn) = door::enter(*to, port, &me.heard, |c, what| tell(Hint::GiveCode(c, what))).await?;
+        me.way.lock().unwrap().port = net.raw.local_addr()?.port();
         return Ok(Link { addr: conn.remote_address(), conn, via: Via::Direct, _net: net });
     }
     let net = Arc::new(quic::bind(0, None)?);
@@ -124,22 +126,44 @@ pub async fn dial(target: &Target, relay: &RelayConfig, me: Me, tell: impl Fn(Hi
             ))?;
             (c?, Via::Direct)
         }
-        Target::Id(id) => match by_id(&net, *id, relay).await {
-            Err(e) if relay.host.is_empty() && e.is::<NotOnLan>() => {
-                tell(Hint::Internet);
-                let (net, conn) = directory::enter(*id, me.peers, &me.door).await?;
-                // En IPv6, aucun port à retenir : celui de l'autre chemin reste bon.
-                if let std::net::SocketAddr::V4(at) = net.raw.local_addr()? {
-                    me.door.store(at.port(), Ordering::Relaxed);
+        Target::Id(id) if relay.host.is_empty() => {
+            let way = *me.way.lock().unwrap();
+            let ports = Ports::open(&way);
+            // La recherche locale dure une seconde, mais un poste du même réseau répond presque toujours aussitôt.
+            let far = async {
+                let lan = async { by_id(&net, *id, relay).await.map(|(conn, _)| (net.clone(), conn, way)) };
+                let far = async {
+                    tokio::time::sleep(LAN_ALONE).await;
+                    tell(Hint::Internet);
+                    directory::enter(*id, me.peers, &ports, way).await
+                };
+                tokio::pin!(lan, far);
+                tokio::select! {
+                    r = &mut lan => match r {
+                        Err(e) if e.is::<NotOnLan>() => far.await,
+                        r => r,
+                    },
+                    r = &mut far => match r {
+                        Err(e) => lan.await.map_err(|_| e),
+                        r => r,
+                    },
                 }
-                return Ok(Link { addr: conn.remote_address(), conn, via: Via::Direct, _net: net });
-            }
-            r => r?,
-        },
+            };
+            let (net, conn, way) = tokio::select! {
+                r = far => r?,
+                r = directory::again(&ports, way) => r,
+            };
+            *me.way.lock().unwrap() = way;
+            return Ok(Link { addr: conn.remote_address(), conn, via: Via::Direct, _net: net });
+        }
+        Target::Id(id) => by_id(&net, *id, relay).await?,
         Target::Invite(_) => unreachable!("traité plus haut"),
     };
     Ok(Link { addr: conn.remote_address(), conn, via, _net: net })
 }
+
+/// Avance de la recherche sur le réseau local.
+const LAN_ALONE: Duration = Duration::from_millis(300);
 
 #[derive(Debug)]
 struct NotOnLan;

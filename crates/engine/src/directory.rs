@@ -19,7 +19,6 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 #[cfg(not(test))]
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::UdpSocket;
@@ -774,29 +773,83 @@ async fn look(key: &Key, to: DeskId, memo: Option<&Path>, found: &watch::Sender<
     Ok(())
 }
 
-/// Entre chez l'hôte qui porte cet identifiant. `port` : celui par lequel ce poste y est déjà entré, ou 0.
-pub async fn enter(to: DeskId, memo: Option<PathBuf>, port: &AtomicU16) -> Result<(Arc<Bound>, Connection)> {
+/// Par où ce poste est entré chez un hôte la dernière fois, pour y revenir sans redonner de code ni relire l'annuaire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Way {
+    /// Port d'ici, ou 0.
+    pub port: u16,
+    /// Adresse de l'hôte.
+    #[serde(default)]
+    pub four: Option<SocketAddrV4>,
+    /// Port d'ici et adresse de l'hôte, en IPv6.
+    #[serde(default)]
+    pub six: Option<(u16, SocketAddrV6)>,
+}
+
+/// Prises de l'invité.
+pub struct Ports {
+    back: Option<Arc<Bound>>,
+    six: Option<(SocketAddrV6, Arc<Bound>)>,
+}
+
+impl Ports {
+    pub fn open(way: &Way) -> Self {
+        let port = way.six.map_or_else(|| rand::random_range(35000..41000), |s| s.0);
+        Self { back: door::usual(way.port), six: six::address().and_then(|ip| six::open(ip, port, None)) }
+    }
+}
+
+/// Le réseau local répond avant : il doit gagner.
+const HEAD_START: Duration = Duration::from_millis(150);
+/// Un hôte toujours là répond aussitôt ; sinon, son adresse a changé et l'annuaire dira laquelle.
+const RECALL: Duration = Duration::from_secs(6);
+
+/// Revient chez un hôte par le chemin de la dernière fois, qu'il garde ouvert. Ne rend jamais la main s'il n'y mène plus.
+pub async fn again(ports: &Ports, way: Way) -> (Arc<Bound>, Connection, Way) {
+    let mut tries = JoinSet::new();
+    let first = async {
+        tokio::time::sleep(HEAD_START).await;
+        if let (Some(net), Some(at)) = (&ports.back, way.four) {
+            tries.spawn(door::reach(net.clone(), None, at, Manner::Back, Instant::now()));
+        }
+        if let (Some((_, net)), Some((_, at))) = (&ports.six, way.six) {
+            tries.spawn(six::reach(net.clone(), at));
+        }
+        while let Some(r) = tries.join_next().await {
+            if let Ok(Ok(r)) = r {
+                return Some(r);
+            }
+        }
+        None
+    };
+    match tokio::time::timeout(RECALL, first).await {
+        Ok(Some((net, conn))) => (net, conn, way),
+        _ => std::future::pending().await,
+    }
+}
+
+/// Entre chez l'hôte qui porte cet identifiant.
+pub async fn enter(to: DeskId, memo: Option<PathBuf>, ports: &Ports, way: Way) -> Result<(Arc<Bound>, Connection, Way)> {
     let key = Key::new(to).await?;
-    let back = door::usual(port.load(Ordering::Relaxed));
+    let Ports { back, six } = ports;
     let mut net = Arc::new(door::fresh()?);
     let mine = door::place(net.clone()).await.map(|(n, at)| {
         net = n;
         at
     });
-    let six = six::address().and_then(|ip| six::open(ip, rand::random_range(35000..41000), None));
     let card: Vec<SocketAddr> = mine.iter().map(|a| (*a).into()).chain(six.iter().map(|s| s.0.into())).collect();
     let (found, mut hosts) = watch::channel(Vec::<SocketAddr>::new());
     let look = look(&key, to, memo.as_deref(), &found);
     let call = async {
         if !card.is_empty() {
             let mut dir = Net::open(memo.as_deref()).await?;
-            loop {
+            for rest in [2].into_iter().chain(std::iter::repeat(8)) {
                 if let Err(e) = dir.publish(&key, Topic::Guest, &card).await {
                     log::info!("annuaire : {e:#}");
                 }
-                // Un autre chemin à chaque fois : l'hôte guette peut-être d'autres machines.
+                // Un autre chemin à chaque fois : l'hôte guette peut-être d'autres machines. S'il a entendu, tout est fini en deux secondes.
                 dir = Net::open(None).await?;
-                tokio::time::sleep(Duration::from_secs(8)).await;
+                tokio::time::sleep(Duration::from_secs(rest)).await;
             }
         }
         std::future::pending::<Result<()>>().await
@@ -856,11 +909,18 @@ pub async fn enter(to: DeskId, memo: Option<PathBuf>, port: &AtomicU16) -> Resul
         };
         bail!("poste {to} trouvé, mais impossible à joindre : {}", why.trim_end_matches('.'))
     };
-    tokio::select! {
-        c = knock => c,
-        r = look => Err(r.err().context("recherche interrompue")?),
-        r = call => Err(r.err().context("appel interrompu")?),
-    }
+    let (net, conn) = tokio::select! {
+        c = knock => c?,
+        r = look => Err(r.err().context("recherche interrompue")?)?,
+        r = call => Err(r.err().context("appel interrompu")?)?,
+    };
+    let way = match (net.raw.local_addr()?, conn.remote_address()) {
+        // L'adresse de sa porte, même s'il a répondu par une autre : c'est elle qu'il nous garde ouverte.
+        (SocketAddr::V4(at), _) => Way { port: at.port(), four: hosts.borrow().iter().find_map(door::four), ..way },
+        (SocketAddr::V6(at), SocketAddr::V6(host)) => Way { six: Some((at.port(), host)), ..way },
+        _ => way,
+    };
+    Ok((net, conn, way))
 }
 
 #[cfg(test)]

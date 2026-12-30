@@ -112,6 +112,8 @@ anciennes que la 0.17 se remplacent une dernière fois à la main.
 Rien à régler : l'identifiant à 9 chiffres et le mot de passe suffisent, comme sur un réseau local. Aucun serveur à louer, aucun
 compte, rien à changer sur la box. L'accueil du poste à contrôler affiche « Prêt pour Internet » quand il est joignable. La
 connexion prend quelques secondes (6,1 s puis 3,1 s entre deux machines de GitHub, à travers le vrai annuaire).
+Les suivantes reprennent le même chemin sans repasser par l'annuaire : 0,4 s au lieu de 4 à 5 sur un Internet simulé, tant que les deux
+box gardent leur adresse. Cela ne vaut pas quand l'un des deux est en 4G.
 
 « Accès par Internet » est activé sur une nouvelle installation. Le bouton de l'accueil, ou `vifdesk internet off`, le coupe : le
 poste ne répond alors plus que sur son réseau local, et ne s'inscrit nulle part. Une installation plus ancienne garde son réglage.

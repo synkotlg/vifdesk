@@ -204,8 +204,11 @@ Mesures, hôte et client sur la même machine virtuelle Linux (4 coeurs à 2,1 G
 | Écran immobile, session ouverte | aucun envoi | 0,1 % |
 | Frappe au clavier jusqu'à l'image décodée | 2 ms (médiane) | |
 | Terminal qui défile en continu | 55 images/s, 1,1 Mb/s | 20 à 26 % |
-| Vidéo 1700x900 à 60 images/s | 59 images/s, 12 Mb/s | 122 % |
+| Vidéo 1700x900 à 60 images/s | 60 images/s, 12 Mb/s | 100 % (115 % avec la 0.20) |
 | Même frappe, réseau simulé à 40 ms aller-retour | 43 ms | |
+
+Celui qui regarde cette vidéo y passe 41 % d'un coeur, contre 47 % avec la 0.20 (moyennes de six essais alternés, sur un
+processeur avec AVX2).
 
 À travers une liaison simulée, images différentes reçues par seconde pour une source à 60 images/s, et âge
 médian de l'image à l'arrivée. Trois contenus : vidéo, page qui défile, fenêtre déplacée.

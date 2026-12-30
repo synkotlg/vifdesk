@@ -314,24 +314,80 @@ pub fn decode_all(jobs: Vec<Job>, stride: usize) -> Result<()> {
             grow((y, sy), (u, su), (v, sv), r, j.rows, stride);
             return Ok(());
         }
-        let mut chroma = vec![[0i32; 3]; r.w];
+        let (mut us, mut vs) = (vec![0; r.w], vec![0; r.w]);
         for (i, rows) in j.rows.chunks_mut(stride * 2).enumerate() {
-            for ((c, u), v) in chroma.chunks_exact_mut(2).zip(&u[i * su..][..r.w / 2]).zip(&v[i * sv..][..r.w / 2]) {
-                let (u, v) = (*u as i32 - 128, *v as i32 - 128);
-                c.fill([(454 * u) >> 8, (88 * u + 183 * v) >> 8, (359 * v) >> 8]);
-            }
+            double(&u[i * su..][..r.w / 2], &mut us);
+            double(&v[i * sv..][..r.w / 2], &mut vs);
             for (k, row) in rows.chunks_exact_mut(stride).enumerate() {
-                let y = &y[(i * 2 + k) * sy..][..r.w];
-                let dst = &mut row[r.x * 4..][..r.w * 4];
-                for ((d, y), c) in dst.as_chunks_mut::<4>().0.iter_mut().zip(y).zip(&chroma) {
-                    let y = *y as i32;
-                    let (b, g, r) = ((y + c[0]).clamp(0, 255), (y - c[1]).clamp(0, 255), (y + c[2]).clamp(0, 255));
-                    *d = (b | g << 8 | r << 16 | 0xFF << 24).to_le_bytes();
-                }
+                paint(&y[(i * 2 + k) * sy..][..r.w], &us, &vs, &mut row[r.x * 4..][..r.w * 4]);
             }
         }
         Ok(())
     })
+}
+
+/// Compile une boucle sur les pixels en deux versions : celle du processeur minimal, et celle d'AVX2, prise quand il existe.
+macro_rules! two_speeds {
+    ($(#[$doc:meta])* fn $name:ident($($arg:ident: $t:ty),*) $body:block) => {
+        $(#[$doc])*
+        fn $name($($arg: $t),*) {
+            #[inline(always)]
+            fn plain($($arg: $t),*) $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                fn wide($($arg: $t),*) {
+                    plain($($arg),*)
+                }
+                if is_x86_feature_detected!("avx2") {
+                    // Sans danger : le processeur vient de dire qu'il connaît AVX2.
+                    return unsafe { wide($($arg),*) };
+                }
+            }
+            plain($($arg),*)
+        }
+    };
+}
+
+/// Un point (bleu et vert, rouge et opacité). Écrit pour tenir sur 16 bits : 454 = 256 + 198, 359 = 256 + 103, 183 = 256 - 73.
+#[inline(always)]
+fn pixel(y: u8, u: u8, v: u8) -> (u16, u16) {
+    let (y, u, v) = (y as i16, u as i16 - 128, v as i16 - 128);
+    let b = (y + u + ((198 * u) >> 8)).clamp(0, 255) as u16;
+    let g = (y - v - ((88 * u - 73 * v) >> 8)).clamp(0, 255) as u16;
+    let r = (y + v + ((103 * v) >> 8)).clamp(0, 255) as u16;
+    (b | g << 8, r | 0xFF00)
+}
+
+two_speeds! {
+    /// Une ligne de l'écran, depuis sa luminance et ses couleurs, une valeur par point.
+    fn paint(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
+        const N: usize = 16;
+        let whole = |(a, b): (u16, u16)| (a as u32 | (b as u32) << 16).to_le_bytes();
+        let ((ys, y), (us, u), (vs, v)) = (y.as_chunks::<N>(), u.as_chunks::<N>(), v.as_chunks::<N>());
+        let (blocks, rest) = out.as_chunks_mut::<{ N * 4 }>();
+        for (((d, y), u), v) in blocks.iter_mut().zip(ys).zip(us).zip(vs) {
+            // Calculer le bloc avant de l'écrire : le compilateur ne traite plusieurs points à la fois qu'ainsi.
+            let (mut lo, mut hi) = ([0; N], [0; N]);
+            for i in 0..N {
+                (lo[i], hi[i]) = pixel(y[i], u[i], v[i]);
+            }
+            for (i, d) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *d = whole((lo[i], hi[i]));
+            }
+        }
+        for (((d, y), u), v) in rest.as_chunks_mut::<4>().0.iter_mut().zip(y).zip(u).zip(v) {
+            *d = whole(pixel(*y, *u, *v));
+        }
+    }
+}
+
+/// Répète chaque valeur deux fois.
+fn double(src: &[u8], out: &mut [u8]) {
+    for (o, s) in out.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+        // En un seul nombre : octet par octet, le compilateur ne traite pas plusieurs valeurs à la fois.
+        *o = (*s as u16 * 0x0101).to_ne_bytes();
+    }
 }
 
 /// Moyenne arrondie de deux lignes d'octets.
@@ -370,14 +426,7 @@ fn grow(y: Plane, u: Plane, v: Plane, r: Rect, rows: &mut [u8], stride: usize) {
             widen(&c, &mut vs);
         }
         for (row, y) in pair.chunks_exact_mut(stride).zip([&y0, &mid]) {
-            let dst = row[r.x * 4..][..r.w * 4].as_chunks_mut::<4>().0;
-            for (((d, y), u), v) in dst.iter_mut().zip(y.iter()).zip(&us).zip(&vs) {
-                let (y, u, v) = (*y as i32, *u as i32 - 128, *v as i32 - 128);
-                let b = (y + ((454 * u) >> 8)).clamp(0, 255);
-                let g = (y - ((88 * u + 183 * v) >> 8)).clamp(0, 255);
-                let r = (y + ((359 * v) >> 8)).clamp(0, 255);
-                *d = (b | g << 8 | r << 16 | 0xFF << 24).to_le_bytes();
-            }
+            paint(&y[..r.w], &us[..r.w], &vs[..r.w], &mut row[r.x * 4..][..r.w * 4]);
         }
     }
 }
@@ -422,9 +471,20 @@ fn to_i420(img: &[u8], stride: usize, r: Rect, out: &mut I420) {
         let (y0, y1) = y.split_at_mut(w);
         luma(a, y0);
         luma(b, y1);
+        chroma(a, b, u, v);
+    }
+}
+
+two_speeds! {
+    /// Couleurs de deux lignes de pixels : une valeur pour quatre points.
+    fn chroma(a: &[u8], b: &[u8], u: &mut [u8], v: &mut [u8]) {
         for (((u, v), a), b) in u.iter_mut().zip(v).zip(a.as_chunks::<8>().0).zip(b.as_chunks::<8>().0) {
-            let s = |c: usize| a[c] as i32 + a[c + 4] as i32 + b[c] as i32 + b[c + 4] as i32;
-            let (bl, gr, re) = (s(0), s(1), s(2));
+            // Deux octets sur quatre à la fois : bleu et rouge, puis vert.
+            const M: u64 = 0x00FF_00FF_00FF_00FF;
+            let (a, b) = (u64::from_le_bytes(*a), u64::from_le_bytes(*b));
+            let sum = |v: u64| (v as u32).wrapping_add((v >> 32) as u32);
+            let (br, g) = (sum((a & M) + (b & M)), sum((a >> 8 & M) + (b >> 8 & M)));
+            let (bl, re, gr) = ((br & 0xFFFF) as i32, (br >> 16) as i32, (g & 0xFFFF) as i32);
             *u = (((128 * bl - 85 * gr - 43 * re) >> 10) + 128) as u8;
             *v = (((128 * re - 107 * gr - 21 * bl) >> 10) + 128) as u8;
         }
@@ -434,6 +494,32 @@ fn to_i420(img: &[u8], stride: usize, r: Rect, out: &mut I420) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Les formules sur 16 bits et la version AVX2 rendent exactement les formules d'origine, pour toute largeur.
+    #[test]
+    fn couleurs_au_point_pres() {
+        let all: Vec<[u8; 3]> = (0..1 << 18).map(|i: u32| [(i % 64 * 255 / 63) as u8, (i / 64 % 64 * 255 / 63) as u8, (i / 4096 * 255 / 63) as u8]).collect();
+        let plane = |c: usize| all.iter().map(|p| p[c]).collect::<Vec<u8>>();
+        let (y, u, v) = (plane(0), plane(1), plane(2));
+        for n in [all.len(), 50, 18, 2] {
+            let mut out = vec![0; n * 4];
+            paint(&y[..n], &u[..n], &v[..n], &mut out);
+            for (p, out) in all.iter().zip(out.chunks_exact(4)) {
+                let (y, u, v) = (p[0] as i32, p[1] as i32 - 128, p[2] as i32 - 128);
+                let want = [y + ((454 * u) >> 8), y - ((88 * u + 183 * v) >> 8), y + ((359 * v) >> 8), 255];
+                assert_eq!(out, want.map(|c| c.clamp(0, 255) as u8), "{p:?}");
+            }
+        }
+        let img: Vec<u8> = (0..2 * 98 * 4).map(|i: usize| (i * i % 253) as u8).collect();
+        let (a, b) = img.split_at(98 * 4);
+        let (mut us, mut vs) = ([0; 49], [0; 49]);
+        chroma(a, b, &mut us, &mut vs);
+        for i in 0..49 {
+            let s = |c: usize| [a, b].iter().map(|l| l[i * 8 + c] as i32 + l[i * 8 + c + 4] as i32).sum::<i32>();
+            let want = [128 * s(0) - 85 * s(1) - 43 * s(2), 128 * s(2) - 107 * s(1) - 21 * s(0)].map(|c| ((c >> 10) + 128) as u8);
+            assert_eq!([us[i], vs[i]], want);
+        }
+    }
 
     #[test]
     fn demi_definition_a_toutes_les_tailles() {

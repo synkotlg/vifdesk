@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/platform", "crates/engine", "crates/relay", "crates/app"]
 
 [workspace.package]
-version = "0.20.0"
+version = "0.21.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.95"
@@ -28,8 +28,9 @@ rand = "0.9"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 4
+# Environ 12 % de moins sur le poids du programme, pour une compilation plus longue d'une minute.
+lto = "fat"
+codegen-units = 1
 panic = "unwind"
 strip = true
 

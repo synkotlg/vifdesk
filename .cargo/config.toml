@@ -11,4 +11,9 @@ rustflags = ["-C", "target-feature=+crt-static"]
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "link-args=-Wl,-Bstatic,--start-group -lstdc++ -lgcc_eh -lgcc -lmingw32 -lmingwex -lmsvcrt -lkernel32 -Wl,--end-group,-Bdynamic"]
 [env]
+# OpenH264 (vidéo) : ses routines AVX2, que son paquet Rust ne demande pas. La bibliothèque ne s'en sert que si le processeur les connaît.
+NASMENV = "-DHAVE_AVX2"
+CXXFLAGS_x86_64_unknown_linux_gnu = "-DHAVE_AVX2"
+CXXFLAGS_x86_64_pc_windows_msvc = "-DHAVE_AVX2"
+CXXFLAGS_x86_64_pc_windows_gnu = "-DHAVE_AVX2"
 CXXSTDLIB_x86_64_pc_windows_gnu = ""

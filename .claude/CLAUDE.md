@@ -71,6 +71,9 @@ pour mesurer ce qu'il apporte.
 
 - Boucles sur les pixels : lire avec `as_chunks` ou des tableaux de taille fixe. `chunks_exact` puis
   `from_le_bytes([c[0], c[1], ...])` est jusqu'à dix fois plus lent. Toujours vérifier avec `banc`.
+  Une boucle qui y gagne se compile en deux versions, dont une pour AVX2 : macro `two_speeds` de `codec/h264.rs`.
+- OpenH264 : ses routines AVX2 sont demandées par `.cargo/config.toml` (`NASMENV`, `CXXFLAGS_…`), car son paquet Rust ne le fait pas.
+  Vérifier après une mise à jour : `nm target/release/examples/banc | grep -c _avx2` ne doit pas être nul.
 - Le nombre de fils d'OpenH264 est sans effet : la vidéo est découpée en bandes encodées en parallèle.
 - L'encodeur doit connaître le temps d'attente du réseau (`EncodeParams::waited_ms`), sinon une
   liaison lente fait passer une vidéo pour des images isolées et le H.264 ne démarre jamais.

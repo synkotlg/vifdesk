@@ -374,19 +374,20 @@ $l = @(Select-String -Path "$out/carte-hote.log" 'carte graphique')
 $l | ForEach-Object { "    $($_.Line)" }
 Verifier (@($l -match "à l'essai").Count -eq 1 -and $l.Count -eq 1) "vidéo confiée à cet encodeur pendant une session, sans retour au processeur"
 Verifier (@($r -match ' images différentes/s').Count -ge 1) "la vidéo arrive toujours"
-# Pilote qui plante : seul le programme d'essai doit tomber.
+# Pilote qui plante : seul le programme d'essai doit tomber. La session dure plus que les 20 s qui lui sont laissées.
 $env:VIFDESK_ENCODEUR = 'panne'
 $env:VIFDESK_DIR = "$tmp/hote"
 $h = Start-Process "$bin/examples/sonde.exe" "hote essai-local 47216" -PassThru -NoNewWindow -RedirectStandardOutput "$out/panne-hote.txt" -RedirectStandardError "$out/panne-hote.log"
-$v = Start-Process "$bin/examples/mire.exe" "960 600 60 12 video" -PassThru -WindowStyle Hidden
+$v = Start-Process "$bin/examples/mire.exe" "960 600 60 32 video" -PassThru -WindowStyle Hidden
 Start-Sleep 2
 $env:VIFDESK_DIR = "$tmp/client"
-$r = '' | & "$bin/examples/sonde.exe" client 127.0.0.1:47216 essai-local 7 2>"$out/panne-client.log" | Select-String 'mire|gularit|kb/s'
+$r = '' | & "$bin/examples/sonde.exe" client 127.0.0.1:47216 essai-local 24 2>"$out/panne-client.log" | Select-String 'mire|gularit|kb/s'
 "    $($r -join ' ; ')"
 Verifier (-not $h.HasExited) "pilote en panne : le partage continue"
 foreach ($q in $v, $h) { if (-not $q.HasExited) { $q.Kill() } }
 $env:VIFDESK_ENCODEUR = $null
 Start-Sleep 1
+Select-String -Path "$out/panne-hote.log" 'essai du pilote|terminé en' | ForEach-Object { "    $($_.Line)" }
 $l = @(Select-String -Path "$out/panne-hote.log" 'carte graphique')
 $l | ForEach-Object { "    $($_.Line)" }
 Verifier (@($l -match 'planter').Count -eq 1 -and @($r -match ' images différentes/s').Count -ge 1) "pilote en panne : le processeur garde la vidéo"

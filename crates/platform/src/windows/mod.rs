@@ -46,6 +46,12 @@ pub fn init() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+pub fn crash_quietly() {
+    use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX};
+    // SAFETY: appel sans pointeur.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+}
+
 pub fn hostname() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }

@@ -175,6 +175,12 @@ pub fn video_cards() -> Option<Arc<dyn Cards>> {
     None
 }
 
+/// Un plantage de ce programme l'arrêtera net, sans le rapport d'erreurs de Windows, qui dure parfois des secondes et peut s'afficher.
+pub fn crash_quietly() {
+    #[cfg(windows)]
+    imp::crash_quietly();
+}
+
 /// Lance un programme de console sans ouvrir de fenêtre noire.
 pub fn no_window(c: &mut std::process::Command) {
     #[cfg(windows)]

@@ -54,7 +54,11 @@ impl Cards for Checked {
         let run = || {
             let mut c = Command::new(std::env::current_exe()?);
             c.arg("carte");
-            rehearse(c, PATIENCE)
+            log::info!("essai du pilote vidéo dans un programme à part");
+            let start = Instant::now();
+            let r = rehearse(c, PATIENCE);
+            log::info!("programme d'essai terminé en {:.1} s", start.elapsed().as_secs_f32());
+            r
         };
         SAFE.get_or_init(|| run().map_err(|e| format!("{e:#}"))).clone().map_err(|e| anyhow!(e))?;
         self.0.count()
@@ -97,6 +101,7 @@ pub const NOTHING: i32 = 40;
 /// Essaie chaque carte, sans passer par un programme à part, et écrit les résultats. `VIFDESK_ENCODEUR=panne` simule un pilote
 /// qui plante.
 pub fn trial(w: usize, h: usize) -> Result<()> {
+    platform::crash_quietly();
     if std::env::var("VIFDESK_ENCODEUR").is_ok_and(|v| v == "panne") {
         std::process::abort();
     }

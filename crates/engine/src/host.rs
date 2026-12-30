@@ -29,16 +29,58 @@ use vifdesk_platform::{self as platform, board::Board, presence::Presence, Captu
 const MAX_SESSIONS: usize = 4;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Connexions en cours d'authentification acceptées en même temps.
-const MAX_PENDING: usize = 16;
-/// Au plus tant de connexions en cours d'authentification depuis une même adresse : sans cela, une seule pourrait retenir
-/// les seize places pendant tout le délai de connexion.
-const MAX_PENDING_PER_IP: u32 = 4;
+const MAX_PENDING: usize = 32;
+/// Connexions d'une même adresse qui n'ont pas encore ouvert leur flux. Un client en fait plusieurs à la fois, par autant de
+/// chemins, et n'en garde qu'une : au-delà de ce nombre, la plus ancienne est fermée.
+const MAX_SILENT_PER_IP: usize = 12;
+/// Le client ouvre son flux dès la liaison faite : passé ce délai, la connexion ne sert plus à rien. Le même vaut pour
+/// attendre la réponse d'un refusé.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(8);
+/// Authentifications menées en même temps par une même adresse : sans cela, une seule retiendrait toutes les places.
+const MAX_LOGINS_PER_IP: u32 = 4;
 
 /// Regroupe une adresse IPv6 par préfixe /48, comme [`vifdesk_core::auth::Throttle`] : un même abonné n'a qu'une poignée de places.
 fn group(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(a) => Ipv6Addr::from_bits(a.to_bits() >> 80 << 80).into(),
         v4 => v4,
+    }
+}
+
+/// Connexions établies qui n'ont pas encore ouvert leur flux, par adresse, de la plus ancienne à la plus récente.
+type Silent = Mutex<HashMap<IpAddr, VecDeque<Connection>>>;
+
+/// Inscrit une connexion parmi les muettes de son adresse, jusqu'à l'ouverture de son flux.
+struct Waiting<'a> {
+    map: &'a Silent,
+    ip: IpAddr,
+    id: usize,
+}
+
+impl<'a> Waiting<'a> {
+    fn enter(map: &'a Silent, ip: IpAddr, conn: &Connection) -> Self {
+        let ip = group(ip);
+        let mut m = map.lock().unwrap();
+        let all = m.entry(ip).or_default();
+        // La plus ancienne part : c'est celle qui a le plus de chances d'avoir perdu la course.
+        while all.len() >= MAX_SILENT_PER_IP {
+            let Some(old) = all.pop_front() else { break };
+            old.close(0u32.into(), b"trop de liaisons en attente");
+        }
+        all.push_back(conn.clone());
+        Self { map, ip, id: conn.stable_id() }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut m = self.map.lock().unwrap();
+        if let Some(all) = m.get_mut(&self.ip) {
+            all.retain(|c| c.stable_id() != self.id);
+            if all.is_empty() {
+                m.remove(&self.ip);
+            }
+        }
     }
 }
 
@@ -54,7 +96,7 @@ impl<'a> PendingSlot<'a> {
         let ip = group(ip);
         let mut m = map.lock().unwrap();
         let n = m.entry(ip).or_insert(0);
-        if *n >= MAX_PENDING_PER_IP {
+        if *n >= MAX_LOGINS_PER_IP {
             return None;
         }
         *n += 1;
@@ -129,8 +171,9 @@ struct Shared {
     rights: RwLock<Rights>,
     next: AtomicU32,
     pending: AtomicUsize,
-    /// Connexions en cours d'authentification, par adresse : empêche une seule de retenir toutes les places.
+    /// Authentifications en cours, par adresse : empêche une seule de retenir toutes les places.
     pending_by_ip: Mutex<HashMap<IpAddr, u32>>,
+    silent: Silent,
     /// Threads d'injection en vie : chacun relâche ses touches avant de finir.
     inputs: Arc<AtomicUsize>,
     local: Arc<Local>,
@@ -186,6 +229,7 @@ impl Host {
             next: AtomicU32::new(1),
             pending: AtomicUsize::new(0),
             pending_by_ip: Mutex::default(),
+            silent: Mutex::default(),
             inputs: Arc::default(),
             local: Arc::default(),
             internet: AtomicBool::new(false),
@@ -485,16 +529,21 @@ async fn admit(inc: Incoming, shared: &Shared, door: Option<&Door>) -> Result<Op
     if let Some(d) = door {
         d.arrived(ip);
     }
-    // Tenue jusqu'au bout de l'authentification : une adresse ne garde qu'une poignée de places parmi les seize.
-    let slot = PendingSlot::take(&shared.pending_by_ip, ip);
-    let (mut tx, mut rx) = conn.accept_bi().await?;
+    let waiting = Waiting::enter(&shared.silent, ip, &conn);
+    let (mut tx, mut rx) = tokio::time::timeout(STREAM_TIMEOUT, conn.accept_bi()).await.context("aucun flux ouvert")??;
+    drop(waiting);
+    // Tenue jusqu'au bout de l'authentification. Au-delà, on ferme sans rien attendre : attendre retiendrait la place.
+    let Some(_slot) = PendingSlot::take(&shared.pending_by_ip, ip) else {
+        conn.close(0u32.into(), b"trop de connexions en cours");
+        anyhow::bail!("trop d'authentifications en même temps depuis cette adresse");
+    };
     let refuse = {
         let mut t = shared.throttle.lock().unwrap();
         let now = Instant::now();
         let secs = t.wait_secs(ip, now);
         if secs > 0 {
             Some(Verdict::Locked { secs })
-        } else if slot.is_none() || shared.sessions.lock().unwrap().len() >= MAX_SESSIONS {
+        } else if shared.sessions.lock().unwrap().len() >= MAX_SESSIONS {
             Some(Verdict::Busy)
         } else {
             t.attempt(ip, now);
@@ -503,8 +552,11 @@ async fn admit(inc: Incoming, shared: &Shared, door: Option<&Door>) -> Result<Op
     };
     if let Some(v) = refuse {
         // Le client attend d'abord un défi : on lui en donne un, factice, avant le refus.
-        let _: proto::Hello = proto::recv(&mut rx, 4096).await?;
-        auth::reject(&mut tx, &mut rx, v.clone()).await?;
+        let refusal = async {
+            let _: proto::Hello = proto::recv(&mut rx, 4096).await?;
+            auth::reject(&mut tx, &mut rx, v.clone()).await
+        };
+        tokio::time::timeout(STREAM_TIMEOUT, refusal).await.context("aucune réponse au refus")??;
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
         anyhow::bail!("{v:?}");
     }
@@ -1422,6 +1474,73 @@ mod tests {
             assert_eq!(on_screen(0, size), 0);
             assert_eq!(on_screen(u16::MAX, size), size as i32 - 1);
         }
+    }
+
+    /// Hôte d'essai, sans accès par Internet ni relais, qui ne partage que des fichiers.
+    fn essai_hote() -> Host {
+        let o = HostOptions {
+            name: "essai".into(),
+            id: DeskId::random(),
+            identity: Identity::generate().unwrap(),
+            port: 0,
+            secrets: vec![Secret::new("mot de passe")],
+            relay: String::new(),
+            relay_key: String::new(),
+            internet: false,
+            peers: None,
+            guests: Vec::new(),
+            rights: Rights::default(),
+        };
+        Host::start(o, |_| {}).unwrap()
+    }
+
+    /// Un client essaie plusieurs chemins à la fois : les connexions qui perdent la course, restées sans flux, ne doivent
+    /// pas lui coûter sa place.
+    #[test]
+    fn des_chemins_en_parallele_n_empechent_pas_d_entrer() {
+        let rt = crate::runtime().unwrap();
+        let _guard = rt.enter();
+        let host = essai_hote();
+        rt.block_on(async {
+            let net = quic::bind(0, None).unwrap();
+            let addr = (std::net::Ipv4Addr::LOCALHOST, host.port()).into();
+            let mut spare = Vec::new();
+            for _ in 0..14 {
+                spare.push(net.connect(addr).unwrap().await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let conn = net.connect(addr).unwrap().await.unwrap();
+            let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+            let password = auth::Credential::Password("mot de passe".into());
+            let r = auth::login(&conn, &mut tx, &mut rx, "invité", password, Purpose::Files).await;
+            assert!(r.is_ok(), "{:?}", r.err());
+        });
+    }
+
+    /// Une seule adresse ne doit pas retenir toutes les places : ni avec des connexions muettes, ni avec des flux
+    /// commencés et jamais finis.
+    #[test]
+    fn une_adresse_ne_retient_pas_toutes_les_places() {
+        let rt = crate::runtime().unwrap();
+        let _guard = rt.enter();
+        let host = essai_hote();
+        let shared = host.shared.clone();
+        rt.block_on(async {
+            let net = quic::bind(0, None).unwrap();
+            let addr = (std::net::Ipv4Addr::LOCALHOST, host.port()).into();
+            let mut held = Vec::new();
+            for _ in 0..60 {
+                let Ok(conn) = net.connect(addr).unwrap().await else { continue };
+                // Un octet annonce le flux, puis plus rien.
+                if let Ok((mut tx, rx)) = conn.open_bi().await {
+                    let _ = tx.write_all(&[1]).await;
+                    held.push((conn, tx, rx));
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let n = shared.pending.load(Ordering::Acquire);
+            assert!(n <= MAX_PENDING / 2, "{n} places sur {MAX_PENDING} retenues par une seule adresse");
+        });
     }
 
     /// Enregistrer un réglage relance le partage : le port ne doit pas changer pour autant.

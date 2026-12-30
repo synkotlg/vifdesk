@@ -206,6 +206,10 @@ pour mesurer ce qu'il apporte.
 - L'invité tient la souris du poste : sans `guard.rs`, il cliquait lui-même sur les boutons d'autorisation. Toute fenêtre qui
   engage l'hôte s'ouvre avec `local_only`. Sous Windows, le tri se fait à la réception du message (`GetMessageExtraInfo`) et non
   avant l'envoi : la fenêtre pourrait passer au premier plan entre les deux.
+- Entrées simultanées : un client essaie plusieurs chemins à la fois (porte, portes de côté, voisins, retour, IPv6) et n'en
+  garde qu'un. La limite par adresse (`MAX_LOGINS_PER_IP`) ne compte donc que les flux ouverts ; les liaisons muettes en trop
+  sont fermées, la plus ancienne d'abord (`MAX_SILENT_PER_IP`). Ce qui dépasse est fermé aussitôt : répondre « occupé » en
+  attendant le client gardait la place qu'on voulait libérer, et refusait un client légitime (0.23).
 - Datagrammes : le dernier octet dit s'il s'agit d'un secours ou du son.
 - Son : jamais renvoyé, jamais mis en file. Sur un même poste, il tournerait en rond : `ourselves` le coupe, sauf avec
   `VIFDESK_SON_LOCAL=1` pour les essais. PulseAudio envoie sans cesse, même en silence : d'où les morceaux de 200 ms.
